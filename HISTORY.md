@@ -8,8 +8,8 @@ describes an internal code iteration, not the version of the whole library.
 The intended public release for the consolidated project is `1.0.0`; package
 metadata reconciliation is still pending.
 
-Commit `a7475db` consolidated the binding changes. The later
-merge commit `2f66bd2` integrated two remote documentation commits containing
+Commit `96a73fb` consolidated the binding changes. The later
+merge commit `6a69799` integrated two remote documentation commits containing
 the September revalidation TODO. That merge changed no functional code.
 
 ## Implementation milestones

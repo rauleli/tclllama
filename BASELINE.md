@@ -3,8 +3,8 @@
 ## Source revisions
 
 - Project: `tclllama`, branch `main`.
-- Functional consolidation: `a7475db68f32f3a444a11f87c48a031f732de3fb`.
-- Local merge of `origin/main`: `2f66bd2` (the remote-side changes were confined to
+- Functional consolidation: `96a73fbf0912cbce220056cc72f7cbebb3b0ccee`.
+- Local merge of `origin/main`: `6a69799` (the remote-side changes were confined to
   the public September `TODO.md`; the merge did not alter binding code).
 - llama.cpp: `1719dbb0ee7bdaf56de083079d3613bb670160a5` in the sibling checkout
   `../llama.cpp`.
