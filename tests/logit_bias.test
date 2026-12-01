@@ -1,10 +1,60 @@
 #!/usr/bin/env tclsh
-# -----------------------------------------------------------------------------
-# logit_bias.test -- Tcl contract and model regressions for persistent logit bias.
-# Usage: TCLLLAMA_TEST_MODEL=/path/model.gguf tclsh tests/logit_bias.test build/local
-# Requires Tcl 8.6, tcltest, the built package, and a local GGUF for model checks.
-# -----------------------------------------------------------------------------
+# ========================================================================
+# logit_bias.test -- Persistent logit bias and constrained generation
+# Project: Tcl-Llama
+# Module: Binding regression tests
+# License: MIT (repository LICENSE).
+#
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Check selected positive, negative and suppression settings, invalid bias inputs and
+#    snapshot continuation.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest suite. Prints case diagnostics and summary.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest 2 and a host-compatible tclllama 0.1.0 build.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Reads the caller-selected GGUF. Allocates contexts and transient inference data in memory.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    The first argument selects a package directory (default build/local). TCLLLAMA_TEST_MODEL
+#    selects the fixture. Requires a generative GGUF with IDs 0 through 2 and vocabulary pieces
+#    that can produce the fixture grammar and schema.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh tests/logit_bias.test ?package-directory?
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    P1 consumes CLI arguments and loads Tcltest and the binding. P2 executes the constrained
+#    cases and any unconditional checks. P3 reports results and exits 1 for recorded failures or
+#    0 otherwise.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Run in a dedicated interpreter. The suite changes auto_path, clears argv and argc and
+#    imports ::tcltest::test. Checks exact stored biases and selected constrained outputs.
+#    Mirostat branches exercise successful calls and do not quantify bias on token selection.
+#
+# ========================================================================
 
+# --- P1. Select the package and initialize Tcltest
 set packageDir [file normalize [expr {$argc ? [lindex $argv 0] : "build/local"}]]
 set argv {}
 set argc 0
@@ -12,6 +62,7 @@ package require tcltest 2
 namespace import ::tcltest::test
 lappend auto_path $packageDir
 package require tclllama 0.1.0
+# Enable model cases only when TCLLLAMA_TEST_MODEL names an existing file.
 ::tcltest::testConstraint model [expr {
     [info exists ::env(TCLLLAMA_TEST_MODEL)] &&
     [file isfile $::env(TCLLLAMA_TEST_MODEL)]
@@ -21,6 +72,9 @@ package require tclllama 0.1.0
 # Persistent settings, integration with constrained sampling, and snapshots.
 # -----------------------------------------------------------------------------
 
+# --- P2. Execute the case declarations
+# Verify persisted signed biases and suppression, exact GBNF output, nonempty schema output and
+# successful calls with both Mirostat modes.
 test logit-bias-1.1 {Bias values persist and work with grammar and JSON Schema} \
         -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 \
@@ -34,7 +88,8 @@ test logit-bias-1.1 {Bias values persist and work with grammar and JSON Schema} 
         set grammar [llama::generate $h prompt -reset 1 \
             -options [list grammar {root ::= "ok"} logit_bias [list 0 0.5] temperature 0] \
             -max_tokens 8]
-        set schema {{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}}
+        set schema \
+            {{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}}
         set structured [llama::generate $h prompt -reset 1 \
             -options [list grammar {} json_schema $schema logit_bias [list 0 0.25] temperature 0] \
             -max_tokens 24]
@@ -57,6 +112,8 @@ test logit-bias-1.1 {Bias values persist and work with grammar and JSON Schema} 
     }
 } -result {1 1 1 1 1 1 1 {1 1}}
 
+# Reject invalid IDs, bias values, canonical ID collisions and malformed lists. Verify preserved
+# settings, restored bias and repeated continuation.
 test logit-bias-1.2 {Invalid bias configuration preserves state and snapshots restore it} \
         -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 \
@@ -88,6 +145,7 @@ test logit-bias-1.2 {Invalid bias configuration preserves state and snapshots re
     }
 } -match glob -result {* 1 1 1 1}
 
+# --- P3. Capture failures before cleanupTests and return the process status
 set failed $::tcltest::numTests(Failed)
 ::tcltest::cleanupTests
 exit [expr {$failed > 0}]

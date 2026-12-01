@@ -1,15 +1,60 @@
 #!/usr/bin/env tclsh
-# -----------------------------------------------------------------------------
-# engine_introspection.test -- Public llama.cpp and chat-template queries.
+# ========================================================================
+# engine_introspection.test -- Engine and model template introspection
+# Project: Tcl-Llama
+# Module: Binding regression tests
+# License: MIT (repository LICENSE).
 #
-# Purpose: verify engine-wide introspection and native chat-template lookup.
-# Public API: llama::engine_info, llama::chat_templates and
-# llama::model_template; existing version and info compatibility.
-# Requirements: Tcl 8.6, tcltest and a built tclllama package. Model queries
-# additionally use a local GGUF through TCLLLAMA_TEST_MODEL.
-# Usage: tclsh tests/engine_introspection.test build/local
-# -----------------------------------------------------------------------------
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Verify the documented engine result shape, package version compatibility, and chat-template
+#    lookup on model handles.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest suite. Prints case and summary results.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest 2 and a host-compatible tclllama 0.1.0 build.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Reads the optional model for template tests. Engine-only cases run without loading a model.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    The first argument selects the package directory (default build/local, relative to the
+#    working directory). The model constraint requires TCLLLAMA_TEST_MODEL to name an existing
+#    local GGUF with a default chat template for the positive lookup.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh tests/engine_introspection.test ?package-directory?
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    P1 resolves the package, consumes command-line arguments and loads Tcltest and the binding.
+#    P2 runs constrained and unconditional cases. P3 reports the results. Exits 1 if Tcltest
+#    counted failures, otherwise 0.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Run in a dedicated Tcl interpreter; the suite changes auto_path, clears argv and argc and
+#    imports the test command. Checks data shape and representative messages. Concurrent native
+#    introspection and formatting with named templates are outside this suite.
+#
+# ========================================================================
 
+# --- P1. Resolve test inputs and load the package
 set packageDir [file normalize [expr {$argc ? [lindex $argv 0] : "build/local"}]]
 set argv {}
 set argc 0
@@ -18,11 +63,15 @@ namespace import ::tcltest::test
 lappend auto_path $packageDir
 package require tclllama 0.1.0
 
+# Model cases require the environment path to name an existing file.
 ::tcltest::testConstraint model [expr {
     [info exists ::env(TCLLLAMA_TEST_MODEL)] &&
     [file isfile $::env(TCLLLAMA_TEST_MODEL)]
 }]
 
+# --- P2. Run the case declarations
+# Compare the exact engine key set and positive limits. Require a stable, nonempty, duplicate-
+# free template list.
 test engine-introspection-1.1 {Native engine values have documented Tcl types} -body {
     set info [llama::engine_info]
     set keys [lsort [dict keys $info]]
@@ -38,6 +87,8 @@ test engine-introspection-1.1 {Native engine values have documented Tcl types} -
         [expr {[llength $templates] == [llength [lsort -unique $templates]]}]
 } -result {{max_parallel_sequences max_tensor_buft_overrides system_info version} 1 1 1 1 1 1 1 1}
 
+# Check the package version, edition and version dictionary contract, and reject extra arguments
+# on both engine queries.
 test engine-introspection-1.2 {Native engine queries do not change package version contract} -body {
     set version [llama::version]
     set packageVersion [package present tclllama]
@@ -49,6 +100,8 @@ test engine-introspection-1.2 {Native engine queries do not change package versi
         [catch {llama::engine_info extra}] [catch {llama::chat_templates extra}]
 } -result {{compiled edition version} 0.1.0 1 {Universal Edition} 1 1 1}
 
+# Compare the queried template with model metadata on one of two contexts and check that both
+# positions stay zero.
 test engine-introspection-2.1 {Default model template matches model information and leaves contexts untouched} \
     -constraints model -body {
         set model [llama::model_load $::env(TCLLLAMA_TEST_MODEL)]
@@ -64,12 +117,17 @@ test engine-introspection-2.1 {Default model template matches model information 
                 [llama::get_context $first] [llama::get_context $second] \
                 [expr {[llama::model_template $model] eq $template}]
         } finally {
-            if {$first ne {}} {llama::context_free $first}
-            if {$second ne {}} {llama::context_free $second}
+            if {$first ne {}} {
+                llama::context_free $first
+            }
+            if {$second ne {}} {
+                llama::context_free $second
+            }
             llama::model_free $model
         }
     } -result {1 0 0 1}
 
+# Check diagnostics for an absent named template and for empty and NUL-containing names.
 test engine-introspection-2.2 {Named template lookup distinguishes absent templates and invalid names} \
     -constraints model -body {
         set model [llama::model_load $::env(TCLLLAMA_TEST_MODEL)]
@@ -90,11 +148,13 @@ test engine-introspection-2.2 {Named template lookup distinguishes absent templa
         }
     } -result {1 1 1 1 1 1}
 
+# Reject an invalid model handle with and without a template name.
 test engine-introspection-2.3 {Model template lookup validates model ownership} -body {
     list [catch {llama::model_template invalid_model}] \
         [catch {llama::model_template invalid_model template}]
 } -result {1 1}
 
+# --- P3. Write Tcltest results and exit with the captured failure status
 set failed $::tcltest::numTests(Failed)
 ::tcltest::cleanupTests
 exit [expr {$failed > 0}]

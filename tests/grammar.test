@@ -1,7 +1,60 @@
 #!/usr/bin/env tclsh
-# grammar.test -- GBNF, streaming and snapshot regressions for a local GGUF.
-# Usage: TCLLLAMA_TEST_MODEL=/path/model.gguf tclsh tests/grammar.test build/local
-# Requires Tcl 8.6, tcltest and a locally built tclllama package.
+# ========================================================================
+# grammar.test -- GBNF, streaming and snapshot continuity
+# Project: Tcl-Llama
+# Module: Binding regression tests
+# License: MIT (repository LICENSE).
+#
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Validate constrained generate and chat, literal marker handling and replay of a saved
+#    grammar continuation.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest suite. Prints case diagnostics and summary.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest 2 and a host-compatible tclllama 0.1.0 build.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Reads the caller-selected GGUF. Allocates contexts and transient inference data in memory.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    The first argument selects a package directory (default build/local). TCLLLAMA_TEST_MODEL
+#    selects the fixture. Requires a local decoder GGUF that can spell the fixture literals and
+#    apply a supported chat template.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh tests/grammar.test ?package-directory?
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    P1 consumes CLI arguments and loads Tcltest and the binding. P2 executes the constrained
+#    cases and any unconditional checks. P3 reports results and exits 1 for recorded failures or
+#    0 otherwise.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Run in a dedicated interpreter. The suite changes auto_path, clears argv and argc and
+#    imports ::tcltest::test. Fixtures use short GBNF strings and fixed prompt text. Tests
+#    assert exact output membership or equality rather than meaning.
+#
+# ========================================================================
+
+# --- P1. Select the package and initialize Tcltest
 set packageDir [file normalize [expr {$argc ? [lindex $argv 0] : "build/local"}]]
 set argv {}
 set argc 0
@@ -9,59 +62,108 @@ package require tcltest 2
 namespace import ::tcltest::test
 lappend auto_path $packageDir
 package require tclllama 0.1.0
-::tcltest::testConstraint model [expr {[info exists ::env(TCLLLAMA_TEST_MODEL)] && [file isfile $::env(TCLLLAMA_TEST_MODEL)]}]
+# Enable model cases only when TCLLLAMA_TEST_MODEL names an existing file.
+::tcltest::testConstraint model \
+    [expr {[info exists ::env(TCLLLAMA_TEST_MODEL)] && [file isfile $::env(TCLLLAMA_TEST_MODEL)]}]
 
-# Collect callback fragments for comparison with the returned text.
+##########
+# ::grammarCollect
+#
+# Description:
+#    Accumulate emitted grammar-constrained text.
+#
+# Syntax:
+#    ::grammarCollect text
+#
+# Arguments:
+#    text - Delivered fragment.
+#
+# Returns:
+#    The updated global grammarOutput value.
+#
+# Errors:
+#    Append errors propagate.
+#
+# Side effects:
+#    Appends text to grammarOutput.
+#
+# Preconditions:
+#    The case initializes grammarOutput.
+#
+# Execution cycle:
+#    Generation invokes this output callback inline on a delivered fragment in the owning
+#        interpreter. No callback is scheduled after the call returns.
 proc grammarCollect {text} {
     append ::grammarOutput $text
 }
 
+# --- P2. Execute the case declarations
+# Accept only yes or no, reject malformed grammar with the position intact and require the
+# previous grammar to survive reset.
 test grammar-1.1 {Constrained generate, persistence, reset and invalid grammar} -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 -options {n_threads 2 n_threads_batch 2}]
     try {
         set rule {root ::= "yes" | "no"}
-        set first [llama::generate $h Hello -reset 1 -options [list grammar $rule temperature 0] -max_tokens 12]
+        set first \
+            [llama::generate $h Hello -reset 1 -options [list grammar $rule temperature 0] -max_tokens 12]
         set before [llama::get_context $h]
         set bad [catch {llama::generate $h Hello -options {grammar {root ::= (}}} message]
         set same [expr {$before == [llama::get_context $h]}]
         set second [llama::generate $h Hello -reset 1 -max_tokens 12]
         list [expr {$first in {yes no}}] $bad $same [expr {$second in {yes no}}]
-    } finally {llama::free $h}
+    } finally {
+        llama::free $h
+    }
 } -result {1 1 1 1}
 
+# Require the exact literal stop-marker spelling and equality with the collected fragments.
 test grammar-1.2 {Literal stop marker is output and callback matches} -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 -options {n_threads 2 n_threads_batch 2}]
     try {
         set ::grammarOutput {}
-        set result [llama::generate $h Hello -options [list grammar {root ::= "<|im_end|>"} temperature 0] -max_tokens 20 -callback grammarCollect]
+        set result \
+            [llama::generate $h Hello -options [list grammar {root ::= "<|im_end|>"} temperature 0] -max_tokens 20 -callback grammarCollect]
         list $result [expr {$result eq $::grammarOutput}]
-    } finally {llama::free $h}
+    } finally {
+        llama::free $h
+    }
 } -result {<|im_end|> 1}
 
+# Limit the first call to one token, check that the prefix starts with a, and compare subsequent
+# text across snapshot restore.
 test grammar-1.3 {Partial generation and snapshot restore grammar progress} -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 -options {n_threads 2 n_threads_batch 2}]
     try {
         set rule {root ::= "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
-        set first [llama::generate $h Hello -options [list grammar $rule temperature 0] -max_tokens 1]
+        set first \
+            [llama::generate $h Hello -options [list grammar $rule temperature 0] -max_tokens 1]
         llama::snapshot_save $h
         set a [llama::generate $h continue -max_tokens 3]
         llama::snapshot_restore $h
         set b [llama::generate $h continue -max_tokens 3]
-        list [expr {[string length $first] < 40}] [expr {$a eq $b}] [expr {[string match a* $first]}]
-    } finally {llama::free $h}
+        list [expr {[string length $first] < 40}] [expr {$a eq $b}] \
+            [expr {[string match a* $first]}]
+    } finally {
+        llama::free $h
+    }
 } -result {1 1 1}
 
+# Require yes or no from chat with Mirostat disabled, mode 1 and mode 2.
 test grammar-1.4 {Chat and Mirostat obey simple grammar} -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 -options {n_threads 2 n_threads_batch 2}]
     try {
         set results {}
         foreach m {0 1 2} {
-            set reply [llama::chat $h [list [dict create role user content hello]] -options [list grammar {root ::= "yes" | "no"} mirostat $m temperature 0.8] -max_tokens 12]
+            set reply \
+                [llama::chat $h [list [dict create role user content hello]] -options [list grammar {root ::= "yes" | "no"} mirostat $m temperature 0.8] -max_tokens 12]
             lappend results [expr {$reply in {yes no}}]
         }
         set results
-    } finally {llama::free $h}
+    } finally {
+        llama::free $h
+    }
 } -result {1 1 1}
+# --- P3. Capture failures before cleanupTests and return the process status
 set failed $::tcltest::numTests(Failed)
 ::tcltest::cleanupTests
 exit [expr {$failed > 0}]

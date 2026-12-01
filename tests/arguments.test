@@ -1,10 +1,61 @@
 #!/usr/bin/env tclsh
-# arguments.test -- Validation and recovery checks for public Tcl arguments.
+# ========================================================================
+# arguments.test -- Public argument validation and recovery
+# Project: Tcl-Llama
+# Module: Binding regression tests
+# License: MIT (repository LICENSE).
 #
-# Usage: tclsh tests/arguments.test ?package-directory?
-# Set TCLLLAMA_TEST_MODEL to an existing GGUF to enable handle checks.
-# Requires Tcl 8.6, tcltest, and a locally built tclllama package.
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Exercise initialization and generation argument checking, live-context recovery and
+#    sampling-option commits.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest suite. Prints case and summary results.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest 2 and a host-compatible tclllama 0.1.0 build.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Initial error cases use empty or unused paths. Uses the optional local GGUF read-only.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    The first argument selects the package directory (default build/local, relative to the
+#    working directory). The model constraint requires TCLLLAMA_TEST_MODEL to name an existing
+#    file. Model cases need a small generative GGUF suitable for a 512-token context.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh tests/arguments.test ?package-directory?
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    P1 resolves the package, consumes command-line arguments and loads Tcltest and the binding.
+#    P2 runs constrained and unconditional cases. P3 reports the results. Exits 1 if Tcltest
+#    counted failures, otherwise 0.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Run in a dedicated Tcl interpreter; the suite changes auto_path, clears argv and argc and
+#    imports the test command. Assertions cover selected messages, accepted CPU options,
+#    unchanged context position and persisted sampling fields. They do not cover every argument
+#    or sampling option.
+#
+# ========================================================================
 
+# --- P1. Resolve test inputs and load the package
 set packageDir [file normalize [expr {$argc ? [lindex $argv 0] : "build/local"}]]
 set argv {}
 set argc 0
@@ -13,12 +64,15 @@ namespace import ::tcltest::test
 lappend auto_path $packageDir
 package require tclllama 0.1.0
 
+# --- P2. Run the case declarations
+# Check the empty-path message and Tcl integer conversion failure before native loading.
 test init-args-1.1 {Initialization rejects empty paths and invalid context types} -body {
     set empty [catch {llama::init {}} emptyMessage]
     set type [catch {llama::init unused.gguf twelve} typeMessage]
     list $empty $emptyMessage $type [string match {expected integer*} $typeMessage]
 } -result {1 {model_path must not be empty} 1 1}
 
+# Check exact messages for unknown options, zero threads and an oversized microbatch.
 test init-args-1.2 {Initialization options validate before model loading} -body {
     set unknown [catch {llama::init missing.gguf -options {unknown 1}} unknownMessage]
     set threads [catch {llama::init missing.gguf -options {n_threads 0}} threadsMessage]
@@ -26,10 +80,13 @@ test init-args-1.2 {Initialization options validate before model loading} -body 
     list $unknown $unknownMessage $threads $threadsMessage $batch $batchMessage
 } -result {1 {unknown initialization option "unknown"} 1 {option "n_threads" must be between 1 and 256} 1 {n_ubatch cannot exceed n_batch}}
 
+# Enable model cases only when the fixture names an existing file.
 set hasModel [expr {[info exists ::env(TCLLLAMA_TEST_MODEL)] &&
     [file isfile $::env(TCLLLAMA_TEST_MODEL)]}]
 ::tcltest::testConstraint model $hasModel
 
+# Compare legacy and explicit CPU contexts. Expect both at 512 tokens, batch 256 and two threads
+# for each explicit thread field.
 test init-args-1.3 {Old positional context and new CPU initialization options load} \
     -constraints model -body {
         set old [llama::init $::env(TCLLLAMA_TEST_MODEL) 512]
@@ -50,6 +107,8 @@ test init-args-1.3 {Old positional context and new CPU initialization options lo
         }
     } -result {512 512 256 2 2}
 
+# Check missing, duplicate, malformed and conflicting generation switches and selected
+# sampling/token limits on a live handle.
 test generate-args-1.1 {Unknown, missing, duplicate, mistyped and invalid options fail} \
     -constraints model -body {
         set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512]
@@ -73,6 +132,8 @@ test generate-args-1.1 {Unknown, missing, duplicate, mistyped and invalid option
         }
     } -result {1 {unknown option "-unknown"} 1 {option "-max_tokens" requires a value} 1 1 1 1 1 {option "-max_tokens" must be -1 or a positive integer} 1 {duplicate option "-callback"} 1 {unknown sampling option "unknown"} 1 1 1 {option "temperature" must be between 0 and 2} 1 {duplicate option key "temperature"} 1 {-max_tokens and -options num_predict cannot be used together} 1 1}
 
+# Prime the context, reject an incomplete message and unsupported switch, then verify unchanged
+# position and subsequent generation.
 test chat-args-1.1 {Chat validates messages and switches before clearing model state} \
     -constraints model -body {
         set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512]
@@ -80,7 +141,8 @@ test chat-args-1.1 {Chat validates messages and switches before clearing model s
             llama::generate $h hello -max_tokens 2
             set before [llama::get_context $h]
             set badMessage [catch {llama::chat $h [list [dict create role user]]} messageError]
-            set badOption [catch {llama::chat $h [list [dict create role user content hi]] -reset 1} optionError]
+            set badOption \
+                [catch {llama::chat $h [list [dict create role user content hi]] -reset 1} optionError]
             set after [llama::get_context $h]
             set recovered [llama::generate $h again -max_tokens 2]
             list $badMessage [string match {*role and content*} $messageError] \
@@ -91,6 +153,8 @@ test chat-args-1.1 {Chat validates messages and switches before clearing model s
         }
     } -result {1 1 1 {unknown option "-reset"} 1 1}
 
+# Compare the sampling dict across failed parsing, then verify accepted temperature and top-k
+# changes.
 test options-atomic-1.1 {Failed option parsing preserves settings and valid options recover} \
     -constraints model -body {
         set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512]
@@ -98,7 +162,8 @@ test options-atomic-1.1 {Failed option parsing preserves settings and valid opti
             set initial [dict get [llama::info $h] sampling]
             catch {llama::generate $h hello -options {temperature 0.3} -options {top_k nope}}
             set afterFailure [dict get [llama::info $h] sampling]
-            set valid [catch {llama::generate $h hello -options {temperature 0.3 top_k 20} -max_tokens 2}]
+            set valid \
+                [catch {llama::generate $h hello -options {temperature 0.3 top_k 20} -max_tokens 2}]
             set afterValid [dict get [llama::info $h] sampling]
             list [expr {$initial eq $afterFailure}] $valid \
                 [expr {abs([dict get $afterValid temperature] - 0.3) < 0.001}] \
@@ -108,6 +173,7 @@ test options-atomic-1.1 {Failed option parsing preserves settings and valid opti
         }
     } -result {1 0 1 20}
 
+# --- P3. Write Tcltest results and exit with the captured failure status
 set failed $::tcltest::numTests(Failed)
 ::tcltest::cleanupTests
 exit [expr {$failed > 0}]

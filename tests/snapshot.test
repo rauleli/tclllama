@@ -1,7 +1,60 @@
 #!/usr/bin/env tclsh
-# snapshot.test -- Per-handle inference snapshot and lifecycle checks.
-# Usage: TCLLLAMA_TEST_MODEL=/path/model.gguf tclsh tests/snapshot.test build/local
-# Requires Tcl 8.6, tcltest and the built tclllama package.
+# ========================================================================
+# snapshot.test -- Private binding snapshots for a legacy handle
+# Project: Tcl-Llama
+# Module: Binding regression tests
+# License: MIT (repository LICENSE).
+#
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Check save, restore, replacement and discard of the binding-owned inference snapshot.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest suite. Prints case diagnostics and summary.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest 2 and a host-compatible tclllama 0.1.0 build.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Reads the selected GGUF and creates contexts and inference state in memory.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    The first argument selects the package directory (default build/local). TCLLLAMA_TEST_MODEL
+#    selects the fixture. Use a decoder and sampler combination that permits snapshot cloning
+#    and emits output for the busy callback fixture.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh tests/snapshot.test ?package-directory?
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    P1 consumes the package argument and loads Tcltest and the binding. P2 runs the fixture
+#    cases and any unconditional validation. P3 reports results. The script exits 1 if Tcltest
+#    counted failures, otherwise 0.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Run in a dedicated interpreter. The suite changes auto_path, clears argv and argc, and
+#    imports ::tcltest::test. Replay is checked with the same handle and prompt. The snapshot
+#    includes binding sampling state and is separate from native host byte arrays and session
+#    files.
+#
+# ========================================================================
+
+# --- P1. Select the package and initialize Tcltest
 set packageDir [file normalize [expr {$argc ? [lindex $argv 0] : "build/local"}]]
 set argv {}
 set argc 0
@@ -9,13 +62,48 @@ package require tcltest 2
 namespace import ::tcltest::test
 lappend auto_path $packageDir
 package require tclllama 0.1.0
-::tcltest::testConstraint model [expr {[info exists ::env(TCLLLAMA_TEST_MODEL)] && [file isfile $::env(TCLLLAMA_TEST_MODEL)]}]
+# Model cases run only when the selected fixture is an existing file.
+::tcltest::testConstraint model \
+    [expr {[info exists ::env(TCLLLAMA_TEST_MODEL)] && [file isfile $::env(TCLLLAMA_TEST_MODEL)]}]
 
-# Called by generation; snapshot operations on an active handle must fail.
+##########
+# ::snapshotBusyCallback
+#
+# Description:
+#    Probe the active-handle guard by attempting snapshot restore.
+#
+# Syntax:
+#    ::snapshotBusyCallback fragment
+#
+# Arguments:
+#    fragment - Delivered output fragment, ignored.
+#
+# Returns:
+#    The Tcl catch status.
+#
+# Errors:
+#    The binding result or error is caught.
+#
+# Side effects:
+#    Stores the status in snapshotBusy. Captures the Tcl result in snapshotBusyMessage.
+#
+# Dependencies:
+#    llama::generate and the probed binding command.
+#
+# Preconditions:
+#    The case sets snapshotHandle to the active handle before generation.
+#
+# Execution cycle:
+#    The generate call invokes this callback inline in the owning interpreter when it delivers a
+#        fragment. The active context is busy until the enclosing call unwinds.
 proc snapshotBusyCallback {fragment} {
     set ::snapshotBusy [catch {llama::snapshot_restore $::snapshotHandle} ::snapshotBusyMessage]
 }
 
+# --- P2. Execute the case declarations
+# Save the active state, change generation settings and restore. Compare position, temperature
+# and continuation. Replace and discard the saved state and require the missing-snapshot
+# diagnostic.
 test snapshot-1.1 {Restore sampler, parameters, positions and deterministic continuation} -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 -options {n_threads 2 n_threads_batch 2}]
     try {
@@ -40,6 +128,8 @@ test snapshot-1.1 {Restore sampler, parameters, positions and deterministic cont
     }
 } -result {1 1 1 1 1 {No snapshot saved for handle} 1}
 
+# Check that another handle cannot restore the saved snapshot, then require busy when attempting
+# restore from the active handle callback.
 test snapshot-1.2 {Snapshot is private and operations reject busy handle} -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512]
     set other [llama::init $::env(TCLLLAMA_TEST_MODEL) 512]
@@ -56,6 +146,7 @@ test snapshot-1.2 {Snapshot is private and operations reject busy handle} -const
     }
 } -result {1 {No snapshot saved for handle} 1 {Handle is busy}}
 
+# --- P3. Report outcomes and exit with the captured failure status
 set failed $::tcltest::numTests(Failed)
 ::tcltest::cleanupTests
 exit [expr {$failed > 0}]

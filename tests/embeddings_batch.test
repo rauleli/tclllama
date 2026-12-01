@@ -1,14 +1,61 @@
 #!/usr/bin/env tclsh
-# -----------------------------------------------------------------------------
-# embeddings_batch.test — Native batched embeddings and Float32 output
+# ========================================================================
+# embeddings_batch.test -- Multi-text embeddings and numeric equivalence
+# Project: Tcl-Llama
+# Module: Binding regression tests
+# License: MIT (repository LICENSE).
 #
-# Purpose: verify multi-sequence native embedding batches, vector association,
-#          context reuse, capacity validation, and portable f32le byte arrays.
-# Public API: llama::embedding_context_create, llama::embed, llama::embed_batch.
-# Requirements: Tcl 8.6, tcltest, tclllama 0.1.0, and local GGUF fixtures supplied
-#               through TCLLLAMA_TEST_EMBEDDING_MODEL / TCLLLAMA_TEST_DECODER_MODEL.
-# -----------------------------------------------------------------------------
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Compare ordered batches with individual calls, check native call counts, binary
+#    representation, validation and context independence.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest suite. Prints case diagnostics and summary.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest 2 and a host-compatible tclllama 0.1.0 build.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Reads local GGUF files. Embeddings are ordered Tcl lists or f32le byte arrays.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    The first argument selects the package directory (default build/local). embeddingModel
+#    requires an existing TCLLLAMA_TEST_EMBEDDING_MODEL path with compatible model-default
+#    attention and pooling. decoderModel requires TCLLLAMA_TEST_DECODER_MODEL and expects a
+#    2048-dimensional causal decoder. nativeCallProbe is available only in a testing build.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh tests/embeddings_batch.test ?package-directory?
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    P1 selects and loads the package and prepares the suite. P2 runs fixture-dependent and
+#    unconditional cases. P3 reports outcomes. Read Failed in the Tcltest summary for the
+#    outcome. This script ends at cleanupTests.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Run in a dedicated interpreter. The suite clears argv and argc and imports ::tcltest::test.
+#    The call probe counts binding submissions to the native API. These tests check vectors,
+#    order and tolerances without evaluating semantic quality or accelerator execution.
+#
+# ========================================================================
 
+# --- P1. Select the package and initialize Tcltest
 set packageDir [file normalize [expr {$argc ? [lindex $argv 0] : "build/local"}]]
 set argv {}
 set argc 0
@@ -17,21 +64,55 @@ namespace import ::tcltest::test
 lappend auto_path $packageDir
 package require tclllama 0.1.0
 
+# The constraint checks file existence. Compatibility depends on the supplied model.
 ::tcltest::testConstraint embeddingModel [expr {
     [info exists ::env(TCLLLAMA_TEST_EMBEDDING_MODEL)] &&
     [file isfile $::env(TCLLLAMA_TEST_EMBEDDING_MODEL)]
 }]
+# This path selects the causal decoder case with explicit MEAN pooling.
 ::tcltest::testConstraint decoderModel [expr {
     [info exists ::env(TCLLLAMA_TEST_DECODER_MODEL)] &&
     [file isfile $::env(TCLLLAMA_TEST_DECODER_MODEL)]
 }]
+# This command is registered only with TCLLLAMA_TESTING.
 ::tcltest::testConstraint nativeCallProbe [expr {
     [llength [info commands ::tclllama::test::embedding_eval_calls]] == 1
 }]
 
+##########
+##########
+## Namespace: ::embeddingBatch
+## Description: Provide numeric and binary oracles for batch embeddings.
+## Public API: None. Helpers support the script entry point.
+## Internal groups: Element-wise difference, Float32 decoding and Euclidean norm.
+## State: No persistent state.
+## Dependencies: Tcl binary and numeric commands.
+## Lifecycle: Helpers are defined before the tests and live until interpreter shutdown.
+## Restrictions: These operations compare representation and numerical output under the selected
+##    fixture.
 namespace eval ::embeddingBatch {}
 
-# Return the maximum coordinate-wise absolute difference between equal vectors.
+##########
+# ::embeddingBatch::maxAbsoluteDifference
+#
+# Description:
+#    Find the largest coordinate difference.
+#
+# Syntax:
+#    ::embeddingBatch::maxAbsoluteDifference left right
+#
+# Arguments:
+#    left - Numeric list.
+#    right - Reference numeric list.
+#
+# Returns:
+#    Maximum absolute difference or Inf when lengths differ. Two empty lists produce 0.0.
+#
+# Errors:
+#    Invalid list or numeric values can raise Tcl errors.
+#
+# Side effects:
+#    None.
 proc ::embeddingBatch::maxAbsoluteDifference {left right} {
     if {[llength $left] != [llength $right]} {
         return Inf
@@ -39,26 +120,79 @@ proc ::embeddingBatch::maxAbsoluteDifference {left right} {
     set maximum 0.0
     foreach a $left b $right {
         set difference [expr {abs(double($a) - double($b))}]
-        if {$difference > $maximum} {set maximum $difference}
+        if {$difference > $maximum} {
+            set maximum $difference
+        }
     }
     return $maximum
 }
 
-# Decode explicitly little-endian IEEE-754 Float32 bytes using Tcl 8.6's `r` code.
+##########
+# ::embeddingBatch::decodeF32le
+#
+# Description:
+#    Decode IEEE-754 Float32 input in little-endian order.
+#
+# Syntax:
+#    ::embeddingBatch::decodeF32le bytes
+#
+# Arguments:
+#    bytes - Byte string containing complete 4-byte coordinates.
+#
+# Returns:
+#    Tcl list from binary scan r*.
+#
+# Errors:
+#    Binary scanning errors propagate.
+#
+# Side effects:
+#    None.
+#
+# Dependencies:
+#    Tcl 8.6 binary scan.
+#
+# Preconditions:
+#    The caller verifies the encoded length against the vector dimension.
 proc ::embeddingBatch::decodeF32le {bytes} {
     binary scan $bytes r* values
     return $values
 }
+##########
+# ::embeddingBatch::norm
+#
+# Description:
+#    Compute the Euclidean norm of the coordinates.
+#
+# Syntax:
+#    ::embeddingBatch::norm values
+#
+# Arguments:
+#    values - Numeric Tcl list.
+#
+# Returns:
+#    Square root of the sum of squared values.
+#
+# Errors:
+#    Invalid list or numeric input can raise Tcl errors.
+#
+# Side effects:
+#    None.
 proc ::embeddingBatch::norm {values} {
     set sum 0.0
-    foreach value $values {set sum [expr {$sum + double($value) * double($value)}]}
+    foreach value $values {
+        set sum [expr {$sum + double($value) * double($value)}]
+    }
     return [expr {sqrt($sum)}]
 }
 
+# --- P2. Execute the case declarations
+# Check embed_batch registration without a model.
 test embeddings-batch-api-1.1 {Batch command is registered} -body {
     list [llength [info commands ::llama::embed_batch]]
 } -result {1}
 
+# Compare ordered outputs for three texts at 1e-4 absolute tolerance, selected reversed rows and
+# duplicate inputs at 1e-5.
 test embeddings-batch-native-1.1 {One native batch preserves order and matches individual vectors} \
         -constraints embeddingModel -body {
     set model [llama::model_load $::env(TCLLLAMA_TEST_EMBEDDING_MODEL)]
@@ -72,7 +206,9 @@ test embeddings-batch-native-1.1 {One native batch preserves order and matches i
             {A third document with a few more words.}]
         set batch [llama::embed_batch $context $texts]
         set individual {}
-        foreach text $texts {lappend individual [llama::embed $context $text]}
+        foreach text $texts {
+            lappend individual [llama::embed $context $text]
+        }
         set dimensions [dict get [llama::info $context] model n_embd_out]
         set matches 1
         foreach batched $batch single $individual {
@@ -93,11 +229,15 @@ test embeddings-batch-native-1.1 {One native batch preserves order and matches i
         list [llength $batch] [expr {$dimensions > 0}] $matches $orderMatches $duplicateMatches \
             [dict get [llama::info $context] context_kind]
     } finally {
-        if {$context ne {}} {llama::context_free $context}
+        if {$context ne {}} {
+            llama::context_free $context
+        }
         llama::model_free $model
     }
 } -result {3 1 1 1 1 embedding}
 
+# Reset the test-only counter for each route. Require one native submission for the two-text
+# batch and two for the individual calls.
 test embeddings-batch-native-1.1a {Two texts use one native evaluation while individual calls use two} \
         -constraints {embeddingModel nativeCallProbe} -body {
     set model [llama::model_load $::env(TCLLLAMA_TEST_EMBEDDING_MODEL)]
@@ -116,11 +256,15 @@ test embeddings-batch-native-1.1a {Two texts use one native evaluation while ind
         set individualCalls [::tclllama::test::embedding_eval_calls]
         list $batchCalls $individualCalls
     } finally {
-        if {$context ne {}} {llama::context_free $context}
+        if {$context ne {}} {
+            llama::context_free $context
+        }
         llama::model_free $model
     }
 } -result {1 2}
 
+# Check four bytes per Float32 coordinate, decode little-endian bytes, compare the first vector
+# with list output at 1e-7 and individual output at 1e-4, and check its unit norm.
 test embeddings-batch-native-1.2 {Binary Float32 is little-endian, dimensioned and round-trips} \
         -constraints embeddingModel -body {
     set model [llama::model_load $::env(TCLLLAMA_TEST_EMBEDDING_MODEL)]
@@ -148,11 +292,15 @@ test embeddings-batch-native-1.2 {Binary Float32 is little-endian, dimensioned a
         list $sizeOK $roundTrip [expr {$firstHex eq $expectedHex}] \
             [expr {abs([::embeddingBatch::norm $decoded] - 1.0) < 1.0e-5}]
     } finally {
-        if {$context ne {}} {llama::context_free $context}
+        if {$context ne {}} {
+            llama::context_free $context
+        }
         llama::model_free $model
     }
 } -result {1 1 1 1}
 
+# Check the returned empty list and rejection of sequence-count, empty-text, format and
+# combined-capacity cases. Require one valid vector after the errors.
 test embeddings-batch-native-1.3 {Empty lists are no-ops; invalid batches preserve context reuse} \
         -constraints embeddingModel -body {
     set model [llama::model_load $::env(TCLLLAMA_TEST_EMBEDDING_MODEL)]
@@ -165,17 +313,22 @@ test embeddings-batch-native-1.3 {Empty lists are no-ops; invalid batches preser
         set tooMany [catch {llama::embed_batch $context [lrepeat 5 {small text}]}]
         set emptyText [catch {llama::embed_batch $context [list valid {}]}]
         set formatError [catch {llama::embed_batch $context {valid} -format native}]
-        set overCapacity [catch {llama::embed_batch $context [lrepeat 4 {one two three four five six seven eight nine ten}]}]
+        set overCapacity \
+            [catch {llama::embed_batch $context [lrepeat 4 {one two three four five six seven eight nine ten}]}]
         set afterError [llama::embed_batch $context [list {still works}]]
         set dimension [dict get [llama::info $context] model n_embd_out]
         list [llength $empty] $tooMany $emptyText $formatError $overCapacity \
             [expr {[llength $afterError] == 1 && [llength [lindex $afterError 0]] == $dimension}]
     } finally {
-        if {$context ne {}} {llama::context_free $context}
+        if {$context ne {}} {
+            llama::context_free $context
+        }
         llama::model_free $model
     }
 } -result {0 1 1 1 1 1}
 
+# Use explicit causal MEAN on the decoder. Require two vectors of dimension 2048, agreement with
+# individual results at 1e-4 and n_past zero.
 test embeddings-batch-native-1.4 {Decoder-only causal contexts batch independent sequences} \
         -constraints decoderModel -body {
     set model [llama::model_load $::env(TCLLLAMA_TEST_DECODER_MODEL)]
@@ -193,15 +346,21 @@ test embeddings-batch-native-1.4 {Decoder-only causal contexts batch independent
         set matches 1
         foreach one $actual two $expected {
             if {[llength $one] != $dimension ||
-                [::embeddingBatch::maxAbsoluteDifference $one $two] > 1.0e-4} {set matches 0}
+                [::embeddingBatch::maxAbsoluteDifference $one $two] > 1.0e-4} {
+                set matches 0
+            }
         }
         list [llength $actual] $dimension $matches [dict get [llama::info $context] n_past]
     } finally {
-        if {$context ne {}} {llama::context_free $context}
+        if {$context ne {}} {
+            llama::context_free $context
+        }
         llama::model_free $model
     }
 } -result {2 2048 1 0}
 
+# Check the retained-model guard and compare a single context before and after another context
+# batches and is freed.
 test embeddings-batch-native-1.5 {Batched and single embedding contexts sharing one model remain independent} \
         -constraints embeddingModel -body {
     set model [llama::model_load $::env(TCLLLAMA_TEST_EMBEDDING_MODEL)]
@@ -222,10 +381,15 @@ test embeddings-batch-native-1.5 {Batched and single embedding contexts sharing 
         set actual [llama::embed $singleContext {independent shared model context}]
         list $refused [expr {[::embeddingBatch::maxAbsoluteDifference $expected $actual] < 1.0e-5}]
     } finally {
-        if {$batchContext ne {}} {llama::context_free $batchContext}
-        if {$singleContext ne {}} {llama::context_free $singleContext}
+        if {$batchContext ne {}} {
+            llama::context_free $batchContext
+        }
+        if {$singleContext ne {}} {
+            llama::context_free $singleContext
+        }
         llama::model_free $model
     }
 } -result {1 1}
 
+# --- P3. Release suite resources and report outcomes
 ::tcltest::cleanupTests

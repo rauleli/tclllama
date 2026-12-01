@@ -1,16 +1,75 @@
 #!/usr/bin/env tclsh
-# model_controls.test -- Native metadata, thread controls and control vectors.
-# Tests context-local ownership and replacement with existing local GGUFs.
-# Requires Tcl 8.6, tcltest and tclllama 0.1.0; no downloaded fixtures.
+# ========================================================================
+# model_controls.test -- Model metadata, context controls and LoRA lifetime
+# Project: Tcl-Llama
+# Module: Binding regression tests
+# License: MIT (repository LICENSE).
+#
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Exercise scalar metadata, context-local threads and vectors, LoRA references and guards
+#    during inference or replacement.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest suite. Prints case and summary results.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest 2 and a host-compatible tclllama 0.1.0 build.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Reads local model and adapter files. The optional LoRA fixture supplies metadata without
+#    learned tensors.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    The first argument selects the package directory. With no argument the script appends an empty path
+#    to auto_path. model and syntheticLora test only whether their
+#    environment variables are set. Supply a compatible generative GGUF in TCLLLAMA_TEST_MODEL
+#    and, for LoRA cases, a compatible synthetic adapter in TCLLLAMA_TEST_LORA.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh tests/model_controls.test ?package-directory?
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    P1 resolves the package, consumes command-line arguments and loads Tcltest and the binding.
+#    P2 runs constrained and unconditional cases. P3 reports the results. Finishes with
+#    cleanupTests; the Tcltest Failed count is the suite outcome.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Run in a dedicated Tcl interpreter; the suite changes auto_path, clears argv and argc and
+#    imports the test command. Adapter assertions cover metadata and retained ownership. The
+#    tests use a zero control vector and do not measure trained adaptation or output quality.
+#
+# ========================================================================
+
+# --- P1. Resolve test inputs and load the package
 set packageDir [file normalize [lindex $argv 0]]
 set argv {}; set argc 0
 package require tcltest 2
 namespace import ::tcltest::test
 lappend auto_path $packageDir
 package require tclllama 0.1.0
+# The model constraint checks presence only. The caller supplies a readable model.
 ::tcltest::testConstraint model [info exists ::env(TCLLLAMA_TEST_MODEL)]
 
 # Runs a short native round trip with control data owned by only one context.
+# --- P2. Run the case declarations
+# Compare scalar metadata index and key queries, apply zero vector and thread settings on one
+# context, then check restoration behavior and sibling isolation.
 test model-controls-1.1 {Scalar metadata and context-local configuration} -constraints model -body {
     set m [llama::model_load $::env(TCLLLAMA_TEST_MODEL)]
     set a [llama::context_create $m 512 -options {n_threads 2 n_threads_batch 2}]
@@ -24,7 +83,9 @@ test model-controls-1.1 {Scalar metadata and context-local configuration} -const
         set count [expr {[dict get $props n_embd] * ([dict get $props n_layer] - 1)}]
         set vector [lrepeat $count 0.0]
         llama::lora apply $a {}
-        if {![catch {llama::lora load $m /nonexistent-adapter.gguf}]} {error "missing LoRA accepted"}
+        if {![catch {llama::lora load $m /nonexistent-adapter.gguf}]} {
+            error "missing LoRA accepted"
+        }
         llama::context_control $a control_vector $vector
         llama::context_control $a threads 1 2
         llama::prefill $a [llama::tokenize $a {test restored control context}]
@@ -50,6 +111,8 @@ test model-controls-1.1 {Scalar metadata and context-local configuration} -const
     }
 } -result {1 1 {1 2} {2 2} 1 0}
 
+# Reject bad metadata, thread and vector arguments while retaining the requested threads and
+# empty position.
 test model-controls-1.2 {Validation precedes native configuration} -constraints model -body {
     set m [llama::model_load $::env(TCLLLAMA_TEST_MODEL)]
     set h [llama::context_create $m 512 -options {n_threads 2 n_threads_batch 2}]
@@ -70,6 +133,8 @@ test model-controls-1.2 {Validation precedes native configuration} -constraints 
 # A caller generates them with the lora-fixture make target; absence is a skip.
 ::tcltest::testConstraint syntheticLora [info exists ::env(TCLLLAMA_TEST_LORA)]
 
+# Apply one adapter at different scales, reject active free, duplicates and nonfinite scale,
+# then exercise rename, state replacement and retained sibling use.
 test model-controls-1.3 {Synthetic adapter references and restoration across shared contexts} -constraints {model syntheticLora} -body {
     set m [llama::model_load $::env(TCLLLAMA_TEST_MODEL)]
     set a [llama::context_create $m 512 -options {n_threads 2 n_threads_batch 2}]
@@ -102,7 +167,9 @@ test model-controls-1.3 {Synthetic adapter references and restoration across sha
         list $retained $duplicate $invalid [dict get $metadata invocation_tokens] \
             [dict get $metadata metadata adapter.type]
     } finally {
-        if {$a ne {}} {llama::context_free $a}
+        if {$a ne {}} {
+            llama::context_free $a
+        }
         llama::context_free $b
         catch {rename ::renamedAdapter {}}
         catch {llama::lora free $l}
@@ -110,6 +177,8 @@ test model-controls-1.3 {Synthetic adapter references and restoration across sha
     }
 } -result {1 1 1 {} lora}
 
+# Reject explicit model free while an adapter refers to it, delete the model command and verify
+# adapter metadata remains available until free.
 test model-controls-1.4 {Adapter owns model after model command deletion} -constraints {model syntheticLora} -body {
     set m [llama::model_load $::env(TCLLLAMA_TEST_MODEL)]
     set l [llama::lora load $m $::env(TCLLLAMA_TEST_LORA)]
@@ -120,27 +189,64 @@ test model-controls-1.4 {Adapter owns model after model command deletion} -const
     list $guarded $kind [catch {llama::lora info $l}]
 } -result {1 lora 1}
 
-# Invoked by generation to verify that new controls respect the occupied guard.
+##########
+# ::controlBusy
+#
+# Description:
+#    Try reentrant thread and LoRA changes and capture their statuses.
+#
+# Syntax:
+#    ::controlBusy text
+#
+# Arguments:
+#    text - Delivered generation fragment, ignored.
+#
+# Returns:
+#    List of two Tcl catch statuses.
+#
+# Errors:
+#    Binding errors from the two calls are caught.
+#
+# Side effects:
+#    Writes controlBusyResult for the test assertion.
+#
+# Dependencies:
+#    llama::context_control and llama::lora.
+#
+# Preconditions:
+#    controlBusyHandle identifies the active context.
+#
+# Execution cycle:
+#    Called synchronously on output delivery by generate. Changes should be rejected while that
+#        handle is busy.
 proc controlBusy {text} {
     set ::controlBusyResult [list \
         [catch {llama::context_control $::controlBusyHandle threads 1 1}] \
         [catch {llama::lora apply $::controlBusyHandle {}}]]
 }
 
+# During output, record rejected control calls on the busy handle. After generation, reject
+# invalid changes without altering the measured position.
 test model-controls-1.5 {Busy handles and malformed inputs preserve state} -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 -options {n_threads 2 n_threads_batch 2}]
     try {
+        # These callback globals are local to the test process and outlive the case.
         set ::controlBusyHandle $h
         set ::controlBusyResult {}
-        llama::generate $h {say hello} -max_tokens 2 -options {grammar {root ::= "ab"}} -callback controlBusy
+        llama::generate $h {say hello} -max_tokens 2 -options {grammar {root ::= "ab"}} -callback \
+            controlBusy
         set before [llama::get_context $h]
         set invalid [catch {llama::lora apply $h {{unknown 1}}}]
         set blocked [catch {llama::context_control $h control_vector {}}]
         list $::controlBusyResult $invalid $blocked [expr {$before == [llama::get_context $h]}]
-    } finally {llama::free $h}
+    } finally {
+        llama::free $h
+    }
 } -result {{1 1} 1 1 1}
 
 
+# Apply representative load-only and context-only options, generate once, and reject out-of-
+# scope, out-of-range and malformed settings.
 test model-controls-1.6 {New native creation options retain scope and validation} -constraints model -body {
     set m [llama::model_load $::env(TCLLLAMA_TEST_MODEL) -options {
         split_mode 0 load_mode 1 lazy_mode 0 use_extra_bufts true no_host false load_mtp false
@@ -155,10 +261,16 @@ test model-controls-1.6 {New native creation options retain scope and validation
                 [catch {llama::model_load $::env(TCLLLAMA_TEST_MODEL) -options {split_mode 4}}] \
                 [catch {llama::model_load $::env(TCLLLAMA_TEST_MODEL) -options {lazy_mode 3}}] \
                 [catch {llama::context_create $m 512 -options {kv_unified invalid}}]
-        } finally {llama::context_free $h}
-    } finally {llama::model_free $m}
+        } finally {
+            llama::context_free $h
+        }
+    } finally {
+        llama::model_free $m
+    }
 } -result {1 1 1 1}
 
+# Give a child two contexts retaining an adapter after public model and adapter commands are
+# deleted, then delete the child.
 test model-controls-1.7 {Interpreter destruction releases contexts and adapter references} -constraints {model syntheticLora} -body {
     set child [interp create]
     try {
@@ -176,8 +288,11 @@ test model-controls-1.7 {Interpreter destruction releases contexts and adapter r
             rename $m {}
             rename $l {}
         }
-    } finally {interp delete $child}
+    } finally {
+        interp delete $child
+    }
     return ok
 } -result ok
 
+# --- P3. Write Tcltest results
 ::tcltest::cleanupTests

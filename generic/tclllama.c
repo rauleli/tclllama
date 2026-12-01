@@ -1,11 +1,77 @@
-/*
- * tclllama.c - Tcl binding for llama.cpp; package version comes from TEA.
+/**
+ * ========================================================================
+ * @file tclllama.c
+ * @brief Implement the Tcl binding for llama.cpp.
+ * Project: Tcl-Llama
+ * Module: Native Tcl binding
+ * License: MIT
  *
- * Public commands are registered by Tclllama_Init. This file owns model
- * handles and implements model loading, generation, chat, tokenization and
- * related inspection commands. It requires Tcl 8.6 and the llama.cpp API
- * revision selected by the project build. See API.md for the public command
- * contract. The project license applies.
+ * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+ * @par Description:
+ * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+ *     Bind model loading, generation, chat, embeddings, tokenization, state
+ *     management, and model and GGUF inspection to Tcl commands.
+ *
+ * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+ * @par Public API:
+ * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+ *     Tclllama_Init registers the tclllama package and its llama::* commands.
+ *     See API.md for Tcl command signatures, results, and handle rules.
+ *
+ * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+ * @par Dependencies:
+ * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+ *     Tcl 8.6 headers and runtime. The local recipe uses direct Tcl API
+ *     references resolved by the host Tcl runtime at load time. The TEA
+ *     recipe defines USE_TCL_STUBS and links the configured Tcl stub library.
+ *     Both use a C++11 compiler for this file and the project-selected
+ *     llama.cpp, GGML, and GGUF headers and libraries. The binding also uses
+ *     the stream buffer, sampling guard, and schema adapter.
+ *
+ * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+ * @par Files:
+ * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+ *     Reads models, adapters, GGUF metadata, and saved native state from
+ *     caller-selected files. State export can write to a caller-selected file.
+ *
+ * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+ * @par Configuration:
+ * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+ *     The generated tclllama_version.h supplies the package version.
+ *     TCLLLAMA_TESTING enables private probes and fault injection.
+ *
+ * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+ * @par Usage:
+ * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+ *     Use package require tclllama after installing the package.
+ *     Pass the returned handles to llama::* operations documented in API.md.
+ *
+ * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+ * @par Lifecycle:
+ * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+ *     Initialization brings up the backend and registers commands in one Tcl
+ *     interpreter. Model and context commands represent separate resources.
+ *     Contexts retain their model owner until their native context is freed.
+ *     Deleting a context command invalidates its handle immediately and defers
+ *     state destruction while the state is preserved by an active operation.
+ *
+ * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+ * @par Restrictions:
+ * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+ *     Model and context handles belong to the interpreter that registered them.
+ *     Use them on that interpreter's thread. Busy checks govern reentrancy.
+ *
+ * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+ * @par Changelog:
+ * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+ *     See CHANGELOG.md for the package history, including the native binding.
+ *
+ * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+ * @par References:
+ * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+ *     API.md and BUILDING.md.
+ *
+ * ========================================================================
  */
 
 #include <tcl.h>
@@ -36,205 +102,430 @@
 extern "C" {
 #endif
 
+
+// ---------- Sampling and inference snapshots ----------
+
+/**
+ * @brief Copyable configuration used to build sampler chains.
+ * String and vector members own their contents. Scalar fields are populated
+ * by the caller before use. The configuration carries no native sampler.
+ */
 struct SamplingOptions {
-    float temp, top_p, min_p, repeat_penalty;
-    float presence_penalty, frequency_penalty, mirostat_tau, mirostat_eta;
-    float typical_p, dry_multiplier, dry_base, xtc_probability, xtc_threshold;
-    float temperature_delta, temperature_exponent, top_n_sigma;
-    float adaptive_p_target, adaptive_p_decay;
-    int32_t top_k, repeat_last_n, n_predict, mirostat, seed;
-    int32_t dry_allowed_length, dry_penalty_last_n;
-    std::string grammar;
-    std::string json_schema;
-    std::vector<llama_logit_bias> logit_bias;
-    std::vector<std::string> dry_sequence_breakers;
+    float temp, ///< Sampling temperature.
+        top_p, ///< Cumulative probability cutoff.
+        min_p, ///< Minimum probability relative to the most likely token.
+        repeat_penalty; ///< Repetition penalty factor.
+    float presence_penalty, ///< Penalty for previously seen tokens.
+        frequency_penalty, ///< Penalty weighted by token frequency.
+        mirostat_tau, ///< Target surprise for Mirostat.
+        mirostat_eta; ///< Learning rate for Mirostat.
+    float typical_p, ///< Probability cutoff for locally typical sampling.
+        dry_multiplier, ///< Strength of the DRY repetition penalty.
+        dry_base, ///< Exponential base of the DRY penalty.
+        xtc_probability, ///< Probability of applying XTC.
+        xtc_threshold; ///< Candidate probability threshold for XTC.
+    float temperature_delta, ///< Range adjustment for dynamic temperature.
+        temperature_exponent, ///< Entropy exponent for dynamic temperature.
+        top_n_sigma; ///< Number of standard deviations used by top-n-sigma.
+    float adaptive_p_target, ///< Target probability for Adaptive-P.
+        adaptive_p_decay; ///< Adaptation decay for Adaptive-P.
+    int32_t top_k, ///< Candidate count for top-k sampling.
+        repeat_last_n, ///< Token history window for repetition penalties.
+        n_predict, ///< Requested generation token limit.
+        mirostat, ///< Mirostat mode selector.
+        seed; ///< Requested sampling seed.
+    int32_t dry_allowed_length, ///< Allowed repeated sequence length in tokens.
+        dry_penalty_last_n; ///< Token history window for DRY.
+    std::string grammar; ///< Grammar text.
+    std::string json_schema; ///< JSON schema text.
+    std::vector<llama_logit_bias> logit_bias; ///< Token-specific logit adjustments.
+    std::vector<std::string> dry_sequence_breakers; ///< Text fragments that break DRY matching.
 };
 
-/* A sequence owns its sampler, immutable-after-start options and last logits. */
+/**
+ * @brief Live sampling state associated with one sequence.
+ * Owns its sampler, copied options, and cached logits. The sequence start
+ * and finish flags track generation independently of the main context sampler.
+ */
 struct SequenceSampling {
-    SamplingOptions options;
-    llama_sampler *sampler;
-    std::vector<float> logits;
-    bool started, finished;
-    explicit SequenceSampling(const SamplingOptions &o) : options(o), sampler(NULL), started(false), finished(false) {}
-    ~SequenceSampling() { if (sampler) llama_sampler_free(sampler); }
+    SamplingOptions options; ///< Copied sequence sampling configuration.
+    llama_sampler *sampler; ///< Owned sampler, if installed.
+    std::vector<float> logits; ///< Cached logits for sequence-local sampling.
+    bool started, ///< Whether sequence generation has started.
+        finished; ///< Whether sequence generation has finished.
+    /**
+     * @brief Copy the requested options and initialize an idle sequence.
+     * @param[in] o Options copied into this sequence.
+     * @throws std::bad_alloc If allocation is required and fails during the copy.
+     * @post No sampler is installed, the logits are empty, and both flags are false.
+     */
+    explicit SequenceSampling(const SamplingOptions &o)
+        : options(o), sampler(NULL), started(false), finished(false) {
+    }
+    /**
+     * @brief Release the installed sampler if present.
+     * The options and logits are destroyed with the sequence.
+     */
+    ~SequenceSampling() {
+        if (sampler)
+            llama_sampler_free(sampler);
+    }
 };
 
-/* A sequence snapshot owns a clone of that sequence's mutable sampler state. */
+/**
+ * @brief Saved sampling state for one sequence slot.
+ * When populated, owns copied options and logits and any cloned sampler.
+ * The presence flag distinguishes a captured sequence from an empty slot.
+ */
 struct SequenceSnapshot {
-    bool present;
-    bool started;
-    bool finished;
-    SamplingOptions options;
-    std::vector<float> logits;
-    llama_sampler *sampler;
+    bool present; ///< Whether a sequence was captured.
+    bool started; ///< Whether sequence generation has started.
+    bool finished; ///< Whether sequence generation has finished.
+    SamplingOptions options; ///< Copied sequence sampling configuration.
+    std::vector<float> logits; ///< Cached logits for sequence-local sampling.
+    llama_sampler *sampler; ///< Owned clone of the sequence sampler, if captured.
 
-    SequenceSnapshot() : present(false), started(false), finished(false), sampler(NULL) {}
-    ~SequenceSnapshot() { if (sampler) llama_sampler_free(sampler); }
+    /**
+     * @brief Initialize an absent sequence snapshot.
+     * @post The presence and generation flags are false and the sampler is null.
+     * Scalar options have no saved values until a sequence is captured.
+     */
+    SequenceSnapshot() : present(false), started(false), finished(false), sampler(NULL) {
+    }
+    /**
+     * @brief Free the cloned sampler if present and destroy the saved values.
+     */
+    ~SequenceSnapshot() {
+        if (sampler)
+            llama_sampler_free(sampler);
+    }
 };
 
-/* A snapshot belongs to one handle and owns native plus logical inference state. */
+/**
+ * @brief Native state bytes and logical inference state saved for one handle.
+ * The native bytes use malloc-compatible storage. The main sampler clone
+ * and byte buffer are released by FreeSnapshot. Sequence snapshots own their
+ * own sampler clones and are managed by unique pointers.
+ */
 struct InferenceSnapshot {
-    uint8_t *data;
-    size_t size;
-    int n_past;
-    bool multisequence;
-    bool sequence_generation;
-    bool fork_pending;
-    SamplingOptions options;
-    struct llama_sampler *sampler;
-    std::vector<int> sequence_positions;
+    uint8_t *data; ///< Owned serialized native state.
+    size_t size; ///< Length of the native state buffer in bytes.
+    int n_past; ///< Saved main-context token position.
+    bool multisequence; ///< Whether multisequence state was captured.
+    bool sequence_generation; ///< Saved sequence-local generation mode.
+    bool fork_pending; ///< Saved pending-fork flag.
+    SamplingOptions options; ///< Saved context sampling configuration.
+    struct llama_sampler *sampler; ///< Owned clone of the context sampler.
+    std::vector<int> sequence_positions; ///< Saved sequence-local token positions.
+    /** @brief Owned snapshots of individual sequence slots. */
     std::vector<std::unique_ptr<SequenceSnapshot> > sequences;
 
-    InferenceSnapshot() : data(NULL), size(0), n_past(0), multisequence(false),
-        sequence_generation(false), fork_pending(false), sampler(NULL) {}
+    /**
+     * @brief Initialize an empty snapshot.
+     * @post The native storage and sampler are null, counts are zero, and the
+     *       sequence mode flags are false. Saved options are filled at capture.
+     */
+    InferenceSnapshot()
+        : data(NULL), size(0), n_past(0), multisequence(false), sequence_generation(false),
+          fork_pending(false), sampler(NULL) {
+    }
 };
 
+/**
+ * @brief Destroy an inference snapshot and the resources it owns.
+ * @param[in] snapshot Snapshot to consume, or null for a no-op.
+ * Releases the main sampler and native byte buffer before deleting the
+ * snapshot. Deletion also releases the saved sequence snapshots.
+ */
 static void FreeSnapshot(InferenceSnapshot *snapshot) {
-    if (!snapshot) return;
-    if (snapshot->sampler) llama_sampler_free(snapshot->sampler);
+    if (!snapshot) {
+        return;
+    }
+    if (snapshot->sampler) {
+        llama_sampler_free(snapshot->sampler);
+    }
     free(snapshot->data);
     delete snapshot;
 }
 
-/* A model owner is shared by its Tcl model command and its context handles.
- * Contexts retain it until their native llama_context has been destroyed. */
+
+// ---------- Model and metadata ownership ----------
+
+/**
+ * @brief Shared owner of a native model and its load-option storage.
+ * A model command, each retained context, and each live LoRA owner can hold
+ * a reference. The context count tracks only contexts. The load vectors keep
+ * memory for native device selection, tensor splits, and metadata overrides.
+ * The command and interpreter identify the Tcl handle while it exists.
+ * The closing flag invalidates that handle. The busy flag tracks operations
+ * on the shared model. References and flags are managed on the owning Tcl thread.
+ */
 struct LlamaModelOwner {
-    Tcl_Interp *interp;
-    Tcl_Command command;
-    struct llama_model *model;
-    std::vector<ggml_backend_dev_t> load_devices;
-    std::vector<float> load_tensor_split;
+    Tcl_Interp *interp; ///< Interpreter that owns the Tcl command.
+    Tcl_Command command; ///< Tcl command token, null when no command is installed.
+    struct llama_model *model; ///< Owned native model, if loaded.
+    std::vector<ggml_backend_dev_t> load_devices; ///< Backing storage for the native device list.
+    std::vector<float> load_tensor_split; ///< Backing storage for the tensor split array.
+    /** @brief Backing storage for native metadata overrides. */
     std::vector<llama_model_kv_override> load_overrides;
-    size_t references;
-    size_t context_count;
-    bool closing;
-    bool busy;
+    size_t references; ///< Number of retained ownership references.
+    size_t context_count; ///< Number of retained context references.
+    bool closing; ///< Whether the model command has been invalidated.
+    bool busy; ///< Whether an operation is using the shared model.
 
+    /**
+     * @brief Start model ownership with one reference and no registered command.
+     * @param[in] owner_interp Interpreter associated with this owner.
+     * @param[in] native_model Native model to own, or null pending model load.
+     * @post No context is retained and neither closing nor busy is set.
+     * Release the initial reference through ModelOwnerRelease.
+     */
     LlamaModelOwner(Tcl_Interp *owner_interp, struct llama_model *native_model)
-        : interp(owner_interp), command(NULL), model(native_model), references(1),
-          context_count(0), closing(false), busy(false) {}
+        : interp(owner_interp), command(NULL), model(native_model), references(1), context_count(0),
+          closing(false), busy(false) {
+    }
 };
 
-/* A GGUF inspection handle owns only parsed metadata, never inference weights. */
+/**
+ * @brief Own parsed GGUF metadata for an inspection command.
+ * The interpreter and command identify the Tcl handle. Metadata inspection
+ * opens the file without allocating storage for tensor data.
+ */
 struct GgufOwner {
-    Tcl_Interp *interp;
-    Tcl_Command command;
-    struct gguf_context *gguf;
-    ~GgufOwner() { if (gguf) gguf_free(gguf); }
+    Tcl_Interp *interp; ///< Interpreter that owns the Tcl command.
+    Tcl_Command command; ///< Tcl command token, null when no command is installed.
+    struct gguf_context *gguf; ///< Owned parsed GGUF metadata context.
+    /**
+     * @brief Free the parsed GGUF context if present.
+     */
+    ~GgufOwner() {
+        if (gguf)
+            gguf_free(gguf);
+    }
 };
 
+/**
+ * @brief Retain a model on behalf of another context.
+ * @param[in,out] owner Live, non-null model owner.
+ * Increments both the reference count and the context count.
+ */
 static void ModelOwnerRetainContext(LlamaModelOwner *owner) {
     ++owner->references;
     ++owner->context_count;
 }
 
+/**
+ * @brief Release one reference and destroy the model at the last release.
+ * @param[in,out] owner Non-null owner with a live reference to consume.
+ * @post At zero references the native model, if present, is freed before
+ *       the owner and its load-option storage are destroyed.
+ */
 static void ModelOwnerRelease(LlamaModelOwner *owner) {
-    if (--owner->references != 0) return;
-    if (owner->model) llama_model_free(owner->model);
+    if (--owner->references != 0) {
+        return;
+    }
+    if (owner->model) {
+        llama_model_free(owner->model);
+    }
     delete owner;
 }
 
+/**
+ * @brief Release the model reference held for a context.
+ * @param[in,out] owner Live owner with a context reference to consume.
+ * @pre The context's native object has already been freed if it was created.
+ * Decrements the context count if nonzero, then releases the reference.
+ */
 static void ModelOwnerReleaseContext(LlamaModelOwner *owner) {
-    if (owner->context_count > 0) --owner->context_count;
+    if (owner->context_count > 0) {
+        --owner->context_count;
+    }
     ModelOwnerRelease(owner);
 }
 
-/* Adapter command and attached contexts retain the same native adapter. */
+
+// ---------- LoRA adapter ownership ----------
+
+/**
+ * @brief Share a native LoRA adapter among its Tcl command and attached contexts.
+ * The owner retains one model reference for the adapter's native lifetime.
+ * Each command or attachment that retains this owner contributes to refs.
+ */
 struct LoraOwner {
-    LlamaModelOwner *model;
-    llama_adapter_lora *adapter;
-    size_t refs;
+    LlamaModelOwner *model; ///< Retained model owner for the native adapter.
+    llama_adapter_lora *adapter; ///< Owned native LoRA adapter.
+    size_t refs; ///< Number of references held by the command and attachments.
 };
+/**
+ * @brief Release one adapter reference.
+ * @param[in,out] a Non-null adapter owner with a live reference to consume.
+ * The final release frees the adapter, releases its model reference, and
+ * deletes the owner, in that order.
+ */
 static void ReleaseLora(LoraOwner *a) {
-    if (--a->refs) return;
+    if (--a->refs) {
+        return;
+    }
     llama_adapter_lora_free(a->adapter);
     ModelOwnerRelease(a->model);
     delete a;
 }
+/**
+ * @brief Deleter for a native LoRA adapter held by a unique pointer.
+ */
 struct NativeLoraDeleter {
-    void operator()(llama_adapter_lora *p) const { llama_adapter_lora_free(p); }
+    /**
+     * @brief Dispose of the native adapter through the backend.
+     * @param[in] p Owned native adapter to free.
+     */
+    void operator()(llama_adapter_lora *p) const {
+        llama_adapter_lora_free(p);
+    }
 };
-static void DeleteLora(ClientData p) { ReleaseLora((LoraOwner *)p); }
-static int LoraHandleCmd(ClientData,Tcl_Interp *i,int,Tcl_Obj *const[]) {
-    Tcl_SetObjResult(i,Tcl_NewStringObj("use llama::lora with this adapter handle",-1)); return TCL_ERROR;
+/**
+ * @brief Release the adapter reference held by the Tcl command.
+ * @param[in] p Non-null LoRA owner supplied when the command was registered.
+ *
+ * @par Execution cycle
+ * Tcl calls this once when the command is deleted. Attachments retain
+ * their own references and can outlive the command.
+ */
+static void DeleteLora(ClientData p) {
+    ReleaseLora((LoraOwner *)p);
+}
+/**
+ * @brief Reject direct calls to an adapter handle.
+ * @param[in,out] i Interpreter that receives the diagnostic.
+ * @retval TCL_ERROR The result directs the caller to llama::lora.
+ * The unnamed ClientData carries the LoRA owner. This callback ignores it,
+ * the word count, and the command words. DeleteLora receives the owner on deletion.
+ *
+ * @par Execution cycle
+ * Tcl invokes this synchronously when the registered ::llama::lora_N command
+ * is called directly. The callback sets an error and leaves the handle live.
+ */
+static int LoraHandleCmd(ClientData, Tcl_Interp *i, int, Tcl_Obj *const[]) {
+    Tcl_SetObjResult(i, Tcl_NewStringObj("use llama::lora with this adapter handle", -1));
+    return TCL_ERROR;
 }
 
-/* ----------------- ESTRUCTURA DE ESTADO DE TCLLLAMA ----------------- */
-typedef struct {
-    Tcl_Interp *interp;
-    Tcl_Command command;
-    int closing;
-    int busy;
-    LlamaModelOwner *model_owner;
-    struct llama_model * model;
-    struct llama_context * ctx;
-    struct llama_sampler * sampler;
-    const struct llama_vocab * vocab;
-    struct llama_context_params context_params;
-    std::vector<std::pair<LoraOwner *,float> > *adapters;
-    std::vector<float> *control_vector;
-    int control_start, control_end;
-    InferenceSnapshot *snapshot;
-    std::vector<int> *sequence_positions; // -1: unregistered; sequence-local positions
-    std::vector<SequenceSampling *> *sequence_sampling;
-    bool sequence_generation;
-    bool sequence_fork_pending;
-    std::string *grammar;
-    std::string *json_schema;
-    std::vector<llama_logit_bias> *logit_bias;
-    std::vector<std::string> *dry_sequence_breakers;
-    
-    float   temp;
-    float   typical_p;
-    float   dry_multiplier;
-    float   dry_base;
-    float   xtc_probability;
-    float   xtc_threshold;
-    float   temperature_delta;
-    float   temperature_exponent;
-    float   top_n_sigma;
-    float   adaptive_p_target;
-    float   adaptive_p_decay;
-    int32_t top_k;
-    float   top_p;
-    float   min_p;
-    float   repeat_penalty;
-    int32_t repeat_last_n;
-    float   presence_penalty;
-    float   frequency_penalty;
-    int32_t mirostat;
-    float   mirostat_tau;
-    float   mirostat_eta;
-    int32_t seed;
-    int32_t dry_allowed_length;
-    int32_t dry_penalty_last_n;
-    
-    int32_t n_predict;
-    int32_t n_ctx;
-    int     n_past;
-    int     verbose;
-    int     native_state_only;
-    bool    embedding_context;
 
-    // Métricas de Telemetría (v7.0)
-    double  t_eval_ms;    // Tiempo de ingestión del prompt
-    double  t_gen_ms;     // Tiempo de generación de tokens
-    int     n_eval;       // Tokens ingeridos (prompt)
-    int     n_gen;        // Tokens generados (respuesta)
+// ---------- Context state and construction ----------
+
+/**
+ * @brief State owned by one Tcl context handle.
+ * The interpreter and command identify the handle. Closing marks command
+ * deletion, and busy marks an active operation. The state retains its model
+ * owner and borrows the native model and vocabulary from it. The native
+ * context, main sampler, snapshot, and sequence storage belong to the state.
+ * The adapter list retains LoRA owners and stores context-local scales.
+ * The control vector and layer bounds describe the control applied to this
+ * context. Sampling options include owned grammar, schema, bias, and breaker
+ * storage. Position and token counters describe the current inference state.
+ * The embedding flag selects the restricted embedding context interface.
+ * Use LlamaStateFree to tear down the resources and release Tcl-allocated storage.
+ */
+typedef struct {
+    Tcl_Interp *interp; ///< Interpreter that owns the Tcl command.
+    Tcl_Command command; ///< Tcl command token, null when no command is installed.
+    int closing; ///< Whether the context command has been invalidated.
+    int busy; ///< Whether an operation is using this context.
+    LlamaModelOwner *model_owner; ///< Retained owner of the underlying model.
+    struct llama_model *model; ///< Borrowed native model.
+    struct llama_context *ctx; ///< Owned native inference or embedding context.
+    struct llama_sampler *sampler; ///< Owned context sampler, if installed.
+    const struct llama_vocab *vocab; ///< Vocabulary borrowed from the native model.
+    struct llama_context_params context_params; ///< Parameters used to recreate the native context.
+    /** @brief Retained LoRA owners and their local scales. */
+    std::vector<std::pair<LoraOwner *,float> > *adapters;
+    std::vector<float> *control_vector; ///< Owned context-local control coefficients.
+    int control_start, ///< First layer bound passed to the control API.
+        control_end; ///< Last layer bound passed to the control API.
+    InferenceSnapshot *snapshot; ///< Owned inference snapshot, if saved.
+    std::vector<int> *sequence_positions; ///< Sequence-local positions, with -1 for an unregistered slot.
+    /** @brief Owned sequence slots and their sampling states. */
+    std::vector<SequenceSampling *> *sequence_sampling;
+    bool sequence_generation; ///< Whether sequence-local generation is enabled.
+    bool sequence_fork_pending; ///< Whether a fork is pending in this context.
+    std::string *grammar; ///< Owned grammar text, when allocated.
+    std::string *json_schema; ///< Owned JSON schema text, when allocated.
+    std::vector<llama_logit_bias> *logit_bias; ///< Owned token-specific biases, when allocated.
+    std::vector<std::string> *dry_sequence_breakers; ///< Owned DRY breaker strings, when allocated.
+
+    float temp; ///< Sampling temperature.
+    float typical_p; ///< Probability cutoff for locally typical sampling.
+    float dry_multiplier; ///< Strength of the DRY repetition penalty.
+    float dry_base; ///< Exponential base of the DRY penalty.
+    float xtc_probability; ///< Probability of applying XTC.
+    float xtc_threshold; ///< Candidate probability threshold for XTC.
+    float temperature_delta; ///< Range adjustment for dynamic temperature.
+    float temperature_exponent; ///< Entropy exponent for dynamic temperature.
+    float top_n_sigma; ///< Number of standard deviations used by top-n-sigma.
+    float adaptive_p_target; ///< Target probability for Adaptive-P.
+    float adaptive_p_decay; ///< Adaptation decay for Adaptive-P.
+    int32_t top_k; ///< Candidate count for top-k sampling.
+    float top_p; ///< Cumulative probability cutoff.
+    float min_p; ///< Minimum probability relative to the most likely token.
+    float repeat_penalty; ///< Repetition penalty factor.
+    int32_t repeat_last_n; ///< Token history window for repetition penalties.
+    float presence_penalty; ///< Penalty for previously seen tokens.
+    float frequency_penalty; ///< Penalty weighted by token frequency.
+    int32_t mirostat; ///< Mirostat mode selector.
+    float mirostat_tau; ///< Target surprise for Mirostat.
+    float mirostat_eta; ///< Learning rate for Mirostat.
+    int32_t seed; ///< Requested sampling seed.
+    int32_t dry_allowed_length; ///< Allowed repeated sequence length in tokens.
+    int32_t dry_penalty_last_n; ///< Token history window for DRY.
+
+    int32_t n_predict; ///< Requested generation token limit.
+    int32_t n_ctx; ///< Configured context size in tokens.
+    int n_past; ///< Current main-context token position.
+    int verbose; ///< Whether binding diagnostics are enabled.
+    int native_state_only; ///< Whether logical state is out of sync with native state.
+    bool embedding_context; ///< Whether the context was created for embeddings.
+
+    // --- Inference telemetry
+    double t_eval_ms; ///< Prompt ingestion time in milliseconds.
+    double t_gen_ms;  ///< Token generation time in milliseconds.
+    int n_eval;       ///< Prompt tokens evaluated.
+    int n_gen;        ///< Tokens generated.
 } LlamaState;
 
+/**
+ * @brief Next identity candidate shared by context and model handle creation.
+ * The creation paths reserve an ID atomically and check for Tcl name collisions.
+ * This counter does not synchronize the resources represented by a handle.
+ */
 static std::atomic<unsigned long long> next_handle_id(1);
-/* Reapply context-local control data to every temporary replacement context. */
+
+/**
+ * @brief Create a replacement native context with the handle's controls.
+ * @param[in] state Live context state supplying the borrowed model, context
+ *                  parameters, control vector, and attached adapter references.
+ * @return The new context owned by the caller, or null on creation failure,
+ *         control or adapter failure, or an exception.
+ *
+ * @par Ownership
+ * Free a successful result with llama_free before releasing its model.
+ * The source context remains installed throughout this call.
+ *
+ * @par Processing flow
+ * - P1. Allocate a temporary context or return null.
+ * - P2. Apply a nonempty control vector or release the temporary on failure.
+ * - P3. Apply attached adapters and scales if present, then transfer ownership.
+ */
 static llama_context *CreateConfiguredContext(LlamaState *state) {
     try {
+    // --- P1. Allocate a temporary context
     std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
         llama_init_from_model(state->model, state->context_params), llama_free);
     if (!ctx) return NULL;
+    // --- P2. Apply context control
     if (state->control_vector && !state->control_vector->empty() &&
         llama_set_adapter_cvec(ctx.get(), state->control_vector->data(),
             state->control_vector->size(), llama_model_n_embd(state->model),
             state->control_start, state->control_end) != 0) return NULL;
+    // --- P3. Apply adapters and transfer ownership
     if (state->adapters && !state->adapters->empty()) {
         std::vector<llama_adapter_lora *> adapters;
         std::vector<float> scales;
@@ -248,29 +539,58 @@ static llama_context *CreateConfiguredContext(LlamaState *state) {
     } catch (...) { return NULL; }
 }
 
-static LlamaState *GetLlamaState(Tcl_Interp *interp, Tcl_Obj *name,
-                                 bool allow_busy = false,
-                                 bool allow_embedding = false);
+/* GetLlamaState: see the contract at the definition below. */
+static LlamaState *GetLlamaState(
+    Tcl_Interp *interp, Tcl_Obj *name, bool allow_busy = false, bool allow_embedding = false);
+
+
+// ---------- Test-only probes and fault selection ----------
 
 #ifdef TCLLLAMA_TESTING
-/* Test-only one-shot fault selector; absent from ordinary package builds. */
+/**
+ * @brief Pending one-shot failure point shared by interpreters using this image.
+ * An empty selector means disarmed. A matching consumer clears it.
+ */
 static std::string tclllama_test_failure;
+/**
+ * @brief Count native embedding evaluations recorded by this test-build image.
+ * The value is shared by its interpreters and can be reset by the test command.
+ */
 static uint64_t tclllama_test_embedding_eval_calls = 0;
 
-/* Test-only counter for proving batching reaches one native evaluation call. */
-static int Llama_Test_EmbeddingEvalCalls_Cmd(ClientData cd, Tcl_Interp *interp,
-                                              int objc, Tcl_Obj *const objv[]) {
+/**
+ * @brief Read or reset the native embedding evaluation count.
+ * @param[in] cd Unused Tcl command client data.
+ * @param[in,out] interp Interpreter that receives the count or diagnostic.
+ * @param[in] objc Number of Tcl words including the command name.
+ * @param[in] objv Command words with an optional reset argument.
+ * @retval TCL_OK Result is the count as a Tcl wide integer, zero after reset.
+ * @retval TCL_ERROR The supplied argument list is invalid.
+ * Argument objects are borrowed for the invocation.
+ *
+ * @par Execution cycle
+ * Tcl calls ::tclllama::test::embedding_eval_calls ?reset? synchronously
+ * in test builds. The counter is shared and unsynchronized.
+ */
+static int Llama_Test_EmbeddingEvalCalls_Cmd(
+    ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     (void)cd;
     if (objc > 2 || (objc == 2 && strcmp(Tcl_GetString(objv[1]), "reset") != 0)) {
         Tcl_WrongNumArgs(interp, 1, objv, "?reset?");
         return TCL_ERROR;
     }
-    if (objc == 2) tclllama_test_embedding_eval_calls = 0;
-    Tcl_SetObjResult(interp, Tcl_NewWideIntObj(
-        (Tcl_WideInt)tclllama_test_embedding_eval_calls));
+    if (objc == 2)
+        tclllama_test_embedding_eval_calls = 0;
+    Tcl_SetObjResult(interp, Tcl_NewWideIntObj((Tcl_WideInt)tclllama_test_embedding_eval_calls));
     return TCL_OK;
 }
 
+/**
+ * @brief Consume the pending failure if it matches the named point.
+ * @param[in] point Non-null, NUL-terminated failure point name.
+ * @retval true The pending selector matched and has been cleared.
+ * @retval false The selector did not match and remains unchanged.
+ */
 static bool ConsumeTestFailure(const char *point) {
     if (tclllama_test_failure == point) {
         tclllama_test_failure.clear();
@@ -279,56 +599,115 @@ static bool ConsumeTestFailure(const char *point) {
     return false;
 }
 
-/* Private test-build command; arms one supported failure point. */
-static int Llama_Test_FailNext_Cmd(ClientData cd, Tcl_Interp *interp,
-                                  int objc, Tcl_Obj *const objv[]) {
+/**
+ * @brief Arm one of the supported one-shot fault injection points.
+ * @param[in] cd Unused Tcl command client data.
+ * @param[in,out] interp Interpreter that receives the point or diagnostic.
+ * @param[in] objc Number of Tcl words including the command name.
+ * @param[in] objv Command words containing exactly one point name after the command.
+ * @retval TCL_OK Result is the selected name, replacing any previously armed point.
+ * @retval TCL_ERROR Incorrect arity or unknown point. The selector is unchanged.
+ * @throws std::bad_alloc If assignment requires storage and allocation fails.
+ *
+ * @par Processing flow
+ * - P1. Require one argument and reject names outside the supported set.
+ * - P2. Store the accepted selector and return its name to Tcl.
+ *
+ * @par Execution cycle
+ * Tcl calls ::tclllama::test::fail_next point synchronously in test builds.
+ * Arguments are borrowed. The shared, unsynchronized selector stays armed
+ * until replaced or consumed at a matching point.
+ */
+static int Llama_Test_FailNext_Cmd(
+    ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     (void)cd;
+    // --- P1. Validate the requested fault point
     if (objc != 2) {
         Tcl_WrongNumArgs(interp, 1, objv, "fork_sampler_clone|fork_after_kv_copy|sequence_decode|batch_step_decode|snapshot_state_restore|snapshot_before_swap");
         return TCL_ERROR;
     }
     const char *point = Tcl_GetString(objv[1]);
-    static const char *allowed[] = {
-        "fork_sampler_clone", "fork_after_kv_copy", "sequence_decode",
-        "batch_step_decode", "snapshot_state_restore", "snapshot_before_swap"
-    };
+    static const char *allowed[] = {"fork_sampler_clone",
+        "fork_after_kv_copy",
+        "sequence_decode",
+        "batch_step_decode",
+        "snapshot_state_restore",
+        "snapshot_before_swap"};
     bool valid = false;
     for (const char *candidate : allowed) {
-        if (strcmp(point, candidate) == 0) valid = true;
+        if (strcmp(point, candidate) == 0)
+            valid = true;
     }
     if (!valid) {
         Tcl_SetObjResult(interp, Tcl_NewStringObj("Unknown test-only failure point", -1));
         return TCL_ERROR;
     }
+    // --- P2. Arm the selector
     tclllama_test_failure = point;
     Tcl_SetObjResult(interp, Tcl_NewStringObj(point, -1));
     return TCL_OK;
 }
 
-/* Test-only probe used to prove that two contexts reference the same native
- * llama_model pointer rather than independently loading the same GGUF path. */
-static int Llama_Test_SameModel_Cmd(ClientData cd, Tcl_Interp *interp,
-                                    int objc, Tcl_Obj *const objv[]) {
+/**
+ * @brief Test whether two eligible contexts share a model owner and native model.
+ * @param[in] cd Unused Tcl command client data.
+ * @param[in,out] interp Interpreter that resolves the handles and receives the result.
+ * @param[in] objc Number of Tcl words including the command name.
+ * @param[in,out] objv Command words containing two context handles. Tcl may cache lookups.
+ * @retval TCL_OK Boolean result comparing both owner and native model identity.
+ * @retval TCL_ERROR Incorrect arity or failed context lookup, including busy
+ *                   and embedding restrictions from the default lookup.
+ * Only borrows its Tcl objects and context states during the call.
+ *
+ * @par Execution cycle
+ * Tcl calls ::tclllama::test::same_model context_a context_b synchronously
+ * in test builds.
+ */
+static int Llama_Test_SameModel_Cmd(
+    ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     (void)cd;
     if (objc != 3) {
         Tcl_WrongNumArgs(interp, 1, objv, "context_a context_b");
         return TCL_ERROR;
     }
     LlamaState *first = GetLlamaState(interp, objv[1]);
-    if (!first) return TCL_ERROR;
+    if (!first)
+        return TCL_ERROR;
     LlamaState *second = GetLlamaState(interp, objv[2]);
-    if (!second) return TCL_ERROR;
-    Tcl_SetObjResult(interp, Tcl_NewBooleanObj(
-        first->model_owner == second->model_owner && first->model == second->model));
+    if (!second)
+        return TCL_ERROR;
+    Tcl_SetObjResult(interp,
+        Tcl_NewBooleanObj(
+            first->model_owner == second->model_owner && first->model == second->model));
     return TCL_OK;
 }
 #endif
 
+
+// ---------- Context handle teardown and lookup ----------
+
+/**
+ * @brief Destroy context state and consume its retained references.
+ * @param[in] data Non-null pointer to Tcl-allocated LlamaState storage.
+ * @pre No operation may still use the state. Unacquired resource slots are null.
+ * This function handles both fully constructed and partially initialized states.
+ *
+ * @par Execution cycle
+ * Setup failure can call cleanup directly. After handle deletion, Tcl invokes
+ * cleanup immediately or once the last preserve is released.
+ *
+ * @par Processing flow
+ * - P1. Dispose of snapshots, sequence state, and context-local data.
+ * - P2. Free the main sampler and native context.
+ * - P3. Release adapter and model references, then free the Tcl allocation.
+ */
 static void LlamaStateFree(char *data) {
     LlamaState *state = (LlamaState *)data;
+    // --- P1. Release local inference state
     FreeSnapshot(state->snapshot);
     if (state->sequence_sampling) {
-        for (SequenceSampling *sampling : *state->sequence_sampling) delete sampling;
+        for (SequenceSampling *sampling : *state->sequence_sampling)
+            delete sampling;
         delete state->sequence_sampling;
     }
     delete state->control_vector;
@@ -337,13 +716,32 @@ static void LlamaStateFree(char *data) {
     delete state->json_schema;
     delete state->logit_bias;
     delete state->dry_sequence_breakers;
-    if (state->sampler) llama_sampler_free(state->sampler);
-    if (state->ctx) llama_free(state->ctx);
-    if (state->adapters) { for (auto &a : *state->adapters) ReleaseLora(a.first); delete state->adapters; }
-    if (state->model_owner) ModelOwnerReleaseContext(state->model_owner);
+    // --- P2. Destroy the main sampler and native context
+    if (state->sampler)
+        llama_sampler_free(state->sampler);
+    if (state->ctx)
+        llama_free(state->ctx);
+    // --- P3. Release shared references and state storage
+    if (state->adapters) {
+        for (auto &a : *state->adapters)
+            ReleaseLora(a.first);
+        delete state->adapters;
+    }
+    if (state->model_owner)
+        ModelOwnerReleaseContext(state->model_owner);
     ckfree(data);
 }
 
+/**
+ * @brief Invalidate a deleted context command and schedule state destruction.
+ * @param[in] data Non-null context state owned by the Tcl command.
+ * Clears the command token and sets closing before calling Tcl_EventuallyFree.
+ *
+ *
+ * @par Execution cycle
+ * Tcl invokes this once at command deletion. Tcl can free the state
+ * immediately if it has no outstanding preserve calls.
+ */
 static void LlamaHandleDelete(ClientData data) {
     LlamaState *state = (LlamaState *)data;
     state->closing = 1;
@@ -351,23 +749,54 @@ static void LlamaHandleDelete(ClientData data) {
     Tcl_EventuallyFree((ClientData)state, LlamaStateFree);
 }
 
-static int LlamaHandleCmd(ClientData data, Tcl_Interp *interp, int objc,
-                          Tcl_Obj *const objv[]) {
-    (void)data; (void)objc; (void)objv;
+/**
+ * @brief Reject direct calls to a context handle.
+ * @param[in] data Unused Tcl command client data.
+ * @param[in,out] interp Interpreter that receives the diagnostic.
+ * @param[in] objc Unused count of Tcl words.
+ * @param[in] objv Unused Tcl command words.
+ * @retval TCL_ERROR The interpreter reports that the handle is not directly callable.
+ * No argument object is retained.
+ *
+ * @par Execution cycle
+ * Tcl invokes this synchronously when the registered ::llamaN command
+ * is called directly. The callback sets an error and leaves the handle live.
+ */
+static int LlamaHandleCmd(ClientData data, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
+    (void)data;
+    (void)objc;
+    (void)objv;
     Tcl_SetObjResult(interp, Tcl_NewStringObj("Handle is not directly callable", -1));
     return TCL_ERROR;
 }
 
-static LlamaState *GetLlamaState(Tcl_Interp *interp, Tcl_Obj *name,
-                                 bool allow_busy, bool allow_embedding) {
+/**
+ * @brief Resolve an eligible context handle in the given interpreter.
+ * @param[in,out] interp Interpreter used for lookup and error reporting.
+ * @param[in,out] name Tcl object naming the command. Tcl may cache its resolution.
+ * @param[in] allow_busy Permit an already busy context when true. This does
+ *                       not permit an idle context whose model is busy elsewhere.
+ * @param[in] allow_embedding Permit an embedding context when true.
+ * @return Borrowed live state on success, or null with a Tcl diagnostic.
+ *
+ * @par Ownership
+ * The lookup does not preserve the state or add a model reference.
+ *
+ * @par Processing flow
+ * - P1. Resolve the command and verify its callbacks, client data, and identity.
+ * - P2. Reject disallowed embedding contexts or busy states, then borrow the state.
+ */
+static LlamaState *GetLlamaState(
+    Tcl_Interp *interp, Tcl_Obj *name, bool allow_busy, bool allow_embedding) {
+    // --- P1. Validate the command and context identity
     Tcl_Command command = Tcl_GetCommandFromObj(interp, name);
     Tcl_CmdInfo info;
-    if (command && Tcl_GetCommandInfoFromToken(command, &info) &&
-        info.isNativeObjectProc && info.objProc == LlamaHandleCmd &&
-        info.deleteProc == LlamaHandleDelete && info.objClientData &&
-        info.deleteData == info.objClientData) {
+    if (command && Tcl_GetCommandInfoFromToken(command, &info) && info.isNativeObjectProc &&
+        info.objProc == LlamaHandleCmd && info.deleteProc == LlamaHandleDelete &&
+        info.objClientData && info.deleteData == info.objClientData) {
         LlamaState *state = (LlamaState *)info.objClientData;
         if (state->interp == interp && state->command == command && !state->closing) {
+            // --- P2. Check embedding and busy restrictions
             if (state->embedding_context && !allow_embedding) {
                 Tcl_SetObjResult(interp, Tcl_NewStringObj(
                     "embedding context supports llama::embed, llama::info, read-only vocabulary/tokenization queries, and free", -1));
@@ -388,15 +817,40 @@ static LlamaState *GetLlamaState(Tcl_Interp *interp, Tcl_Obj *name,
     return NULL;
 }
 
-/* Model handles are separate Tcl commands; their references can outlive the
- * command while contexts still retain the native llama_model. */
-static int LlamaModelHandleCmd(ClientData data, Tcl_Interp *interp, int objc,
-                               Tcl_Obj *const objv[]) {
-    (void)data; (void)objc; (void)objv;
+
+// ---------- Model handle callbacks and lookup ----------
+
+/**
+ * @brief Reject direct calls to a model handle.
+ * @param[in] data Unused Tcl command client data.
+ * @param[in,out] interp Interpreter that receives the diagnostic.
+ * @param[in] objc Unused count of Tcl words.
+ * @param[in] objv Unused Tcl command words.
+ * @retval TCL_ERROR The interpreter reports that the handle is not directly callable.
+ * No argument object is retained.
+ *
+ * @par Execution cycle
+ * Tcl invokes this synchronously when the registered ::llamaModelN command
+ * is called directly. The callback sets an error and leaves the handle live.
+ */
+static int LlamaModelHandleCmd(
+    ClientData data, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
+    (void)data;
+    (void)objc;
+    (void)objv;
     Tcl_SetObjResult(interp, Tcl_NewStringObj("Model handle is not directly callable", -1));
     return TCL_ERROR;
 }
 
+/**
+ * @brief Invalidate a deleted model command and release its reference.
+ * @param[in] data Non-null model owner held by the Tcl command.
+ * Clears the token and marks the owner closing before release.
+ *
+ * @par Execution cycle
+ * Tcl invokes this once at command deletion. Contexts and
+ * LoRA owners can keep the native model alive independently of this command.
+ */
 static void LlamaModelHandleDelete(ClientData data) {
     LlamaModelOwner *owner = (LlamaModelOwner *)data;
     owner->closing = true;
@@ -404,16 +858,31 @@ static void LlamaModelHandleDelete(ClientData data) {
     ModelOwnerRelease(owner);
 }
 
-static LlamaModelOwner *GetLlamaModelOwner(Tcl_Interp *interp, Tcl_Obj *name,
-                                            bool allow_busy = false) {
+/**
+ * @brief Resolve an eligible model handle in the given interpreter.
+ * @param[in,out] interp Interpreter used for lookup and error reporting.
+ * @param[in,out] name Tcl object naming the command. Tcl may cache its resolution.
+ * @param[in] allow_busy Permit a busy model when true.
+ * @return Borrowed model owner on success, or null with a Tcl diagnostic.
+ *
+ * @par Ownership
+ * The lookup adds no reference and requires a live registered model command.
+ *
+ * @par Processing flow
+ * - P1. Resolve the command and verify its callbacks, client data, and identity.
+ * - P2. Reject a busy model unless explicitly allowed, then borrow the owner.
+ */
+static LlamaModelOwner *GetLlamaModelOwner(
+    Tcl_Interp *interp, Tcl_Obj *name, bool allow_busy = false) {
+    // --- P1. Validate the command and model identity
     Tcl_Command command = Tcl_GetCommandFromObj(interp, name);
     Tcl_CmdInfo info;
-    if (command && Tcl_GetCommandInfoFromToken(command, &info) &&
-        info.isNativeObjectProc && info.objProc == LlamaModelHandleCmd &&
-        info.deleteProc == LlamaModelHandleDelete && info.objClientData &&
-        info.deleteData == info.objClientData) {
+    if (command && Tcl_GetCommandInfoFromToken(command, &info) && info.isNativeObjectProc &&
+        info.objProc == LlamaModelHandleCmd && info.deleteProc == LlamaModelHandleDelete &&
+        info.objClientData && info.deleteData == info.objClientData) {
         LlamaModelOwner *owner = (LlamaModelOwner *)info.objClientData;
         if (owner->interp == interp && owner->command == command && !owner->closing) {
+            // --- P2. Check the model busy restriction
             if (owner->busy && !allow_busy) {
                 Tcl_SetObjResult(interp, Tcl_NewStringObj("Model is busy", -1));
                 return NULL;
@@ -425,59 +894,141 @@ static LlamaModelOwner *GetLlamaModelOwner(Tcl_Interp *interp, Tcl_Obj *name,
     return NULL;
 }
 
+/* ========================================================================
+ * Module: LlamaOperation
+ * Description: Scope guard for context and model use during Tcl operations.
+ * Public API: Internal constructor and destructor.
+ * Internal groups: Acquire and release a Tcl preservation.
+ * State: One preserved context and its retained model owner, if any.
+ * Dependencies: Tcl_Preserve, Tcl_Release, and the handle busy flags.
+ * Lifecycle: Set busy on entry and clear busy before releasing on scope exit.
+ * Restrictions: Use one guard per operation on the owning interpreter thread.
+ * ========================================================================
+ */
+/**
+ * @brief Keep native state alive and mark it busy for one synchronous operation.
+ * The flags let handle lookup reject reentrant operations on this context
+ * and sibling contexts of the same model. Commands can delete their own
+ * handles during a callback. Tcl defers state teardown until release.
+ */
 class LlamaOperation {
-    LlamaState *state;
-public:
+    LlamaState *state; ///< Context state preserved for this scope.
+
+  public:
+    /**
+     * @brief Preserve the context and set its operation flags.
+     * @param[in,out] value Live context state to preserve for the scope.
+     * @pre The caller has passed handle validation and no overlapping guard
+     *      holds either the context or its model busy.
+     * @post The context and its model owner, if present, are marked busy.
+     */
     explicit LlamaOperation(LlamaState *value) : state(value) {
         Tcl_Preserve((ClientData)state);
         state->busy = 1;
-        if (state->model_owner) state->model_owner->busy = true;
+        if (state->model_owner)
+            state->model_owner->busy = true;
     }
+    /**
+     * @brief Clear both busy flags before releasing the context preservation.
+     * @post Tcl may destroy a context previously scheduled for release.
+     *       No access to the state is permitted after that release.
+     */
     ~LlamaOperation() {
-        if (state->model_owner) state->model_owner->busy = false;
+        if (state->model_owner)
+            state->model_owner->busy = false;
         state->busy = 0;
         Tcl_Release((ClientData)state);
     }
 };
 
+
+// ---------- Tcl callbacks and generation control ----------
+
+/**
+ * @brief Verify that execution can resume after a Tcl callback.
+ * @param[in,out] interp Interpreter used for evaluation and diagnostics.
+ * @param[in] state Context state preserved by the enclosing operation.
+ * @retval TCL_OK The interpreter and handle are still live.
+ * @retval TCL_ERROR The interpreter is deleted, or the handle is closing.
+ * A deleted interpreter is checked first and receives no new diagnostic.
+ * A closing handle in a live interpreter gets a handle-deletion diagnostic.
+ */
 static int CheckHandleAfterCallback(Tcl_Interp *interp, LlamaState *state) {
-    if (Tcl_InterpDeleted(interp)) return TCL_ERROR;
-    if (!state->closing) return TCL_OK;
+    if (Tcl_InterpDeleted(interp))
+        return TCL_ERROR;
+    if (!state->closing)
+        return TCL_OK;
     Tcl_SetObjResult(interp, Tcl_NewStringObj("Handle was deleted during callback", -1));
     return TCL_ERROR;
 }
 
-static int InvokeCallback(Tcl_Interp *interp, LlamaState *state,
-                          const char *name, const char *text, int length) {
+/**
+ * @brief Invoke a streaming command with one generated text fragment.
+ * @param[in,out] interp Interpreter that evaluates the callback.
+ * @param[in] state Context state preserved by the enclosing operation.
+ * @param[in] name Borrowed, NUL-terminated Tcl command name supplied by -callback.
+ * @param[in] text Borrowed fragment copied into a new Tcl string.
+ * @param[in] length Fragment length in bytes.
+ * @return Evaluation status if the handle and interpreter remain live,
+ *         or TCL_ERROR when the post-callback check fails.
+ * @pre The command name and text buffer are readable on entry.
+ *
+ * @par Execution cycle
+ * Delivery calls this synchronously for each nonempty buffered fragment,
+ * including any final flush. A temporary Tcl list owns both command words
+ * and holds one reference until evaluation finishes. The enclosing operation
+ * stays busy across evaluation and detects deletion before continuing.
+ * The generation caller handles a non-OK status as a streaming error.
+ */
+static int InvokeCallback(
+    Tcl_Interp *interp, LlamaState *state, const char *name, const char *text, int length) {
     Tcl_Obj *cmd = Tcl_NewListObj(0, NULL);
     Tcl_IncrRefCount(cmd);
     Tcl_ListObjAppendElement(interp, cmd, Tcl_NewStringObj(name, -1));
     Tcl_ListObjAppendElement(interp, cmd, Tcl_NewStringObj(text, length));
     int result = Tcl_EvalObjEx(interp, cmd, TCL_EVAL_DIRECT);
     Tcl_DecrRefCount(cmd);
-    if (CheckHandleAfterCallback(interp, state) != TCL_OK) return TCL_ERROR;
+    if (CheckHandleAfterCallback(interp, state) != TCL_OK)
+        return TCL_ERROR;
     return result;
 }
 
-/* Call-local control: Tcl command prefix + decoded-token count. Never called
- * inside native decode or between accepting an ordinary token and decoding it.
- * argv owns the prefix throughout the synchronous operation. */
+/**
+ * @brief Cooperative control settings for the current generation call.
+ * The caller keeps the argument objects alive through synchronous evaluation.
+ * Default construction disables polling and selects the legacy result.
+ */
 struct GenerationControl {
-    Tcl_Obj *prefix = NULL;
-    bool detailed = false;
+    Tcl_Obj *prefix = NULL; ///< Borrowed nonempty command prefix, or null.
+    bool detailed = false; ///< Whether to return an output and status dictionary.
 };
 
-static int ParseGenerationControl(Tcl_Interp *interp, const char *key,
-                                  Tcl_Obj *value, GenerationControl *control) {
+/**
+ * @brief Populate one cooperative-generation switch.
+ * @param[in,out] interp Interpreter used for Tcl conversion and diagnostics.
+ * @param[in] key NUL-terminated switch name, -details or -control.
+ * @param[in,out] value Borrowed Tcl argument that may acquire a parsed representation.
+ * @param[in,out] control Call-local destination.
+ * @retval TCL_OK One member was set. The other retains its previous value.
+ * @retval TCL_ERROR Boolean conversion, list conversion, or nonempty-prefix check failed.
+ * @pre The caller has dispatched only the two supported keys.
+ * -details takes a Tcl boolean. -control stores a borrowed reference to a nonempty
+ * Tcl list. Keep the object alive until the generation call returns.
+ */
+static int ParseGenerationControl(
+    Tcl_Interp *interp, const char *key, Tcl_Obj *value, GenerationControl *control) {
     if (!strcmp(key, "-details")) {
         int enabled;
-        if (Tcl_GetBooleanFromObj(interp, value, &enabled) != TCL_OK) return TCL_ERROR;
+        if (Tcl_GetBooleanFromObj(interp, value, &enabled) != TCL_OK)
+            return TCL_ERROR;
         control->detailed = enabled != 0;
     } else {
         int count;
-        if (Tcl_ListObjLength(interp, value, &count) != TCL_OK) return TCL_ERROR;
+        if (Tcl_ListObjLength(interp, value, &count) != TCL_OK)
+            return TCL_ERROR;
         if (!count) {
-            Tcl_SetObjResult(interp, Tcl_NewStringObj("-control requires a nonempty command prefix", -1));
+            Tcl_SetObjResult(
+                interp, Tcl_NewStringObj("-control requires a nonempty command prefix", -1));
             return TCL_ERROR;
         }
         control->prefix = value;
@@ -485,84 +1036,165 @@ static int ParseGenerationControl(Tcl_Interp *interp, const char *key,
     return TCL_OK;
 }
 
-/* Error results keep their original message, with a machine-readable category. */
+/**
+ * @brief Attach the structured error category to a generation failure.
+ * @param[in,out] interp Interpreter carrying the original diagnostic.
+ * @param[in] reason NUL-terminated category word for the Tcl error code.
+ * @retval TCL_ERROR The error code is {TCLLLAMA GENERATION reason}.
+ * The existing Tcl result is retained.
+ */
 static int GenerationError(Tcl_Interp *interp, const char *reason) {
     Tcl_SetErrorCode(interp, "TCLLLAMA", "GENERATION", reason, NULL);
     return TCL_ERROR;
 }
 
-static int PollGenerationControl(Tcl_Interp *interp, LlamaState *state,
-                                  const GenerationControl &control, int generated,
-                                  bool *cancelled) {
+/**
+ * @brief Ask the optional cooperative callback whether generation may continue.
+ * @param[in,out] interp Interpreter used to evaluate and report errors.
+ * @param[in] state Context state preserved by the enclosing operation.
+ * @param[in] control Call-local settings with a live borrowed prefix, if enabled.
+ * @param[in] generated Number of ordinary tokens successfully decoded this call.
+ * @param[out] cancelled Non-null output. Starts false and becomes true on a false reply.
+ * @retval TCL_OK Polling was disabled or the callback supplied a valid Boolean.
+ * @retval TCL_ERROR Evaluation, validity check, or Boolean conversion failed.
+ *                   Sets {TCLLLAMA GENERATION control_error} and leaves cancelled false.
+ *
+ * @par Processing flow
+ * - P1. Skip polling when disabled. Otherwise duplicate the prefix, append the count,
+ *   and evaluate the temporary command.
+ * - P2. Verify handle and interpreter validity, then convert a successful reply.
+ *
+ * @par Execution cycle
+ * The generation loop calls this synchronously before sampling each eligible token.
+ * The first count is zero. Polling runs outside native decode while the operation
+ * remains busy. A false reply stops cooperatively before sampling. Callers reset
+ * inference state after a polling error. No callback is scheduled after return.
+ *
+ * For a live context handle in ctx, a prefix can use the count to stop
+ * before sampling a third token:
+ * @code{.tcl}
+ * proc continueFor {limit decoded} {
+ *     return [expr {$decoded < $limit}]
+ * }
+ * llama::generate $ctx Hello -control [list continueFor 2] -details true
+ * @endcode
+ */
+static int PollGenerationControl(Tcl_Interp *interp,
+    LlamaState *state,
+    const GenerationControl &control,
+    int generated,
+    bool *cancelled) {
+    // --- P1. Evaluate the optional control prefix
     *cancelled = false;
-    if (!control.prefix) return TCL_OK;
+    if (!control.prefix)
+        return TCL_OK;
     Tcl_Obj *command = Tcl_DuplicateObj(control.prefix);
     Tcl_IncrRefCount(command);
     Tcl_ListObjAppendElement(interp, command, Tcl_NewIntObj(generated));
     int code = Tcl_EvalObjEx(interp, command, TCL_EVAL_DIRECT);
     Tcl_DecrRefCount(command);
-    if (CheckHandleAfterCallback(interp, state) != TCL_OK) code = TCL_ERROR;
+    // --- P2. Verify the handle and interpret the reply
+    if (CheckHandleAfterCallback(interp, state) != TCL_OK)
+        code = TCL_ERROR;
     int keep_going = 0;
-    if (code == TCL_OK) code = Tcl_GetBooleanFromObj(interp, Tcl_GetObjResult(interp), &keep_going);
-    if (code != TCL_OK) return GenerationError(interp, "control_error");
+    if (code == TCL_OK)
+        code = Tcl_GetBooleanFromObj(interp, Tcl_GetObjResult(interp), &keep_going);
+    if (code != TCL_OK)
+        return GenerationError(interp, "control_error");
     *cancelled = !keep_going;
     return TCL_OK;
 }
 
-/* Legacy output is unchanged unless explicitly wrapped in a detail dictionary.
- * generated_tokens counts only ordinary tokens successfully decoded this call. */
-static void SetGenerationResult(Tcl_Interp *interp, Tcl_Obj *output,
-                                const GenerationControl &control,
-                                const char *reason, int generated) {
-    if (!control.detailed) { Tcl_SetObjResult(interp, output); return; }
+/**
+ * @brief Publish generated output in its legacy form or a detail dictionary.
+ * @param[in,out] interp Interpreter that takes a reference to the result.
+ * @param[in] output Tcl object containing output text or a list of token IDs.
+ * @param[in] control Call-local settings selecting the result form.
+ * @param[in] reason NUL-terminated stop reason, copied for a detailed result.
+ * @param[in] generated Count of ordinary tokens successfully decoded this call.
+ * The detailed dictionary contains output, reason, and generated_tokens.
+ * Tcl retains output directly or as a dictionary value. The caller keeps
+ * responsibility for any reference it already owns.
+ */
+static void SetGenerationResult(Tcl_Interp *interp,
+    Tcl_Obj *output,
+    const GenerationControl &control,
+    const char *reason,
+    int generated) {
+    if (!control.detailed) {
+        Tcl_SetObjResult(interp, output);
+        return;
+    }
     Tcl_Obj *result = Tcl_NewDictObj();
     Tcl_DictObjPut(interp, result, Tcl_NewStringObj("output", -1), output);
     Tcl_DictObjPut(interp, result, Tcl_NewStringObj("reason", -1), Tcl_NewStringObj(reason, -1));
-    Tcl_DictObjPut(interp, result, Tcl_NewStringObj("generated_tokens", -1), Tcl_NewIntObj(generated));
+    Tcl_DictObjPut(
+        interp, result, Tcl_NewStringObj("generated_tokens", -1), Tcl_NewIntObj(generated));
     Tcl_SetObjResult(interp, result);
 }
 
-/* ----------------- VALORES POR DEFECTO ----------------- */
+
+// ---------- Sampling defaults and state ----------
+
+/**
+ * @brief Set the scalar defaults of a newly allocated context state.
+ * @param[in,out] state Writable context state being initialized.
+ * Defaults are temperature 0.80, top_k 40, top_p 0.95, min_p 0.05, repetition
+ * penalty 1.10 over 64 tokens, and zero frequency and presence penalties.
+ * Mirostat is disabled with tau 5.00 and eta 0.10. Typical probability is 1.00.
+ * DRY is disabled with multiplier 0.00, base 1.75, allowed length 2 and history
+ * window 64 tokens. XTC is disabled with probability 0.00 and threshold 0.10.
+ * Dynamic temperature delta is 0.00 and exponent 1.00. Top-n-sigma is 0.00.
+ * Adaptive-P target is -1 (disabled) and decay is 0.90.
+ * Seed and prediction count use the -1 sentinels. The default context size is
+ * 4096 tokens. Position, verbosity, timings in milliseconds, and token counters
+ * start at zero. The caller initializes owned storage and builds the sampler.
+ * Context creation installs newline, colon, double quote, and asterisk as DRY
+ * breakers. The main generation loop uses a 4096-token cap for the -1 sentinel.
+ */
 static void set_defaults(LlamaState *state) {
-    state->temp              = 0.80f;
-    state->top_k             = 40;
-    state->top_p             = 0.95f;
-    state->min_p             = 0.05f;
-    state->repeat_penalty    = 1.10f;
-    state->repeat_last_n     = 64;
-    state->presence_penalty  = 0.00f;
+    state->temp = 0.80f;
+    state->top_k = 40;
+    state->top_p = 0.95f;
+    state->min_p = 0.05f;
+    state->repeat_penalty = 1.10f;
+    state->repeat_last_n = 64;
+    state->presence_penalty = 0.00f;
     state->frequency_penalty = 0.00f;
-    state->mirostat          = 0;
-    state->mirostat_tau      = 5.00f;
-    state->mirostat_eta      = 0.10f;
-    state->typical_p         = 1.00f;
-    state->dry_multiplier    = 0.00f;
-    state->dry_base          = 1.75f;
+    state->mirostat = 0;
+    state->mirostat_tau = 5.00f;
+    state->mirostat_eta = 0.10f;
+    state->typical_p = 1.00f;
+    state->dry_multiplier = 0.00f;
+    state->dry_base = 1.75f;
     state->dry_allowed_length = 2;
     state->dry_penalty_last_n = 64;
-    state->xtc_probability   = 0.00f;
-    state->xtc_threshold     = 0.10f;
+    state->xtc_probability = 0.00f;
+    state->xtc_threshold = 0.10f;
     state->temperature_delta = 0.00f;
     state->temperature_exponent = 1.00f;
-    state->top_n_sigma       = 0.00f;
+    state->top_n_sigma = 0.00f;
     state->adaptive_p_target = -1.00f;
-    state->adaptive_p_decay  = 0.90f;
-    state->n_predict         = -1;
-    state->seed              = -1;
-    state->n_past            = 0;
-    state->n_ctx             = 4096;
-    state->verbose           = 0;
-    
-    // Telemetría
+    state->adaptive_p_decay = 0.90f;
+    state->n_predict = -1;
+    state->seed = -1;
+    state->n_past = 0;
+    state->n_ctx = 4096;
+    state->verbose = 0;
+
+    // --- Inference telemetry
     state->t_eval_ms = 0.0;
-    state->t_gen_ms  = 0.0;
-    state->n_eval    = 0;
-    state->n_gen     = 0;
+    state->t_gen_ms = 0.0;
+    state->n_eval = 0;
+    state->n_gen = 0;
 }
 
-/* ----------------- SAMPLING OPTION PARSING -----------------
- * These are the sampling keys accepted by the current public dict syntax.
- * Parse into a copy first so a malformed dict cannot partly change a handle.
+/**
+ * @brief Copy persistent sampler settings into a detached value.
+ * @param[in] state Live state with initialized scalar sampling options.
+ * @return An independent copy with empty strings or vectors for absent storage.
+ * @throws std::exception If copying a string or vector fails.
+ * The native sampler and its mutable history are untouched.
  */
 static SamplingOptions SamplingOptionsFromState(const LlamaState *state) {
     SamplingOptions options;
@@ -594,11 +1226,20 @@ static SamplingOptions SamplingOptionsFromState(const LlamaState *state) {
     options.grammar = state->grammar ? *state->grammar : std::string();
     options.json_schema = state->json_schema ? *state->json_schema : std::string();
     options.logit_bias = state->logit_bias ? *state->logit_bias : std::vector<llama_logit_bias>();
-    options.dry_sequence_breakers = state->dry_sequence_breakers ?
-        *state->dry_sequence_breakers : std::vector<std::string>();
+    options.dry_sequence_breakers =
+        state->dry_sequence_breakers ? *state->dry_sequence_breakers : std::vector<std::string>();
     return options;
 }
 
+/**
+ * @brief Copy validated settings into the handle's existing storage.
+ * @param[in,out] state Destination with allocated grammar, schema, bias, and breaker storage.
+ * @param[in] o Settings to copy. The caller retains ownership.
+ * @throws std::exception If an allocating assignment fails. Earlier assignments
+ *                        may already have changed the state.
+ * This updates persistent settings only. The caller is responsible for making
+ * the installed sampler consistent with the new settings.
+ */
 static void StoreSamplingOptions(LlamaState *state, const SamplingOptions &o) {
     state->temp = o.temp;
     state->top_k = o.top_k;
@@ -631,7 +1272,13 @@ static void StoreSamplingOptions(LlamaState *state, const SamplingOptions &o) {
     state->adaptive_p_decay = o.adaptive_p_decay;
 }
 
-/* Restore handle defaults without allocating after the active context is swapped. */
+/**
+ * @brief Install restored settings by copying scalars and exchanging containers.
+ * @param[in,out] state Destination with allocated grammar, schema, bias, and breaker storage.
+ * @param[in,out] o Restored settings. Receives the previous container contents.
+ * The scalar fields of o are unchanged. Container swaps avoid allocation after
+ * the snapshot restore path installs a replacement context and sampler.
+ */
 static void SwapSamplingOptions(LlamaState *state, SamplingOptions *o) {
     state->temp = o->temp;
     state->top_k = o->top_k;
@@ -664,94 +1311,187 @@ static void SwapSamplingOptions(LlamaState *state, SamplingOptions *o) {
     state->dry_sequence_breakers->swap(o->dry_sequence_breakers);
 }
 
-static bool SameLogitBias(const std::vector<llama_logit_bias> &left,
-                          const std::vector<llama_logit_bias> &right) {
-    if (left.size() != right.size()) return false;
+/**
+ * @brief Compare ordered logit-bias lists using exact token and float equality.
+ * @param[in] left First borrowed list.
+ * @param[in] right Second borrowed list.
+ * @return True for equal lengths and identical token and bias pairs in the same order.
+ */
+static bool SameLogitBias(
+    const std::vector<llama_logit_bias> &left, const std::vector<llama_logit_bias> &right) {
+    if (left.size() != right.size())
+        return false;
     for (size_t i = 0; i < left.size(); ++i) {
-        if (left[i].token != right[i].token || left[i].bias != right[i].bias) return false;
+        if (left[i].token != right[i].token || left[i].bias != right[i].bias)
+            return false;
     }
     return true;
 }
 
-static bool SameStrings(const std::vector<std::string> &left,
-                        const std::vector<std::string> &right) {
+/**
+ * @brief Compare ordered string lists by exact string equality.
+ * @param[in] left First borrowed list.
+ * @param[in] right Second borrowed list.
+ * @return True when the lists have the same strings in the same order.
+ */
+static bool SameStrings(
+    const std::vector<std::string> &left, const std::vector<std::string> &right) {
     return left == right;
 }
 
+/**
+ * @brief Check whether DRY is enabled.
+ * @param[in] o Sampling options to inspect.
+ * @return True for a positive multiplier and positive history window.
+ */
 static bool DryEnabled(const SamplingOptions &o) {
     return o.dry_multiplier > 0.0f && o.dry_penalty_last_n > 0;
 }
 
+/**
+ * @brief Check whether XTC is enabled.
+ * @param[in] o Sampling options to inspect.
+ * @return True for a positive activation probability.
+ */
 static bool XtcEnabled(const SamplingOptions &o) {
     return o.xtc_probability > 0.0f;
 }
 
+/**
+ * @brief Check for extra stages incompatible with Mirostat.
+ * @param[in] o Sampling options to inspect.
+ * @return True for typical_p below one, enabled DRY or XTC, or positive top_n_sigma.
+ */
 static bool ExtraSamplersEnabled(const SamplingOptions &o) {
-    return o.typical_p < 1.0f || DryEnabled(o) || XtcEnabled(o) ||
-        o.top_n_sigma > 0.0f;
+    return o.typical_p < 1.0f || DryEnabled(o) || XtcEnabled(o) || o.top_n_sigma > 0.0f;
 }
 
+/**
+ * @brief Check whether the Adaptive-P selector is enabled.
+ * @param[in] o Sampling options to inspect.
+ * @return True for a nonnegative target. The validated disabled value is -1.
+ */
 static bool AdaptivePEnabled(const SamplingOptions &o) {
     return o.adaptive_p_target >= 0.0f;
 }
 
-static int ParseOptionFloat(Tcl_Interp *interp, const char *name, Tcl_Obj *value,
-                            float *target, double minimum, double maximum) {
+
+// ---------- Sampling option conversion and validation ----------
+
+/**
+ * @brief Read a bounded floating-point option from Tcl.
+ * @param[in,out] interp Interpreter used for conversion and diagnostics.
+ * @param[in] name NUL-terminated option name used for range errors.
+ * @param[in,out] value Borrowed object that may acquire a parsed representation.
+ * @param[out] target Non-null destination in the option's native units.
+ * @param[in] minimum Inclusive lower bound.
+ * @param[in] maximum Inclusive upper bound.
+ * @retval TCL_OK The converted value was stored.
+ * @retval TCL_ERROR Conversion or range validation failed. Target is unchanged.
+ * @pre Bounds are ordered and fit the destination type.
+ * Checks the finite double before conversion to float.
+ */
+static int ParseOptionFloat(Tcl_Interp *interp,
+    const char *name,
+    Tcl_Obj *value,
+    float *target,
+    double minimum,
+    double maximum) {
     double number;
-    if (Tcl_GetDoubleFromObj(interp, value, &number) != TCL_OK) return TCL_ERROR;
+    if (Tcl_GetDoubleFromObj(interp, value, &number) != TCL_OK)
+        return TCL_ERROR;
     if (!std::isfinite(number) || number < minimum || number > maximum) {
-        Tcl_SetObjResult(interp, Tcl_ObjPrintf(
-            "option \"%s\" must be between %.6g and %.6g", name, minimum, maximum));
+        Tcl_SetObjResult(interp,
+            Tcl_ObjPrintf("option \"%s\" must be between %.6g and %.6g", name, minimum, maximum));
         return TCL_ERROR;
     }
     *target = (float)number;
     return TCL_OK;
 }
 
-static int ParseOptionInt(Tcl_Interp *interp, const char *name, Tcl_Obj *value,
-                          int32_t *target, int minimum, int maximum) {
+/**
+ * @brief Read a bounded integer option from Tcl.
+ * @param[in,out] interp Interpreter used for conversion and diagnostics.
+ * @param[in] name NUL-terminated option name used for range errors.
+ * @param[in,out] value Borrowed object that may acquire a parsed representation.
+ * @param[out] target Non-null destination in the option's native units.
+ * @param[in] minimum Inclusive lower bound.
+ * @param[in] maximum Inclusive upper bound.
+ * @retval TCL_OK The converted value was stored.
+ * @retval TCL_ERROR Conversion or range validation failed. Target is unchanged.
+ * @pre Bounds are ordered and fit the destination type.
+ * Checks the value returned by Tcl_GetIntFromObj. Tcl 8.6 can
+ * convert unsigned input such as 4294967295 to its signed int value (-1).
+ */
+static int ParseOptionInt(Tcl_Interp *interp,
+    const char *name,
+    Tcl_Obj *value,
+    int32_t *target,
+    int minimum,
+    int maximum) {
     int number;
-    if (Tcl_GetIntFromObj(interp, value, &number) != TCL_OK) return TCL_ERROR;
+    if (Tcl_GetIntFromObj(interp, value, &number) != TCL_OK)
+        return TCL_ERROR;
     if (number < minimum || number > maximum) {
-        Tcl_SetObjResult(interp, Tcl_ObjPrintf(
-            "option \"%s\" must be between %d and %d", name, minimum, maximum));
+        Tcl_SetObjResult(interp,
+            Tcl_ObjPrintf("option \"%s\" must be between %d and %d", name, minimum, maximum));
         return TCL_ERROR;
     }
     *target = (int32_t)number;
     return TCL_OK;
 }
 
-static int ParseLogitBias(Tcl_Interp *interp, Tcl_Obj *dict, int n_vocab,
-                          std::vector<llama_logit_bias> *biases) {
+/**
+ * @brief Parse ordered token ID and logit adjustment pairs.
+ * @param[in,out] interp Interpreter used for Tcl conversions and diagnostics.
+ * @param[in,out] dict Borrowed Tcl list of alternating IDs and adjustment values.
+ * @param[in] n_vocab Size of the active model vocabulary in tokens.
+ * @param[out] biases Replacement bias vector, written after successful validation.
+ * @retval TCL_OK The vector contains all pairs in input order, or is empty.
+ * @retval TCL_ERROR A Tcl diagnostic was set. The destination was left unchanged.
+ * @throws std::exception If vector allocation or assignment fails.
+ *
+ * @par Processing flow
+ * - P1. Check the list shape and cap the number of pairs at min(4096, n_vocab).
+ * - P2. Require unique integer IDs from 0 through n_vocab minus one. Accept
+ *   finite additive logit adjustments in [-100, 100], or suppress for
+ *   negative infinity.
+ * - P3. Copy the completed vector into the destination.
+ */
+static int ParseLogitBias(
+    Tcl_Interp *interp, Tcl_Obj *dict, int n_vocab, std::vector<llama_logit_bias> *biases) {
     int count;
     Tcl_Obj **elements;
+    // --- P1. Check the shape and entry limit
     std::vector<llama_logit_bias> parsed;
-    if (Tcl_ListObjGetElements(interp, dict, &count, &elements) != TCL_OK) return TCL_ERROR;
+    if (Tcl_ListObjGetElements(interp, dict, &count, &elements) != TCL_OK)
+        return TCL_ERROR;
     if (count % 2 != 0) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj(
-            "logit_bias must be a dictionary of token IDs and values", -1));
+        Tcl_SetObjResult(interp,
+            Tcl_NewStringObj("logit_bias must be a dictionary of token IDs and values", -1));
         return TCL_ERROR;
     }
     if (count / 2 > 4096 || count / 2 > n_vocab) {
         Tcl_SetObjResult(interp, Tcl_NewStringObj("logit_bias has too many entries", -1));
         return TCL_ERROR;
     }
+    // --- P2. Validate token IDs and adjustments
     for (int i = 0; i < count; i += 2) {
         int token;
         if (Tcl_GetIntFromObj(interp, elements[i], &token) != TCL_OK) {
-            Tcl_SetObjResult(interp, Tcl_ObjPrintf(
-                "logit_bias token ID \"%s\" must be an integer", Tcl_GetString(elements[i])));
+            Tcl_SetObjResult(interp,
+                Tcl_ObjPrintf(
+                    "logit_bias token ID \"%s\" must be an integer", Tcl_GetString(elements[i])));
             return TCL_ERROR;
         }
         if (token < 0 || token >= n_vocab) {
-            Tcl_SetObjResult(interp, Tcl_ObjPrintf(
-                "logit_bias token ID must be between 0 and %d", n_vocab - 1));
+            Tcl_SetObjResult(
+                interp, Tcl_ObjPrintf("logit_bias token ID must be between 0 and %d", n_vocab - 1));
             return TCL_ERROR;
         }
         for (size_t j = 0; j < parsed.size(); ++j) {
             if (parsed[j].token == token) {
-                Tcl_SetObjResult(interp, Tcl_ObjPrintf(
-                    "duplicate logit_bias token ID %d", token));
+                Tcl_SetObjResult(interp, Tcl_ObjPrintf("duplicate logit_bias token ID %d", token));
                 return TCL_ERROR;
             }
         }
@@ -761,33 +1501,74 @@ static int ParseLogitBias(Tcl_Interp *interp, Tcl_Obj *dict, int n_vocab,
         } else {
             double value;
             if (Tcl_GetDoubleFromObj(interp, elements[i + 1], &value) != TCL_OK) {
-                Tcl_SetObjResult(interp, Tcl_ObjPrintf(
-                    "logit_bias for token %d must be a finite number or suppress", token));
+                Tcl_SetObjResult(interp,
+                    Tcl_ObjPrintf(
+                        "logit_bias for token %d must be a finite number or suppress", token));
                 return TCL_ERROR;
             }
             if (!std::isfinite(value) || value < -100.0 || value > 100.0) {
-                Tcl_SetObjResult(interp, Tcl_NewStringObj(
-                    "finite logit_bias values must be between -100 and 100", -1));
+                Tcl_SetObjResult(interp,
+                    Tcl_NewStringObj("finite logit_bias values must be between -100 and 100", -1));
                 return TCL_ERROR;
             }
             bias = (float)value;
         }
         parsed.push_back({token, bias});
     }
+    // --- P3. Store the validated vector
     *biases = parsed;
     return TCL_OK;
 }
 
-static int ParseSamplingDict(Tcl_Interp *interp, Tcl_Obj *dict,
-                             int n_vocab, SamplingOptions *options) {
+/**
+ * @brief Overlay validated sampling keys on a caller-owned candidate.
+ * @param[in,out] interp Interpreter used for Tcl conversions and diagnostics.
+ * @param[in,out] dict Borrowed Tcl list of alternating key and value objects.
+ * @param[in] n_vocab Vocabulary size for validation of logit bias token IDs.
+ * @param[in,out] options Initialized candidate containing defaults or inherited values.
+ * @retval TCL_OK The updated candidate satisfies the parser's range and combination checks.
+ * @retval TCL_ERROR Invalid input. Earlier keys may already have changed the candidate.
+ * @throws std::exception If allocation or copying fails.
+ * @pre Use a disposable candidate and discard it on failure. This function
+ *      leaves native context and sampler state alone.
+ *
+ * @par Accepted values
+ * Numeric ranges are inclusive. Temperature is 0 to 2; top_k is 1 to 1000
+ * candidates; top_p, min_p, typical_p and xtc_probability are 0 to 1.
+ * Repeat penalty is 0.000001 to 2. Frequency and presence penalties are -2 to 2.
+ * Repeat and DRY history windows and DRY allowed length are 0 to 2048 tokens.
+ * DRY multiplier is 0 to 100; its base is 1 to 100. XTC threshold is 0 to 0.5.
+ * Temperature delta and top_n_sigma range from 0 to the maximum finite float.
+ * Temperature exponent starts at 0.000001 and has the same upper bound.
+ * Adaptive-P target is -1 (disabled) or 0 to 1; decay is 0 to 0.99.
+ * Mirostat mode is 0 to 2, tau is 0 to 10, and eta is 0 to 1.
+ * Seed is -1 or a nonnegative int32; num_predict is -1 or a positive int32 token count.
+ * Grammar and schema use Tcl string bytes and reject an early C string terminator.
+ * DRY accepts up to 64 distinct nonempty breakers of 1 to 40 Tcl string bytes
+ * with no early C string terminator. Logit bias follows ParseLogitBias.
+ *
+ * @par Processing flow
+ * - P1. Validate the shape of the key-value list.
+ * - P2. Reject unknown or duplicate keys and apply each checked value.
+ * - P3. Reject mutually exclusive grammar and schema, DRY without history,
+ *   Mirostat with extra stages, dynamic temperature or Adaptive-P, and
+ *   dynamic temperature or Adaptive-P with zero base temperature. Check the
+ *   float32 temperature sum, the Adaptive-P sentinel, and the prediction limit.
+ */
+static int ParseSamplingDict(
+    Tcl_Interp *interp, Tcl_Obj *dict, int n_vocab, SamplingOptions *options) {
     int count;
     Tcl_Obj **elements;
+    // --- P1. Validate the key-value list
     std::vector<std::string> seen;
-    if (Tcl_ListObjGetElements(interp, dict, &count, &elements) != TCL_OK) return TCL_ERROR;
+    if (Tcl_ListObjGetElements(interp, dict, &count, &elements) != TCL_OK)
+        return TCL_ERROR;
     if (count % 2 != 0) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("-options value must be a key-value dictionary", -1));
+        Tcl_SetObjResult(
+            interp, Tcl_NewStringObj("-options value must be a key-value dictionary", -1));
         return TCL_ERROR;
     }
+    // --- P2. Validate and apply individual keys
     for (int i = 0; i < count; i += 2) {
         Tcl_Obj *key = elements[i];
         Tcl_Obj *value = elements[i + 1];
@@ -807,8 +1588,10 @@ static int ParseSamplingDict(Tcl_Interp *interp, Tcl_Obj *dict,
                 Tcl_SetObjResult(interp, Tcl_NewStringObj("grammar must not contain NUL", -1));
                 return TCL_ERROR;
             }
-            if (strcmp(name, "grammar") == 0) options->grammar.assign(text, length);
-            else options->json_schema.assign(text, length);
+            if (strcmp(name, "grammar") == 0)
+                options->grammar.assign(text, length);
+            else
+                options->json_schema.assign(text, length);
         } else if (strcmp(name, "logit_bias") == 0) {
             code = ParseLogitBias(interp, value, n_vocab, &options->logit_bias);
         } else if (strcmp(name, "typical_p") == 0)
@@ -829,23 +1612,24 @@ static int ParseSamplingDict(Tcl_Interp *interp, Tcl_Obj *dict,
                 return TCL_ERROR;
             }
             if (breaker_count > 64) {
-                Tcl_SetObjResult(interp, Tcl_NewStringObj(
-                    "dry_sequence_breakers accepts at most 64 entries", -1));
+                Tcl_SetObjResult(interp,
+                    Tcl_NewStringObj("dry_sequence_breakers accepts at most 64 entries", -1));
                 return TCL_ERROR;
             }
             for (int j = 0; j < breaker_count; ++j) {
                 int length;
                 const char *text = Tcl_GetStringFromObj(breaker_objects[j], &length);
                 if (length == 0 || (int)strlen(text) != length || length > 40) {
-                    Tcl_SetObjResult(interp, Tcl_NewStringObj(
-                        "each dry_sequence_breaker must contain 1 to 40 bytes and no NUL", -1));
+                    Tcl_SetObjResult(interp,
+                        Tcl_NewStringObj(
+                            "each dry_sequence_breaker must contain 1 to 40 bytes and no NUL", -1));
                     return TCL_ERROR;
                 }
                 std::string breaker(text, (size_t)length);
                 for (size_t k = 0; k < breakers.size(); ++k) {
                     if (breakers[k] == breaker) {
-                        Tcl_SetObjResult(interp, Tcl_ObjPrintf(
-                            "duplicate dry_sequence_breaker at index %d", j));
+                        Tcl_SetObjResult(
+                            interp, Tcl_ObjPrintf("duplicate dry_sequence_breaker at index %d", j));
                         return TCL_ERROR;
                     }
                 }
@@ -857,11 +1641,22 @@ static int ParseSamplingDict(Tcl_Interp *interp, Tcl_Obj *dict,
         else if (strcmp(name, "xtc_threshold") == 0)
             code = ParseOptionFloat(interp, name, value, &options->xtc_threshold, 0.0, 0.5);
         else if (strcmp(name, "temperature_delta") == 0)
-            code = ParseOptionFloat(interp, name, value, &options->temperature_delta, 0.0, std::numeric_limits<float>::max());
+            code = ParseOptionFloat(interp,
+                name,
+                value,
+                &options->temperature_delta,
+                0.0,
+                std::numeric_limits<float>::max());
         else if (strcmp(name, "temperature_exponent") == 0)
-            code = ParseOptionFloat(interp, name, value, &options->temperature_exponent, 0.000001, std::numeric_limits<float>::max());
+            code = ParseOptionFloat(interp,
+                name,
+                value,
+                &options->temperature_exponent,
+                0.000001,
+                std::numeric_limits<float>::max());
         else if (strcmp(name, "top_n_sigma") == 0)
-            code = ParseOptionFloat(interp, name, value, &options->top_n_sigma, 0.0, std::numeric_limits<float>::max());
+            code = ParseOptionFloat(
+                interp, name, value, &options->top_n_sigma, 0.0, std::numeric_limits<float>::max());
         else if (strcmp(name, "adaptive_p_target") == 0)
             code = ParseOptionFloat(interp, name, value, &options->adaptive_p_target, -1.0, 1.0);
         else if (strcmp(name, "adaptive_p_decay") == 0)
@@ -896,15 +1691,18 @@ static int ParseSamplingDict(Tcl_Interp *interp, Tcl_Obj *dict,
             Tcl_SetObjResult(interp, Tcl_ObjPrintf("unknown sampling option \"%s\"", name));
             code = TCL_ERROR;
         }
-        if (code != TCL_OK) return TCL_ERROR;
+        if (code != TCL_OK)
+            return TCL_ERROR;
     }
+    // --- P3. Check the resulting combination
     if (!options->grammar.empty() && !options->json_schema.empty()) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("grammar and json_schema are mutually exclusive", -1));
+        Tcl_SetObjResult(
+            interp, Tcl_NewStringObj("grammar and json_schema are mutually exclusive", -1));
         return TCL_ERROR;
     }
     if (options->dry_multiplier > 0.0f && options->dry_penalty_last_n == 0) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj(
-            "dry_multiplier requires dry_penalty_last_n greater than zero", -1));
+        Tcl_SetObjResult(interp,
+            Tcl_NewStringObj("dry_multiplier requires dry_penalty_last_n greater than zero", -1));
         return TCL_ERROR;
     }
     if (options->mirostat != 0 && ExtraSamplersEnabled(*options)) {
@@ -912,43 +1710,58 @@ static int ParseSamplingDict(Tcl_Interp *interp, Tcl_Obj *dict,
             "typical_p, DRY, XTC and top_n_sigma cannot be combined with Mirostat; disable them or set mirostat 0", -1));
         return TCL_ERROR;
     }
-    if (options->mirostat != 0 && (options->temperature_delta > 0.0f || AdaptivePEnabled(*options))) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj(
-            "dynamic temperature and adaptive_p cannot be combined with Mirostat", -1));
+    if (options->mirostat != 0 &&
+        (options->temperature_delta > 0.0f || AdaptivePEnabled(*options))) {
+        Tcl_SetObjResult(interp,
+            Tcl_NewStringObj(
+                "dynamic temperature and adaptive_p cannot be combined with Mirostat", -1));
         return TCL_ERROR;
     }
     if (options->temperature_delta > 0.0f && options->temp <= 0.0f) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj(
-            "temperature_delta requires temperature greater than zero", -1));
+        Tcl_SetObjResult(interp,
+            Tcl_NewStringObj("temperature_delta requires temperature greater than zero", -1));
         return TCL_ERROR;
     }
     if (options->temperature_delta > 0.0f &&
         (double)options->temp + (double)options->temperature_delta >
             (double)std::numeric_limits<float>::max()) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj(
-            "temperature plus temperature_delta must fit in finite float32", -1));
+        Tcl_SetObjResult(interp,
+            Tcl_NewStringObj("temperature plus temperature_delta must fit in finite float32", -1));
         return TCL_ERROR;
     }
     if (options->adaptive_p_target < 0.0f && options->adaptive_p_target != -1.0f) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj(
-            "adaptive_p_target must be -1 (disabled) or between 0 and 1", -1));
+        Tcl_SetObjResult(interp,
+            Tcl_NewStringObj("adaptive_p_target must be -1 (disabled) or between 0 and 1", -1));
         return TCL_ERROR;
     }
     if (AdaptivePEnabled(*options) && options->temp <= 0.0f) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj(
-            "adaptive_p requires temperature greater than zero", -1));
+        Tcl_SetObjResult(
+            interp, Tcl_NewStringObj("adaptive_p requires temperature greater than zero", -1));
         return TCL_ERROR;
     }
     if (options->n_predict == 0) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj(
-            "option \"num_predict\" must be -1 or a positive integer", -1));
+        Tcl_SetObjResult(interp,
+            Tcl_NewStringObj("option \"num_predict\" must be -1 or a positive integer", -1));
         return TCL_ERROR;
     }
     return TCL_OK;
 }
 
+
+// ---------- Native sampler chain construction ----------
+
+/**
+ * @brief Transfer a native component to an existing sampler chain.
+ * @param[in,out] chain Live native chain that will own the component.
+ * @param[in] sampler Owned component to consume, or null if construction failed.
+ * @retval 1 The chain now owns the component.
+ * @retval 0 No component was provided and the chain was not changed.
+ * @throws std::exception If adding to the chain throws. The guard frees the
+ *                        component before propagation.
+ */
 static int AddSampler(struct llama_sampler *chain, struct llama_sampler *sampler) {
-    if (!sampler) return 0;
+    if (!sampler)
+        return 0;
     std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)> pending(
         sampler, llama_sampler_free);
     llama_sampler_chain_add(chain, sampler);
@@ -956,25 +1769,56 @@ static int AddSampler(struct llama_sampler *chain, struct llama_sampler *sampler
     return 1;
 }
 
-static struct llama_sampler *CreateSampler(const LlamaState *state,
-                                            const SamplingOptions &o) {
-    std::string effective_grammar = o.json_schema.empty() ? o.grammar : ConvertJsonSchema(o.json_schema);
+/**
+ * @brief Build a new native sampler chain from validated options.
+ * @param[in] state Live context state supplying the borrowed model vocabulary.
+ * @param[in] o Validated sampler settings, including Mirostat mode 0, 1, or 2.
+ * @return An owned native chain on success, or null if native construction fails.
+ * @throws std::exception If schema conversion, allocation or chain construction throws.
+ *
+ * @par Ownership
+ * Free a successful chain with llama_sampler_free before releasing its model.
+ * Before transfer, the guard owns the chain and any attached components.
+ * The current context and its installed sampler are unchanged.
+ *
+ * @par Processing flow
+ * - P1. Convert JSON Schema to grammar when present and initialize the chain.
+ * - P2. Add grammar at rule root when present, optional logit bias, mandatory
+ *   penalties, and optional DRY, in that order.
+ * - P3. In mode 0, add optional top-n-sigma, top-k, optional typical, top-p,
+ *   min-p, optional XTC and fixed or extended temperature. Finish with
+ *   Adaptive-P when enabled, greedy at zero temperature, or distribution
+ *   sampling otherwise. In mode 1 or 2 add fixed temperature and the selected
+ *   Mirostat implementation. Transfer the completed chain.
+ */
+static struct llama_sampler *CreateSampler(const LlamaState *state, const SamplingOptions &o) {
+    // --- P1. Resolve grammar and allocate the chain
+    std::string effective_grammar =
+        o.json_schema.empty() ? o.grammar : ConvertJsonSchema(o.json_schema);
     struct llama_sampler_chain_params params = llama_sampler_chain_default_params();
     std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)> sampler(
         llama_sampler_chain_init(params), llama_sampler_free);
-    if (!sampler) return NULL;
-    if (!effective_grammar.empty() && !AddSampler(sampler.get(),
+    if (!sampler)
+        return NULL;
+    // --- P2. Attach restrictions and history penalties
+    if (!effective_grammar.empty() &&
+        !AddSampler(sampler.get(),
             llama_sampler_init_grammar(state->vocab, effective_grammar.c_str(), "root"))) {
         return NULL;
     }
-    if (!o.logit_bias.empty() && !AddSampler(sampler.get(),
+    if (!o.logit_bias.empty() &&
+        !AddSampler(sampler.get(),
             llama_sampler_init_logit_bias(llama_vocab_n_tokens(state->vocab),
-                (int32_t)o.logit_bias.size(), o.logit_bias.data()))) {
+                (int32_t)o.logit_bias.size(),
+                o.logit_bias.data()))) {
         return NULL;
     }
-    if (!AddSampler(sampler.get(), llama_sampler_init_penalties(
-            llama_vocab_n_tokens(state->vocab), o.repeat_last_n, o.repeat_penalty,
-            o.frequency_penalty, o.presence_penalty))) {
+    if (!AddSampler(sampler.get(),
+            llama_sampler_init_penalties(llama_vocab_n_tokens(state->vocab),
+                o.repeat_last_n,
+                o.repeat_penalty,
+                o.frequency_penalty,
+                o.presence_penalty))) {
         return NULL;
     }
     if (DryEnabled(o)) {
@@ -984,64 +1828,111 @@ static struct llama_sampler *CreateSampler(const LlamaState *state,
             breakers.push_back(o.dry_sequence_breakers[i].c_str());
         }
         const char **breaker_data = breakers.empty() ? NULL : breakers.data();
-        if (!AddSampler(sampler.get(), llama_sampler_init_dry(state->vocab,
-                o.dry_multiplier, o.dry_base, o.dry_allowed_length,
-                o.dry_penalty_last_n, breaker_data, breakers.size()))) {
+        if (!AddSampler(sampler.get(),
+                llama_sampler_init_dry(state->vocab,
+                    o.dry_multiplier,
+                    o.dry_base,
+                    o.dry_allowed_length,
+                    o.dry_penalty_last_n,
+                    breaker_data,
+                    breakers.size()))) {
             return NULL;
         }
     }
+    // --- P3. Configure selection and transfer the chain
     if (o.mirostat == 0) {
-        if ((o.top_n_sigma > 0.0f && !AddSampler(sampler.get(),
-                llama_sampler_init_top_n_sigma(o.top_n_sigma))) ||
+        if ((o.top_n_sigma > 0.0f &&
+                !AddSampler(sampler.get(), llama_sampler_init_top_n_sigma(o.top_n_sigma))) ||
             !AddSampler(sampler.get(), llama_sampler_init_top_k(o.top_k)) ||
-            (o.typical_p < 1.0f && !AddSampler(sampler.get(),
-                llama_sampler_init_typical(o.typical_p, 1))) ||
+            (o.typical_p < 1.0f &&
+                !AddSampler(sampler.get(), llama_sampler_init_typical(o.typical_p, 1))) ||
             !AddSampler(sampler.get(), llama_sampler_init_top_p(o.top_p, 1)) ||
             !AddSampler(sampler.get(), llama_sampler_init_min_p(o.min_p, 1)) ||
-            (XtcEnabled(o) && !AddSampler(sampler.get(), llama_sampler_init_xtc(
-                o.xtc_probability, o.xtc_threshold, 1, o.seed))) ||
-            !AddSampler(sampler.get(), o.temperature_delta > 0.0f ?
-                llama_sampler_init_temp_ext(o.temp, o.temperature_delta, o.temperature_exponent) :
-                llama_sampler_init_temp(o.temp)) ||
-            !AddSampler(sampler.get(), AdaptivePEnabled(o) ?
-                llama_sampler_init_adaptive_p(o.adaptive_p_target, o.adaptive_p_decay,
-                    (uint32_t)o.seed) :
-                (o.temp == 0.0f ? llama_sampler_init_greedy() : llama_sampler_init_dist(o.seed)))) {
+            (XtcEnabled(o) &&
+                !AddSampler(sampler.get(),
+                    llama_sampler_init_xtc(o.xtc_probability, o.xtc_threshold, 1, o.seed))) ||
+            !AddSampler(sampler.get(),
+                o.temperature_delta > 0.0f
+                    ? llama_sampler_init_temp_ext(
+                          o.temp, o.temperature_delta, o.temperature_exponent)
+                    : llama_sampler_init_temp(o.temp)) ||
+            !AddSampler(sampler.get(),
+                AdaptivePEnabled(o) ? llama_sampler_init_adaptive_p(
+                                          o.adaptive_p_target, o.adaptive_p_decay, (uint32_t)o.seed)
+                                    : (o.temp == 0.0f ? llama_sampler_init_greedy()
+                                                      : llama_sampler_init_dist(o.seed)))) {
             return NULL;
         }
     } else if (o.mirostat == 1) {
         if (!AddSampler(sampler.get(), llama_sampler_init_temp(o.temp))) {
             return NULL;
         }
-        if (!AddSampler(sampler.get(), llama_sampler_init_mirostat(
-                llama_vocab_n_tokens(state->vocab), o.seed, o.mirostat_tau, o.mirostat_eta, 100))) {
+        if (!AddSampler(sampler.get(),
+                llama_sampler_init_mirostat(llama_vocab_n_tokens(state->vocab),
+                    o.seed,
+                    o.mirostat_tau,
+                    o.mirostat_eta,
+                    100))) {
             return NULL;
         }
     } else if (o.mirostat == 2) {
         if (!AddSampler(sampler.get(), llama_sampler_init_temp(o.temp))) {
             return NULL;
         }
-        if (!AddSampler(sampler.get(), llama_sampler_init_mirostat_v2(
-                o.seed, o.mirostat_tau, o.mirostat_eta))) {
+        if (!AddSampler(sampler.get(),
+                llama_sampler_init_mirostat_v2(o.seed, o.mirostat_tau, o.mirostat_eta))) {
             return NULL;
         }
     }
     return sampler.release();
 }
 
+
+// ---------- Call-local parsing and sampler updates ----------
+
+/**
+ * @brief Hold generate or chat options until they can be applied.
+ * The callback and system pointers borrow Tcl argument bytes for the current
+ * call. Sampling and stop IDs are owned by this value.
+ */
 struct ParsedCallOptions {
-    GenerationControl control;
-    SamplingOptions sampling;
-    const char *callback;
-    const char *system;
-    int reset;
-    int has_sampling;
-    std::vector<llama_token> stop_ids;
+    GenerationControl control; ///< Optional polling and result detail settings.
+    SamplingOptions sampling; ///< Candidate persistent sampling settings.
+    const char *callback; ///< One Tcl command name, or null when absent.
+    const char *system; ///< System prompt text for generate, or null.
+    int reset; ///< Whether generate requests inference reset.
+    int has_sampling; ///< Whether options or a token limit were supplied.
+    std::vector<llama_token> stop_ids; ///< Vocabulary IDs that stop this call.
 };
 
-/* Parse all command switches before applying settings or touching model state. */
-static int ParseCallOptions(Tcl_Interp *interp, int objc, Tcl_Obj *const objv[],
-                            LlamaState *state, int chat, ParsedCallOptions *parsed) {
+/**
+ * @brief Parse generate or chat switches without modifying the handle.
+ * @param[in,out] interp Interpreter used for Tcl conversions and diagnostics.
+ * @param[in] objc Number of words, including the command, handle and payload.
+ * @param[in,out] objv Borrowed words. Tcl may cache parsed representations.
+ * @param[in] state Live handle supplying persistent options and vocabulary.
+ * @param[in] chat Zero for llama::generate, nonzero for llama::chat.
+ * @param[out] parsed Fresh call-local destination, discarded on failure.
+ * @retval TCL_OK All switches and cross-option constraints passed.
+ * @retval TCL_ERROR Invalid switch or value. The candidate may be partially filled.
+ * @throws std::exception If copying or allocating parsed settings fails.
+ * @pre objc is at least three and the caller keeps the arguments live.
+ *
+ * @par Processing flow
+ * - P1. Copy persistent sampling defaults. Initialize optional switches as absent.
+ * - P2. Read name-value pairs once each. Both modes accept a nonempty -callback
+ *   command name, -control prefix, -details boolean, -options dictionary,
+ *   -max_tokens (converted value -1 or a positive int32 count), and -stop_ids from the
+ *   vocabulary. Only generate accepts -reset boolean and -system text.
+ * - P3. Reject -max_tokens paired with num_predict inside -options in either order.
+ */
+static int ParseCallOptions(Tcl_Interp *interp,
+    int objc,
+    Tcl_Obj *const objv[],
+    LlamaState *state,
+    int chat,
+    ParsedCallOptions *parsed) {
+    // --- P1. Seed the call-local options
     parsed->sampling = SamplingOptionsFromState(state);
     parsed->callback = NULL;
     parsed->system = NULL;
@@ -1049,6 +1940,7 @@ static int ParseCallOptions(Tcl_Interp *interp, int objc, Tcl_Obj *const objv[],
     parsed->has_sampling = 0;
     std::vector<std::string> seen;
     int saw_max_tokens = 0;
+    // --- P2. Parse each supplied switch
     for (int i = 3; i < objc; i += 2) {
         const char *name = Tcl_GetString(objv[i]);
         if (i + 1 >= objc) {
@@ -1063,16 +1955,19 @@ static int ParseCallOptions(Tcl_Interp *interp, int objc, Tcl_Obj *const objv[],
         }
         seen.push_back(name);
         if (!strcmp(name, "-control") || !strcmp(name, "-details")) {
-            if (ParseGenerationControl(interp, name, objv[i+1], &parsed->control) != TCL_OK) return TCL_ERROR;
+            if (ParseGenerationControl(interp, name, objv[i + 1], &parsed->control) != TCL_OK)
+                return TCL_ERROR;
         } else if (strcmp(name, "-callback") == 0) {
             parsed->callback = Tcl_GetString(objv[i + 1]);
             if (!parsed->callback[0]) {
-                Tcl_SetObjResult(interp, Tcl_NewStringObj("option \"-callback\" must not be empty", -1));
+                Tcl_SetObjResult(
+                    interp, Tcl_NewStringObj("option \"-callback\" must not be empty", -1));
                 return TCL_ERROR;
             }
         } else if (strcmp(name, "-options") == 0) {
-            if (ParseSamplingDict(interp, objv[i + 1],
-                    llama_vocab_n_tokens(state->vocab), &parsed->sampling) != TCL_OK) {
+            if (ParseSamplingDict(
+                    interp, objv[i + 1], llama_vocab_n_tokens(state->vocab), &parsed->sampling) !=
+                TCL_OK) {
                 return TCL_ERROR;
             }
             parsed->has_sampling = 1;
@@ -1088,8 +1983,9 @@ static int ParseCallOptions(Tcl_Interp *interp, int objc, Tcl_Obj *const objv[],
                 return TCL_ERROR;
             }
             if (max_tokens == 0) {
-                Tcl_SetObjResult(interp, Tcl_NewStringObj(
-                    "option \"-max_tokens\" must be -1 or a positive integer", -1));
+                Tcl_SetObjResult(interp,
+                    Tcl_NewStringObj(
+                        "option \"-max_tokens\" must be -1 or a positive integer", -1));
                 return TCL_ERROR;
             }
             parsed->sampling.n_predict = max_tokens;
@@ -1104,10 +2000,11 @@ static int ParseCallOptions(Tcl_Interp *interp, int objc, Tcl_Obj *const objv[],
             int vocab_size = llama_vocab_n_tokens(state->vocab);
             for (int j = 0; j < count; ++j) {
                 int id;
-                if (Tcl_GetIntFromObj(interp, elements[j], &id) != TCL_OK) return TCL_ERROR;
+                if (Tcl_GetIntFromObj(interp, elements[j], &id) != TCL_OK)
+                    return TCL_ERROR;
                 if (id < 0 || id >= vocab_size) {
-                    Tcl_SetObjResult(interp, Tcl_ObjPrintf(
-                        "stop token ID must be between 0 and %d", vocab_size - 1));
+                    Tcl_SetObjResult(interp,
+                        Tcl_ObjPrintf("stop token ID must be between 0 and %d", vocab_size - 1));
                     return TCL_ERROR;
                 }
                 parsed->stop_ids.push_back((llama_token)id);
@@ -1117,6 +2014,7 @@ static int ParseCallOptions(Tcl_Interp *interp, int objc, Tcl_Obj *const objv[],
             return TCL_ERROR;
         }
     }
+    // --- P3. Enforce a single token limit
     if (saw_max_tokens) {
         for (int i = 3; i < objc; i += 2) {
             if (strcmp(Tcl_GetString(objv[i]), "-options") == 0) {
@@ -1125,10 +2023,12 @@ static int ParseCallOptions(Tcl_Interp *interp, int objc, Tcl_Obj *const objv[],
                 Tcl_IncrRefCount(key);
                 int code = Tcl_DictObjGet(interp, objv[i + 1], key, &value);
                 Tcl_DecrRefCount(key);
-                if (code != TCL_OK) return TCL_ERROR;
+                if (code != TCL_OK)
+                    return TCL_ERROR;
                 if (value) {
-                    Tcl_SetObjResult(interp, Tcl_NewStringObj(
-                        "-max_tokens and -options num_predict cannot be used together", -1));
+                    Tcl_SetObjResult(interp,
+                        Tcl_NewStringObj(
+                            "-max_tokens and -options num_predict cannot be used together", -1));
                     return TCL_ERROR;
                 }
             }
@@ -1137,89 +2037,164 @@ static int ParseCallOptions(Tcl_Interp *interp, int objc, Tcl_Obj *const objv[],
     return TCL_OK;
 }
 
-static int CommitCallSampling(Tcl_Interp *interp, LlamaState *state,
-                              const ParsedCallOptions &parsed) {
-    if (!parsed.has_sampling) return TCL_OK;
+/**
+ * @brief Apply validated per-call settings to the persistent sampler configuration.
+ * @param[in,out] interp Interpreter that receives construction failure diagnostics.
+ * @param[in,out] state Live context with allocated persistent sampling storage.
+ * @param[in] parsed Validated candidate. This function borrows the options.
+ * @retval TCL_OK No update was needed, scalar settings were updated in place,
+ *                or a newly built sampler replaced the old one.
+ * @retval TCL_ERROR Construction returned null or raised a standard exception.
+ *                   The installed sampler and options remain unchanged in these cases.
+ * @throws std::exception If storing the options fails after sampler replacement.
+ *                        The state may be partially updated and the previous
+ *                        sampler has not yet been freed on that path.
+ * @pre The enclosing operation protects the handle. Generate and chat call this
+ *      after input preparation and capacity checks, before reset or prompt decode.
+ *
+ * @par Processing flow
+ * - P1. Skip absent updates. If equivalent for the sampler, keep its history and
+ *   store the token limit and inactive temperature exponent and Adaptive-P decay.
+ * - P2. Build a replacement before touching state. Report construction failure.
+ * - P3. Install the replacement, copy persistent options, and free the old chain.
+ */
+static int CommitCallSampling(
+    Tcl_Interp *interp, LlamaState *state, const ParsedCallOptions &parsed) {
+    // --- P1. Skip absent updates or keep an equivalent sampler
+    if (!parsed.has_sampling)
+        return TCL_OK;
     const SamplingOptions &o = parsed.sampling;
-    const bool same_temperature = state->temperature_delta == o.temperature_delta &&
-        (o.temperature_delta == 0.0f ||
-         state->temperature_exponent == o.temperature_exponent);
-    const bool same_adaptive_p = state->adaptive_p_target == o.adaptive_p_target &&
+    const bool same_temperature =
+        state->temperature_delta == o.temperature_delta &&
+        (o.temperature_delta == 0.0f || state->temperature_exponent == o.temperature_exponent);
+    const bool same_adaptive_p =
+        state->adaptive_p_target == o.adaptive_p_target &&
         (!AdaptivePEnabled(o) || state->adaptive_p_decay == o.adaptive_p_decay);
     if (state->temp == o.temp && state->top_k == o.top_k && state->top_p == o.top_p &&
         state->min_p == o.min_p && state->repeat_penalty == o.repeat_penalty &&
-        state->repeat_last_n == o.repeat_last_n && state->frequency_penalty == o.frequency_penalty &&
+        state->repeat_last_n == o.repeat_last_n &&
+        state->frequency_penalty == o.frequency_penalty &&
         state->presence_penalty == o.presence_penalty && state->mirostat == o.mirostat &&
         state->mirostat_tau == o.mirostat_tau && state->mirostat_eta == o.mirostat_eta &&
-        same_temperature &&
-        state->top_n_sigma == o.top_n_sigma &&
-        same_adaptive_p &&
-        state->seed == o.seed && *state->grammar == o.grammar && *state->json_schema == o.json_schema &&
-        SameLogitBias(*state->logit_bias, o.logit_bias) &&
+        same_temperature && state->top_n_sigma == o.top_n_sigma && same_adaptive_p &&
+        state->seed == o.seed && *state->grammar == o.grammar &&
+        *state->json_schema == o.json_schema && SameLogitBias(*state->logit_bias, o.logit_bias) &&
         state->typical_p == o.typical_p && state->dry_multiplier == o.dry_multiplier &&
         state->dry_base == o.dry_base && state->dry_allowed_length == o.dry_allowed_length &&
         state->dry_penalty_last_n == o.dry_penalty_last_n &&
         state->xtc_probability == o.xtc_probability && state->xtc_threshold == o.xtc_threshold &&
         SameStrings(*state->dry_sequence_breakers, o.dry_sequence_breakers)) {
         state->n_predict = o.n_predict;
-        /* Inactive sampler parameters are persistent options, not sampler state. */
         state->temperature_exponent = o.temperature_exponent;
         state->adaptive_p_decay = o.adaptive_p_decay;
         return TCL_OK;
     }
+    // --- P2. Construct a replacement chain
     struct llama_sampler *sampler;
-    try { sampler = CreateSampler(state, parsed.sampling); }
-    catch (const std::exception &e) {
+    try {
+        sampler = CreateSampler(state, parsed.sampling);
+    } catch (const std::exception &e) {
         Tcl_SetObjResult(interp, Tcl_NewStringObj(e.what(), -1));
         return TCL_ERROR;
     }
     if (!sampler) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("Failed to create sampler or invalid grammar", -1));
+        Tcl_SetObjResult(
+            interp, Tcl_NewStringObj("Failed to create sampler or invalid grammar", -1));
         return TCL_ERROR;
     }
+    // --- P3. Install options and release the previous chain
     struct llama_sampler *previous = state->sampler;
     state->sampler = sampler;
     StoreSamplingOptions(state, parsed.sampling);
-    if (previous) llama_sampler_free(previous);
+    if (previous)
+        llama_sampler_free(previous);
     return TCL_OK;
 }
 
-static void fill_batch(struct llama_batch & batch, llama_token id, int pos, bool logits) {
+// ---------- Batch preparation and inference reset ----------
+
+/**
+ * @brief Append a token at an explicit position in sequence zero.
+ * @param[in,out] batch Token batch with writable arrays and one free row.
+ * @param[in] id Vocabulary token ID.
+ * @param[in] pos Context position in tokens for this row.
+ * @param[in] logits Whether to request native output for this token.
+ * @pre The row has storage for at least one sequence ID.
+ * @post The batch count is incremented and the new row identifies sequence zero.
+ * No allocation, decoding, or validation is performed.
+ */
+static void fill_batch(struct llama_batch &batch, llama_token id, int pos, bool logits) {
     batch.token[batch.n_tokens] = id;
-    batch.pos[batch.n_tokens]   = pos;
+    batch.pos[batch.n_tokens] = pos;
     batch.n_seq_id[batch.n_tokens] = 1;
     batch.seq_id[batch.n_tokens][0] = 0;
     batch.logits[batch.n_tokens] = logits;
     batch.n_tokens++;
 }
 
-/* Discard inference history while retaining the handle's configured options. */
+/**
+ * @brief Clear active inference history and reset logical continuation state.
+ * @param[in,out] state Live handle with an initialized native context.
+ * Clears native memory including its data and resets the main sampler.
+ * Sets the main position to zero and clears the native-only and pending-fork flags.
+ * Each registered sequence position becomes zero. Absent registrations remain
+ * absent. Existing per-sequence objects keep their options but reset their samplers,
+ * clear cached logits, and clear generation flags.
+ * Model ownership, persistent options, saved snapshots, and telemetry are retained.
+ *
+ * @par Processing flow
+ * - P1. Clear native memory, main sampler history, and binding flags.
+ * - P2. Reset registered sequence positions and sampling state.
+ */
 static void ResetInferenceState(LlamaState *state) {
+    // --- P1. Clear native memory, main sampler history, and binding flags
     llama_memory_clear(llama_get_memory(state->ctx), true);
     llama_sampler_reset(state->sampler);
     state->n_past = 0;
     state->sequence_fork_pending = false;
     state->native_state_only = 0;
+    // --- P2. Reset registered sequence positions and sampling state
     if (state->sequence_positions) {
-        for (int &position : *state->sequence_positions) if (position >= 0) position = 0;
+        for (int &position : *state->sequence_positions)
+            if (position >= 0)
+                position = 0;
     }
     if (state->sequence_sampling) {
-        for (SequenceSampling *s : *state->sequence_sampling) if (s) {
-            if (s->sampler) llama_sampler_reset(s->sampler);
-            s->logits.clear(); s->started = s->finished = false;
-        }
+        for (SequenceSampling *s : *state->sequence_sampling)
+            if (s) {
+                if (s->sampler)
+                    llama_sampler_reset(s->sampler);
+                s->logits.clear();
+                s->started = s->finished = false;
+            }
     }
 }
 
+/**
+ * @brief Require a handle without a multi-sequence position registry.
+ * @param[in,out] interp Interpreter that receives the rejection diagnostic.
+ * @param[in] state Live handle to inspect. No state is changed.
+ * @retval TCL_OK The registry pointer is null.
+ * @retval TCL_ERROR A registry is present, even if only sequence zero is active.
+ */
 static int RequireSingleSequence(Tcl_Interp *interp, LlamaState *state) {
     if (state->sequence_positions) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("Operation unavailable in multi-sequence prefill mode", -1));
+        Tcl_SetObjResult(
+            interp, Tcl_NewStringObj("Operation unavailable in multi-sequence prefill mode", -1));
         return TCL_ERROR;
     }
     return TCL_OK;
 }
 
-/* Keep native restores blocked unless the binding can reconcile positions. */
+/**
+ * @brief Require binding state that can participate in logical inference.
+ * @param[in,out] interp Interpreter that receives the rejection diagnostic.
+ * @param[in] state Live handle to inspect. No state is changed.
+ * @retval TCL_OK The native-only flag is clear.
+ * @retval TCL_ERROR The flag is set. The diagnostic directs the caller to
+ *                   clear the cache or restore a tclllama snapshot.
+ * This helper trusts the stored flag and does not inspect native positions.
+ */
 static int RequireSynchronizedBindingState(Tcl_Interp *interp,
                                            const LlamaState *state) {
     if (!state->native_state_only) return TCL_OK;
@@ -1228,30 +2203,53 @@ static int RequireSynchronizedBindingState(Tcl_Interp *interp,
     return TCL_ERROR;
 }
 
-/* Return the next contiguous position for conventional decoder memories only. */
-static bool NativeContinuationPosition(LlamaState *state,
-                                      llama_context *context,
-                                      llama_seq_id sequence_id,
-                                      int *position) {
+
+// ---------- Native state continuation ----------
+
+/**
+ * @brief Derive a candidate continuation position from native position bounds.
+ * @param[in] state Borrowed handle that supplies the loaded model, or null.
+ * @param[in] context Borrowed context from that model, or null.
+ * @param[in] sequence_id Native destination sequence to inspect.
+ * @param[out] position Writable next position in tokens, or null.
+ * @retval true The destination is empty (position zero), or its reported minimum
+ *              is zero and maximum plus one fits the sequence and int ranges.
+ * @retval false The destination is unsupported or its bounds cannot be used.
+ *               Leaves position unchanged.
+ * Eligibility is limited to Llama or Qwen3 without recurrence, hybrid memory,
+ * or sliding-window attention. The bounds do not establish gap-free memory.
+ * A next position equal to capacity passes this check.
+ *
+ * @par Processing flow
+ * - P1. Check arguments and conventional model eligibility.
+ * - P2. Read native memory and handle the empty sequence.
+ * - P3. Validate and publish the next position.
+ */
+static bool NativeContinuationPosition(
+    LlamaState *state, llama_context *context, llama_seq_id sequence_id, int *position) {
+    // --- P1. Check arguments and conventional model eligibility
     if (!state || !context || !position || llama_model_is_recurrent(state->model) ||
         llama_model_is_hybrid(state->model) || llama_model_n_swa(state->model) != 0) {
         return false;
     }
     char architecture[64];
-    const int length = llama_model_meta_val_str(state->model, "general.architecture",
-                                                architecture, sizeof(architecture));
+    const int length = llama_model_meta_val_str(
+        state->model, "general.architecture", architecture, sizeof(architecture));
     if (length <= 0 || length >= (int)sizeof(architecture) ||
         (strcmp(architecture, "llama") != 0 && strcmp(architecture, "qwen3") != 0)) {
         return false;
     }
+    // --- P2. Read native memory and handle the empty sequence
     llama_memory_t memory = llama_get_memory(context);
-    if (!memory) return false;
+    if (!memory)
+        return false;
     const llama_pos minimum = llama_memory_seq_pos_min(memory, sequence_id);
     const llama_pos maximum = llama_memory_seq_pos_max(memory, sequence_id);
     if (minimum == -1 && maximum == -1) {
         *position = 0;
         return true;
     }
+    // --- P3. Validate and publish the next position
     if (minimum != 0 || maximum < 0 || maximum == std::numeric_limits<llama_pos>::max()) {
         return false;
     }
@@ -1264,31 +2262,66 @@ static bool NativeContinuationPosition(LlamaState *state,
     return true;
 }
 
-/* Prepare a fresh sampler from persistent options; native state has no sampler history. */
-static llama_sampler *CreateContinuationSampler(LlamaState *state,
-                                                const SamplingOptions &options) {
+/**
+ * @brief Build a fresh chain for native state continuation.
+ * @param[in] state Live model and vocabulary supplied by the handle.
+ * @param[in] options Validated persistent options to apply to the new chain.
+ * @return Owned chain on success, or null on native construction failure.
+ * @throws std::exception If CreateSampler propagates a construction exception.
+ * The chain has no prior sampler history. The caller installs it or frees it.
+ */
+static llama_sampler *CreateContinuationSampler(LlamaState *state, const SamplingOptions &options) {
     return CreateSampler(state, options);
 }
 
-/* Reconcile one full sequence restore without claiming sampler-history recovery. */
+/**
+ * @brief Prepare logical metadata and fresh sampling for a restored sequence.
+ * @param[in] state Borrowed source handle with live model and sequence tables.
+ * @param[in] context Borrowed replacement context after native restoration.
+ * @param[in] sequence_id Previously validated destination sequence ID.
+ * @param[in] flags Native state flags. Only LLAMA_STATE_SEQ_FLAGS_NONE is eligible.
+ * @param[in] token_count File token count used only when check_token_count is true.
+ * @param[in] check_token_count Require the file token count to match the next position.
+ * @param[out] position Candidate next position. May be written before later rejection.
+ * @param[out] handle_sampler Non-null output slot, initially null. Receives ownership
+ *                            only on a successful single-sequence preparation.
+ * @param[in,out] sequence_sampler Non-null empty owner for fresh per-sequence sampling.
+ * @retval 1 The caller may install synchronized metadata. The relevant sampler is
+ *           prepared if that handle mode uses one.
+ * @retval 0 Use native state only. No sampler is prepared.
+ * @retval -1 Sampler construction failed within a guarded branch.
+ * @throws std::exception If copying persistent per-sequence options fails before
+ *                        entering the construction guard.
+ * @pre If sequence tables are present, sequence_id names a validated destination
+ *      within those tables. This helper does not install any result in state.
+ *
+ * @par Processing flow
+ * - P1. Check eligibility and the optional token count.
+ * - P2. Prepare the main sampler for single-sequence restoration.
+ * - P3. Prepare optional independent sampling for the destination.
+ */
 static int PrepareSequenceContinuation(LlamaState *state,
-                                       llama_context *context,
-                                       int sequence_id,
-                                       llama_state_seq_flags flags,
-                                       size_t token_count,
-                                       bool check_token_count,
-                                       int *position,
-                                       llama_sampler **handle_sampler,
-                                       std::unique_ptr<SequenceSampling> *sequence_sampler) {
+    llama_context *context,
+    int sequence_id,
+    llama_state_seq_flags flags,
+    size_t token_count,
+    bool check_token_count,
+    int *position,
+    llama_sampler **handle_sampler,
+    std::unique_ptr<SequenceSampling> *sequence_sampler) {
+    // --- P1. Check eligibility and the optional token count
     if (!state || !context || !position || !handle_sampler || !sequence_sampler ||
         flags != LLAMA_STATE_SEQ_FLAGS_NONE || state->native_state_only ||
         !NativeContinuationPosition(state, context, (llama_seq_id)sequence_id, position)) {
         return 0;
     }
-    if (check_token_count && token_count != (size_t)*position) return 0;
+    if (check_token_count && token_count != (size_t)*position)
+        return 0;
 
+    // --- P2. Prepare the main sampler for single-sequence restoration
     if (!state->sequence_positions) {
-        if (sequence_id != 0 || llama_n_seq_max(context) != 1) return 0;
+        if (sequence_id != 0 || llama_n_seq_max(context) != 1)
+            return 0;
         try {
             *handle_sampler = CreateContinuationSampler(state, SamplingOptionsFromState(state));
         } catch (...) {
@@ -1297,7 +2330,9 @@ static int PrepareSequenceContinuation(LlamaState *state,
         return *handle_sampler != NULL ? 1 : -1;
     }
 
-    if (!state->sequence_sampling) return 1;
+    // --- P3. Prepare optional independent sampling for the destination
+    if (!state->sequence_sampling)
+        return 1;
     SequenceSampling *current = (*state->sequence_sampling)[sequence_id];
     const SamplingOptions options = current ? current->options : SamplingOptionsFromState(state);
     try {
@@ -1314,26 +2349,55 @@ static int PrepareSequenceContinuation(LlamaState *state,
     return 1;
 }
 
-/* Commit a sequence restore and reset only binding metadata for its destination. */
-static void ReplaceContextWithNativeSequenceState(
-        LlamaState *state, llama_context *replacement, bool synchronized,
-        int sequence_id, int next_position, llama_sampler *fresh_handle_sampler,
-        std::unique_ptr<SequenceSampling> *fresh_sequence_sampler) {
+/**
+ * @brief Install a prepared native context and refresh the destination metadata.
+ * @param[in,out] state Live handle that will own the replacement.
+ * @param[in] replacement Owned restored context to transfer, distinct from the current one.
+ * @param[in] synchronized Whether continuation metadata was prepared successfully.
+ * @param[in] sequence_id Validated destination sequence ID.
+ * @param[in] next_position Next token position for a synchronized destination.
+ * @param[in] fresh_handle_sampler Owned main sampler transferred on the synchronized
+ *                                single-sequence path. Otherwise unused.
+ * @param[in,out] fresh_sequence_sampler Owner released on the synchronized independent
+ *                                      sampling path. Otherwise untouched.
+ * @pre The caller has a prepared resource for the chosen mode, if required.
+ * The old native context is freed. Telemetry and the pending-fork flag are cleared.
+ * Unsynchronized replacement sets the native-only flag and retains logical positions
+ * and samplers. Synchronized replacement updates the destination position and its
+ * sampler where applicable. Sequence zero also updates the shared main position.
+ * No saved snapshot or model reference is replaced.
+ *
+ * @par Processing flow
+ * - P1. Transfer the context and reset reporting fields.
+ * - P2. Install usable position and sampler metadata.
+ * - P3. Destroy the old context.
+ */
+static void ReplaceContextWithNativeSequenceState(LlamaState *state,
+    llama_context *replacement,
+    bool synchronized,
+    int sequence_id,
+    int next_position,
+    llama_sampler *fresh_handle_sampler,
+    std::unique_ptr<SequenceSampling> *fresh_sequence_sampler) {
+    // --- P1. Transfer the context and reset reporting fields
     llama_context *old_context = state->ctx;
     state->ctx = replacement;
     state->native_state_only = !synchronized;
     state->sequence_fork_pending = false;
     state->t_eval_ms = state->t_gen_ms = 0.0;
     state->n_eval = state->n_gen = 0;
+    // --- P2. Install usable position and sampler metadata
     if (synchronized) {
         if (!state->sequence_positions) {
             llama_sampler *old_sampler = state->sampler;
             state->sampler = fresh_handle_sampler;
             state->n_past = next_position;
-            if (old_sampler) llama_sampler_free(old_sampler);
+            if (old_sampler)
+                llama_sampler_free(old_sampler);
         } else {
             (*state->sequence_positions)[sequence_id] = next_position;
-            if (sequence_id == 0) state->n_past = next_position;
+            if (sequence_id == 0)
+                state->n_past = next_position;
             if (state->sequence_sampling) {
                 SequenceSampling *old_sampling = (*state->sequence_sampling)[sequence_id];
                 (*state->sequence_sampling)[sequence_id] = fresh_sequence_sampler->release();
@@ -1341,74 +2405,178 @@ static void ReplaceContextWithNativeSequenceState(
             }
         }
     }
+    // --- P3. Destroy the old context
     llama_free(old_context);
 }
 
-/* Decode contiguous tokens in sequence 0; caller validates capacity and owns recovery. */
+
+// ---------- Prompt decoding and token prefill ----------
+
+/**
+ * @brief Submit a positional batch of prompt tokens to sequence zero.
+ * @param[in,out] state Handle supplying the native context.
+ * @param[in] tokens Readable array of count token IDs.
+ * @param[in] count Number of prompt tokens submitted in one native batch.
+ * @param[in] past First token position.
+ * @return Native decode status. Zero clears the pending-fork flag.
+ * @pre The caller provides valid tokens and positions, and is responsible for
+ *      any capacity checks and recovery from partial native decode.
+ * Owns and frees the temporary batch. Requests logits only for the last row.
+ * Does not advance the binding position or accept prompt tokens into the sampler.
+ * A zero count is submitted as a zero-row batch and fails on the selected
+ * llama.cpp backend.
+ */
 static int DecodePromptBatch(LlamaState *state, const llama_token *tokens, int count, int past) {
     struct llama_batch batch = llama_batch_init(count, 0, 1);
     for (int i = 0; i < count; ++i) {
         fill_batch(batch, tokens[i], past + i, i == count - 1);
     }
     int result = llama_decode(state->ctx, batch);
-    if(result==0) state->sequence_fork_pending=false;
+    if (result == 0)
+        state->sequence_fork_pending = false;
     llama_batch_free(batch);
     return result;
 }
 
-/* Append explicit token IDs as prompt input to the only supported sequence. */
+/**
+ * @brief Implement llama::prefill handle tokenIds for sequence zero.
+ * @param[in] cd Unused Tcl client data.
+ * @param[in,out] interp Interpreter used for lookup, conversion, and result reporting.
+ * @param[in] objc Number of Tcl words. Exactly three are required.
+ * @param[in,out] objv Borrowed command words, which may gain parsed representations.
+ * @retval TCL_OK The result is the new main token position.
+ * @retval TCL_ERROR Invalid arity, handle, mode, list, token, or capacity, or native decode failed.
+ * A valid handle is idle, non-embedding, synchronized, and has no sequence registry.
+ * The Tcl list contains 1 through effective n_batch vocabulary IDs and leaves at least
+ * one free context position. No sampling or text callback is performed. A decode failure
+ * clears active inference history. Validation errors occur before native decode.
+ * @throws std::exception If allocating temporary token storage fails.
+ *
+ * @par Tcl error codes
+ * The command word-count guard uses Tcl_WrongNumArgs and {TCL WRONGARGS}.
+ * Tcl parses the token list and converts its IDs. A converted ID outside the vocabulary is a
+ * separate validation error. A conversion failure retains the error code supplied by Tcl, if
+ * set. Tcl error codes on these paths include {TCL VALUE INTEGER} for a noninteger passed to
+ * Tcl_GetIntFromObj; {TCL VALUE LIST BRACE} for an unmatched opening brace in list input.
+ * Binding checks that set only a diagnostic message assign no structured error code of their
+ * own.
+ *
+ * @par Processing flow
+ * - P1. Validate the command, handle, and limits.
+ * - P2. Convert the borrowed Tcl list to owned native IDs.
+ * - P3. Decode under the operation guard and publish the position.
+ */
 static int Llama_Prefill_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
+    // --- P1. Validate the command, handle, and limits
     (void)cd;
-    if (objc != 3) { Tcl_WrongNumArgs(interp, 1, objv, "handle tokenIds"); return TCL_ERROR; }
+    if (objc != 3) {
+        Tcl_WrongNumArgs(interp, 1, objv, "handle tokenIds");
+        return TCL_ERROR;
+    }
     LlamaState *state = GetLlamaState(interp, objv[1]);
-    if (!state) return TCL_ERROR;
-    if (RequireSynchronizedBindingState(interp, state) != TCL_OK) return TCL_ERROR;
-    if (RequireSingleSequence(interp, state) != TCL_OK) return TCL_ERROR;
+    if (!state)
+        return TCL_ERROR;
+    if (RequireSynchronizedBindingState(interp, state) != TCL_OK)
+        return TCL_ERROR;
+    if (RequireSingleSequence(interp, state) != TCL_OK)
+        return TCL_ERROR;
     int count = 0;
     Tcl_Obj **items = NULL;
-    if (Tcl_ListObjGetElements(interp, objv[2], &count, &items) != TCL_OK) return TCL_ERROR;
+    if (Tcl_ListObjGetElements(interp, objv[2], &count, &items) != TCL_OK)
+        return TCL_ERROR;
     if (count <= 0 || (uint32_t)count > llama_n_batch(state->ctx)) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("token list must contain between 1 and n_batch tokens", -1)); return TCL_ERROR;
+        Tcl_SetObjResult(
+            interp, Tcl_NewStringObj("token list must contain between 1 and n_batch tokens", -1));
+        return TCL_ERROR;
     }
     if (count >= state->n_ctx - state->n_past) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("token list exceeds remaining context capacity", -1)); return TCL_ERROR;
+        Tcl_SetObjResult(
+            interp, Tcl_NewStringObj("token list exceeds remaining context capacity", -1));
+        return TCL_ERROR;
     }
+    // --- P2. Convert the borrowed Tcl list to owned native IDs
     std::vector<llama_token> tokens;
     tokens.reserve(count);
     for (int i = 0; i < count; ++i) {
         int id;
-        if (Tcl_GetIntFromObj(interp, items[i], &id) != TCL_OK) return TCL_ERROR;
+        if (Tcl_GetIntFromObj(interp, items[i], &id) != TCL_OK)
+            return TCL_ERROR;
         if (id < 0 || id >= llama_vocab_n_tokens(state->vocab)) {
-            Tcl_SetObjResult(interp, Tcl_NewStringObj("Invalid token ID", -1)); return TCL_ERROR;
+            Tcl_SetObjResult(interp, Tcl_NewStringObj("Invalid token ID", -1));
+            return TCL_ERROR;
         }
         tokens.push_back(id);
     }
+    // --- P3. Decode under the operation guard and publish the position
     LlamaOperation operation(state);
     if (DecodePromptBatch(state, tokens.data(), count, state->n_past) != 0) {
         ResetInferenceState(state);
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("Decode failed; inference state reset", -1)); return TCL_ERROR;
+        Tcl_SetObjResult(interp, Tcl_NewStringObj("Decode failed; inference state reset", -1));
+        return TCL_ERROR;
     }
     state->n_past += count;
     Tcl_SetObjResult(interp, Tcl_NewIntObj(state->n_past));
     return TCL_OK;
 }
 
-/* Deliver exactly the same ordered bytes to the result and the callback. */
-static int DeliverText(Tcl_Interp *interp, LlamaState *state, const char *callback,
-                       Tcl_DString *response, const std::string &text) {
-    if (text.empty()) return TCL_OK;
+
+// ---------- Text delivery and token sampling ----------
+
+/**
+ * @brief Append one buffered fragment and optionally deliver it to Tcl.
+ * @param[in,out] interp Interpreter used for evaluation and diagnostics.
+ * @param[in,out] state Context preserved by the current operation.
+ * @param[in] callback Borrowed Tcl command name, or null to disable delivery.
+ * @param[in,out] response Caller-owned, initialized Tcl_DString.
+ * @param[in] text Borrowed text fragment. Its length must fit a Tcl int.
+ * @retval TCL_OK The fragment was appended and any callback succeeded, or it was empty.
+ * @retval TCL_ERROR Evaluation or handle validity failed. Sets
+ *                   {TCLLLAMA GENERATION callback_error} and resets inference.
+ * Bytes already appended or delivered are not rolled back.
+ *
+ * @par Execution cycle
+ * Called synchronously by main generation and independent sequence text generation.
+ * Empty fragments cause no callback. Nonempty fragments are appended before evaluation.
+ * The enclosing operation stays busy, and InvokeCallback checks handle and
+ * interpreter validity before inference can resume.
+ */
+static int DeliverText(Tcl_Interp *interp,
+    LlamaState *state,
+    const char *callback,
+    Tcl_DString *response,
+    const std::string &text) {
+    if (text.empty())
+        return TCL_OK;
     Tcl_DStringAppend(response, text.data(), (int)text.size());
-    if (callback && InvokeCallback(interp, state, callback, text.data(), (int)text.size()) != TCL_OK) {
+    if (callback &&
+        InvokeCallback(interp, state, callback, text.data(), (int)text.size()) != TCL_OK) {
         ResetInferenceState(state);
         return GenerationError(interp, "callback_error");
     }
     return TCL_OK;
 }
 
-/* Restricted sampling validates each intermediate candidate set before the
- * native selector accepts a token. This also protects logit-bias suppression. */
-static int SampleFromLogits(Tcl_Interp *interp, llama_sampler *sampler, int n,
-                            const float *logits, llama_token *out) {
+/**
+ * @brief Validate and apply a native sampler chain to copied logits.
+ * @param[in,out] interp Interpreter receiving diagnostics.
+ * @param[in,out] sampler Live sampler chain. Applying stages can change its mutable state.
+ * @param[in] n Vocabulary size and number of readable logits when positive.
+ * @param[in] logits Borrowed native scores, or null if unavailable.
+ * @param[out] out Writable token ID. Assigned before native acceptance.
+ * @retval TCL_OK The chosen token has finite score and probability and was accepted.
+ * @retval TCL_ERROR Missing scores, no finite candidate, invalid selection,
+ *                   or standard exception. Stage effects are not rolled back.
+ * The native logits are not modified. A standard exception during acceptance
+ * can occur after out was assigned. No decode is performed here.
+ *
+ * @par Processing flow
+ * - P1. Validate input and copy scores into candidate storage.
+ * - P2. Sanitize NaN and positive infinity before each stage and require a finite candidate.
+ * - P3. Check the selected entry and accept the token.
+ */
+static int SampleFromLogits(
+    Tcl_Interp *interp, llama_sampler *sampler, int n, const float *logits, llama_token *out) {
+    // --- P1. Validate input and copy scores into candidate storage
     if (!logits || n <= 0) {
         Tcl_SetObjResult(interp, Tcl_NewStringObj("Sampling logits unavailable", -1));
         return TCL_ERROR;
@@ -1416,11 +2584,12 @@ static int SampleFromLogits(Tcl_Interp *interp, llama_sampler *sampler, int n,
     try {
         std::vector<llama_token_data> data;
         data.reserve(n);
-        for (int i = 0; i < n; ++i) data.push_back({i, logits[i], 0.0f});
+        for (int i = 0; i < n; ++i)
+            data.push_back({i, logits[i], 0.0f});
         llama_token_data_array candidates = {data.data(), data.size(), -1, false};
+        // --- P2. Sanitize NaN and positive infinity before each stage and require a finite candidate
         int count = llama_sampler_chain_n(sampler);
         for (int i = 0; i < count; ++i) {
-            // Keep a stray NaN or positive infinity out of native selectors.
             for (size_t j = 0; j < candidates.size; ++j) {
                 if (std::isnan(candidates.data[j].logit) ||
                     candidates.data[j].logit == std::numeric_limits<float>::infinity()) {
@@ -1430,12 +2599,15 @@ static int SampleFromLogits(Tcl_Interp *interp, llama_sampler *sampler, int n,
             }
             llama_sampler_apply(llama_sampler_chain_get(sampler, i), &candidates);
             if (!HasSelectableCandidate(candidates)) {
-                Tcl_SetObjResult(interp, Tcl_NewStringObj("Sampling has no selectable candidates", -1));
+                Tcl_SetObjResult(
+                    interp, Tcl_NewStringObj("Sampling has no selectable candidates", -1));
                 return TCL_ERROR;
             }
         }
+        // --- P3. Check the selected entry and accept the token
         if (!HasValidSelection(candidates)) {
-            Tcl_SetObjResult(interp, Tcl_NewStringObj("Sampling selected an invalid candidate", -1));
+            Tcl_SetObjResult(
+                interp, Tcl_NewStringObj("Sampling selected an invalid candidate", -1));
             return TCL_ERROR;
         }
         *out = candidates.data[candidates.selected].id;
@@ -1447,67 +2619,146 @@ static int SampleFromLogits(Tcl_Interp *interp, llama_sampler *sampler, int n,
     }
 }
 
+/**
+ * @brief Sample from the last native logits using the handle's guarded chain.
+ * @param[in,out] interp Interpreter receiving sampling diagnostics.
+ * @param[in,out] state Live handle with context, vocabulary, and sampler.
+ * @param[out] out Writable chosen token ID, as in SampleFromLogits.
+ * @return Tcl status from SampleFromLogits. Unavailable last logits are an error.
+ */
 static int SampleWithValidatedChain(Tcl_Interp *interp, LlamaState *state, llama_token *out) {
-    return SampleFromLogits(interp, state->sampler, llama_vocab_n_tokens(state->vocab),
-                            llama_get_logits_ith(state->ctx, -1), out);
+    return SampleFromLogits(interp,
+        state->sampler,
+        llama_vocab_n_tokens(state->vocab),
+        llama_get_logits_ith(state->ctx, -1),
+        out);
 }
 
-/* --------------------- CORE GENERATION LOOP (Universal + Buffer) -------------------- */
-static int run_inference(Tcl_Interp *interp, LlamaState *state, const char *cb_name, 
-                        std::vector<llama_token> & stop_ids, const GenerationControl &control) {
+
+// ---------- Text generation and chat ----------
+
+/**
+ * @brief Generate text from a prepared sequence-zero context.
+ * @param[in,out] interp Interpreter receiving output or errors.
+ * @param[in,out] state Live single-sequence handle with usable last logits.
+ * @param[in] cb_name Borrowed streaming command name, or null.
+ * @param[in] stop_ids Borrowed vocabulary IDs that terminate generation.
+ * @param[in] control Borrowed per-call polling and result settings.
+ * @retval TCL_OK Returns text or the detail dictionary, including normal cancellation.
+ * @retval TCL_ERROR Control, sampling, conversion, callback, or decode failed.
+ *                   The explicit error paths reset active inference state.
+ * @pre The enclosing operation preserves the handle and marks it busy.
+ * @throws std::exception Allocation or native failures outside guarded calls can escape.
+ *
+ * @par Termination and accounting
+ * A positive n_predict sets the local decoded-token cap. Otherwise it is 4096.
+ * Context capacity is checked before polling and sampling. EOG takes precedence
+ * over control-token attributes and explicit stop IDs. These terminal tokens
+ * have already passed through sampler acceptance. A textual stop marker
+ * terminates before decoding the token that completes it. Marker filtering is
+ * disabled when grammar or JSON Schema is active. Only successfully decoded
+ * ordinary tokens advance n_past and the generated-token count. On success,
+ * generation telemetry records elapsed milliseconds and that decoded count.
+ *
+ * @par Errors
+ * Explicit loop failures use {TCLLLAMA GENERATION reason}, where reason is
+ * control_error, sampling_error, conversion_error, callback_error, or
+ * decode_error. The caller owns failures before entering the loop.
+ *
+ * @par Processing flow
+ * - P1. Initialize the response, text buffer, and sampling path.
+ * - P2. Check capacity and poll cooperative control at the start of each iteration.
+ * - P3. Sample and accept a token, with candidate checks for restricted chains.
+ * - P4. Handle native terminal tokens and explicit stop IDs.
+ * - P5. Convert and deliver buffered text, stopping on an enabled marker.
+ * - P6. Decode an ordinary token and advance counters only on success.
+ * - P7. Flush buffered text, report telemetry, and release the response.
+ *
+ * @par Execution cycle
+ * The caller invokes the loop synchronously after prompt decode. Polling runs
+ * before sampling each eligible token and never interrupts an in-flight decode.
+ * A false control reply stops without sampling again and preserves decoded state.
+ * Buffered fragments can reach the stream before their token is decoded. A normal
+ * stop flushes pending bytes. Explicit errors preserve their diagnostic and
+ * structured category, even though streamed bytes cannot be retracted.
+ */
+static int run_inference(Tcl_Interp *interp,
+    LlamaState *state,
+    const char *cb_name,
+    std::vector<llama_token> &stop_ids,
+    const GenerationControl &control) {
+    // --- P1. Initialize the response, text buffer, and sampling path
     Tcl_DString resp;
     Tcl_DStringInit(&resp);
-    
-    const bool restricted_sampling = !state->grammar->empty() ||
-        !state->json_schema->empty() || !state->logit_bias->empty() ||
-        ExtraSamplersEnabled(SamplingOptionsFromState(state));
+
+    const bool restricted_sampling = !state->grammar->empty() || !state->json_schema->empty() ||
+                                     !state->logit_bias->empty() ||
+                                     ExtraSamplersEnabled(SamplingOptionsFromState(state));
     TextBuffer text_buffer(state->grammar->empty() && state->json_schema->empty());
-    
+
     auto t_start_gen = std::chrono::high_resolution_clock::now();
-    
+
     int max_tokens = (state->n_predict > 0) ? state->n_predict : 4096;
     int p_cnt = 0;
     const char *reason = "token_limit";
-    
+
+    // --- P2. Check capacity and poll cooperative control at the start of each iteration
     while (p_cnt < max_tokens) {
-        if (state->n_past >= state->n_ctx) { reason = "context_limit"; break; }
+        if (state->n_past >= state->n_ctx) {
+            reason = "context_limit";
+            break;
+        }
         bool cancelled;
         if (PollGenerationControl(interp, state, control, p_cnt, &cancelled) != TCL_OK) {
-            ResetInferenceState(state); Tcl_DStringFree(&resp); return TCL_ERROR;
+            ResetInferenceState(state);
+            Tcl_DStringFree(&resp);
+            return TCL_ERROR;
         }
-        if (cancelled) { reason = "cancelled"; break; }
-        
+        if (cancelled) {
+            reason = "cancelled";
+            break;
+        }
+
+        // --- P3. Sample and accept a token, with candidate checks for restricted chains
         llama_token id;
-        if (!restricted_sampling) id = llama_sampler_sample(state->sampler, state->ctx, -1);
+        if (!restricted_sampling)
+            id = llama_sampler_sample(state->sampler, state->ctx, -1);
         else if (SampleWithValidatedChain(interp, state, &id) != TCL_OK) {
             ResetInferenceState(state);
             Tcl_DStringFree(&resp);
             return GenerationError(interp, "sampling_error");
         }
-        
-        // DEBUG: Si verbose está activado, mostrar info del token
+
         if (state->verbose) {
             enum llama_token_attr attr = llama_vocab_get_attr(state->vocab, id);
             char debug_piece[64];
             int debug_n = llama_token_to_piece(state->vocab, id, debug_piece, 63, 0, false);
-            if (debug_n > 0) debug_piece[debug_n] = 0;
-            else debug_piece[0] = 0;
-            
-            fprintf(stderr, "[tclllama DEBUG] token=%d, attr=%d, piece='%s', is_eog=%d, is_control=%d\n",
-                    id, attr, debug_piece, 
-                    llama_vocab_is_eog(state->vocab, id),
-                    (attr & LLAMA_TOKEN_ATTR_CONTROL) ? 1 : 0);
+            if (debug_n > 0)
+                debug_piece[debug_n] = 0;
+            else
+                debug_piece[0] = 0;
+
+            fprintf(stderr,
+                "[tclllama DEBUG] token=%d, attr=%d, piece='%s', is_eog=%d, is_control=%d\n",
+                id,
+                attr,
+                debug_piece,
+                llama_vocab_is_eog(state->vocab, id),
+                (attr & LLAMA_TOKEN_ATTR_CONTROL) ? 1 : 0);
         }
-        
-        // --- ESCUDO NIVEL 1: TOKENS OFICIALES DE CONTROL ---
-        
-        // 1a. EOG nativo (funciona para la mayoría)
-        if (llama_vocab_is_eog(state->vocab, id)) { reason = "eog"; break; }
-        
-        // 1b. Token marcado como CONTROL (Llama3, Mistral, Qwen bien configurados)
-        if (llama_vocab_get_attr(state->vocab, id) & LLAMA_TOKEN_ATTR_CONTROL) { reason = "control_token"; break; }
-        
-        // --- ESCUDO NIVEL 2: STOP IDS MANUALES ---
+
+
+        // --- P4. Handle native terminal tokens and explicit stop IDs
+        if (llama_vocab_is_eog(state->vocab, id)) {
+            reason = "eog";
+            break;
+        }
+
+        if (llama_vocab_get_attr(state->vocab, id) & LLAMA_TOKEN_ATTR_CONTROL) {
+            reason = "control_token";
+            break;
+        }
+
         bool s_stop = false;
         for (auto s : stop_ids) {
             if (id == s) {
@@ -1515,15 +2766,20 @@ static int run_inference(Tcl_Interp *interp, LlamaState *state, const char *cb_n
                 break;
             }
         }
-        if (s_stop) { reason = "stop_id"; break; }
-        
+        if (s_stop) {
+            reason = "stop_id";
+            break;
+        }
+
+        // --- P5. Convert and deliver buffered text, stopping on an enabled marker
         char small_piece[512];
         int n = llama_token_to_piece(state->vocab, id, small_piece, sizeof(small_piece), 0, false);
         std::vector<char> large_piece;
         const char *piece = small_piece;
         if (n < 0) {
             large_piece.resize((size_t)-n);
-            n = llama_token_to_piece(state->vocab, id, large_piece.data(), large_piece.size(), 0, false);
+            n = llama_token_to_piece(
+                state->vocab, id, large_piece.data(), large_piece.size(), 0, false);
             piece = large_piece.data();
         }
         if (n < 0) {
@@ -1532,16 +2788,21 @@ static int run_inference(Tcl_Interp *interp, LlamaState *state, const char *cb_n
             Tcl_SetObjResult(interp, Tcl_NewStringObj("Token conversion failed", -1));
             return GenerationError(interp, "conversion_error");
         }
-        if (n > 0 && DeliverText(interp, state, cb_name, &resp,
-                                 text_buffer.push(piece, (size_t)n)) != TCL_OK) {
+        if (n > 0 &&
+            DeliverText(interp, state, cb_name, &resp, text_buffer.push(piece, (size_t)n)) !=
+                TCL_OK) {
             Tcl_DStringFree(&resp);
             return TCL_ERROR;
         }
-        if (text_buffer.stopped()) { reason = "text_marker"; break; }
+        if (text_buffer.stopped()) {
+            reason = "text_marker";
+            break;
+        }
 
+        // --- P6. Decode an ordinary token and advance counters only on success
         struct llama_batch b = llama_batch_init(1, 0, 1);
         fill_batch(b, id, state->n_past, true);
-        
+
         if (llama_decode(state->ctx, b) != 0) {
             llama_batch_free(b);
             Tcl_DStringFree(&resp);
@@ -1553,7 +2814,8 @@ static int run_inference(Tcl_Interp *interp, LlamaState *state, const char *cb_n
         state->n_past++;
         p_cnt++;
     }
-    
+
+    // --- P7. Flush buffered text, report telemetry, and release the response
     if (DeliverText(interp, state, cb_name, &resp, text_buffer.finish()) != TCL_OK) {
         Tcl_DStringFree(&resp);
         return TCL_ERROR;
@@ -1562,74 +2824,139 @@ static int run_inference(Tcl_Interp *interp, LlamaState *state, const char *cb_n
     auto t_end_gen = std::chrono::high_resolution_clock::now();
     state->t_gen_ms = std::chrono::duration<double, std::milli>(t_end_gen - t_start_gen).count();
     state->n_gen = p_cnt;
-    
-    SetGenerationResult(interp, Tcl_NewStringObj(Tcl_DStringValue(&resp), Tcl_DStringLength(&resp)), control, reason, p_cnt);
+
+    SetGenerationResult(interp,
+        Tcl_NewStringObj(Tcl_DStringValue(&resp), Tcl_DStringLength(&resp)),
+        control,
+        reason,
+        p_cnt);
     Tcl_DStringFree(&resp);
     return TCL_OK;
 }
 
-/* ----------------- LLAMA::GENERATE (Stateful) ----------------- */
+/**
+ * @brief Implement llama::generate handle prompt with optional reset and streaming.
+ * @param[in] cd Unused Tcl client data.
+ * @param[in,out] interp Interpreter that owns the command and receives its result.
+ * @param[in] objc Number of Tcl words, at least three.
+ * @param[in,out] objv Borrowed command words. Keep them live through callbacks.
+ * @retval TCL_OK The generated text or requested detail dictionary.
+ * @retval TCL_ERROR Invalid arity, handle, state, options, or prompt, or a checked prompt or
+ *     generation failure.
+ * @throws std::exception Allocation or native failures outside guarded calls can escape.
+ * Requires an idle, non-embedding, synchronized single-sequence handle.
+ * Switches are checked by ParseCallOptions. A nonempty system string prefixes the
+ * prompt only when the effective position is zero. Tokenization adds model
+ * special tokens at that position and disables parsing of literal special tokens.
+ * A pending native fork needs new prompt tokens unless a reset was requested.
+ * Prompt and existing positions must leave at least one slot for generation.
+ *
+ * @par Tcl error codes
+ * The initial word-count rejection sets a usage message directly.
+ * ParseCallOptions propagates Tcl list and scalar conversion errors with the error code supplied
+ * by Tcl, if set. Examples include {TCL VALUE INTEGER} for a noninteger passed to
+ * Tcl_GetIntFromObj, {TCL VALUE NUMBER} for some scalar conversions, and {TCL VALUE LIST
+ * BRACE} for an unmatched opening brace in list input. ParseSamplingDict validates -options
+ * as a key-value list before any num_predict dictionary lookup. An odd list or an explicit
+ * token-limit conflict produces a binding diagnostic.
+ * The generation loop sets {TCLLLAMA GENERATION reason} on its explicit control, sampling,
+ * conversion, callback and decode errors. The reasons are control_error, sampling_error,
+ * conversion_error, callback_error and decode_error.
+ * Binding checks that set only a diagnostic message assign no structured error code of their
+ * own.
+ *
+ * @par Processing flow
+ * - P1. Validate and preserve the handle for the command.
+ * - P2. Parse per-call switches and build the effective prompt.
+ * - P3. Tokenize and validate capacity and pending-fork requirements.
+ * - P4. Apply persistent sampling options, then optionally reset active state.
+ * - P5. Decode the prompt, update position and telemetry, then generate.
+ *
+ * @par Execution cycle
+ * All work is synchronous on the interpreter thread. Decode failure resets
+ * inference and reports Decode failed. The generation loop owns cancellation,
+ * streaming callbacks, and their errors. Callback-driven handle deletion is
+ * observed before continuing, and final destruction waits for the guard.
+ */
 static int Llama_Generate_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
+    // --- P1. Validate and preserve the handle for the command
     if (objc < 3) {
         Tcl_SetObjResult(interp, Tcl_NewStringObj("Usage: llama::generate handle prompt ?-callback proc? ?-control commandPrefix? ?-details bool? ?-options dict? ?-reset bool? ?-stop_ids list? ?-system string? ?-max_tokens int?", -1));
         return TCL_ERROR;
     }
-    
+
     LlamaState *state = GetLlamaState(interp, objv[1]);
-    if (!state) return TCL_ERROR;
-    if (RequireSynchronizedBindingState(interp, state) != TCL_OK) return TCL_ERROR;
-    if (RequireSingleSequence(interp, state) != TCL_OK) return TCL_ERROR;
+    if (!state)
+        return TCL_ERROR;
+    if (RequireSynchronizedBindingState(interp, state) != TCL_OK)
+        return TCL_ERROR;
+    if (RequireSingleSequence(interp, state) != TCL_OK)
+        return TCL_ERROR;
     LlamaOperation operation(state);
 
+    // --- P2. Parse per-call switches and build the effective prompt
     const char *prompt = Tcl_GetString(objv[2]);
     ParsedCallOptions parsed;
-    if (ParseCallOptions(interp, objc, objv, state, 0, &parsed) != TCL_OK) return TCL_ERROR;
+    if (ParseCallOptions(interp, objc, objv, state, 0, &parsed) != TCL_OK)
+        return TCL_ERROR;
     const int past = parsed.reset ? 0 : state->n_past;
-    
-    // Construir prompt con system message si existe
+
     std::string full_prompt;
     if (parsed.system && parsed.system[0] && past == 0) {
         full_prompt = std::string(parsed.system) + "\n\n" + std::string(prompt);
     } else {
         full_prompt = std::string(prompt);
     }
-    
+
+    // --- P3. Tokenize and validate capacity and pending-fork requirements
     std::vector<llama_token> tokens(full_prompt.length() + 256);
-    int n_tok = llama_tokenize(state->vocab, full_prompt.c_str(), full_prompt.length(), 
-                                tokens.data(), tokens.size(), (past == 0), false);
-    
+    int n_tok = llama_tokenize(state->vocab,
+        full_prompt.c_str(),
+        full_prompt.length(),
+        tokens.data(),
+        tokens.size(),
+        (past == 0),
+        false);
+
     if (n_tok < 0) {
         Tcl_SetObjResult(interp, Tcl_NewStringObj("Tokenization failed", -1));
         return TCL_ERROR;
     }
 
-    if(state->sequence_fork_pending && !parsed.reset && n_tok==0){
-        Tcl_SetObjResult(interp,Tcl_NewStringObj("new prompt tokens required after native memory editing",-1));return TCL_ERROR;
+    if (state->sequence_fork_pending && !parsed.reset && n_tok == 0) {
+        Tcl_SetObjResult(
+            interp, Tcl_NewStringObj("new prompt tokens required after native memory editing", -1));
+        return TCL_ERROR;
     }
-    // Verificar overflow de contexto
     if (past + n_tok >= state->n_ctx) {
         char msg[256];
-        snprintf(msg, sizeof(msg), "Context overflow: n_past=%d + n_tok=%d >= n_ctx=%d", 
-                 past, n_tok, state->n_ctx);
+        snprintf(msg,
+            sizeof(msg),
+            "Context overflow: n_past=%d + n_tok=%d >= n_ctx=%d",
+            past,
+            n_tok,
+            state->n_ctx);
         Tcl_SetObjResult(interp, Tcl_NewStringObj(msg, -1));
         return TCL_ERROR;
     }
 
-    if (CommitCallSampling(interp, state, parsed) != TCL_OK) return TCL_ERROR;
+    // --- P4. Apply persistent sampling options, then optionally reset active state
+    if (CommitCallSampling(interp, state, parsed) != TCL_OK)
+        return TCL_ERROR;
     if (parsed.reset) {
         ResetInferenceState(state);
     }
 
-    // Telemetría: medir tiempo de ingestión del prompt
     auto t_start_eval = std::chrono::high_resolution_clock::now();
-    
+
+    // --- P5. Decode the prompt, update position and telemetry, then generate
     if (DecodePromptBatch(state, tokens.data(), n_tok, past) != 0) {
         ResetInferenceState(state);
         Tcl_SetObjResult(interp, Tcl_NewStringObj("Decode failed", -1));
         return TCL_ERROR;
     }
     state->n_past = past + n_tok;
-    
+
     auto t_end_eval = std::chrono::high_resolution_clock::now();
     state->t_eval_ms = std::chrono::duration<double, std::milli>(t_end_eval - t_start_eval).count();
     state->n_eval = n_tok;
@@ -1637,17 +2964,78 @@ static int Llama_Generate_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_O
     return run_inference(interp, state, parsed.callback, parsed.stop_ids, parsed.control);
 }
 
-/* ----------------- LLAMA::CHAT (Stateless) ----------------- */
+/**
+ * @brief Implement llama::chat handle messages with optional sampling and callbacks.
+ * @param[in] cd Unused Tcl client data.
+ * @param[in,out] interp Interpreter that owns the command and receives its result.
+ * @param[in] objc Number of Tcl words, at least three.
+ * @param[in,out] objv Borrowed command words. Keep them live through callbacks.
+ * @retval TCL_OK Generated text or the requested detail dictionary.
+ * @retval TCL_ERROR Invalid arity, handle, state, messages or settings, template or
+ *     tokenization failure, capacity rejection, decode failure, or a generation error.
+ * @throws std::exception Allocation or native failures outside guarded calls can escape.
+ * Requires an idle, non-embedding, synchronized single-sequence handle.
+ * The nonempty conversation list contains dicts with a nonempty role and a
+ * content field. Empty content is accepted by this binding check.
+ * Chat rejects the generate-only reset and system switches. It clears the
+ * same native context after input preparation. Each call starts at position zero.
+ * Validated sampling options remain persistent.
+ *
+ * @par Tcl error codes
+ * The initial word-count rejection sets a usage message directly.
+ * ParseCallOptions and conversation parsing use Tcl list, dictionary, and scalar conversions.
+ * Chat can replace the conversion message with a conversation or message diagnostic while
+ * retaining the Tcl error code, if set. Tcl error codes on these paths include {TCL VALUE
+ * INTEGER} for a noninteger passed to Tcl_GetIntFromObj; {TCL VALUE NUMBER} for some scalar
+ * conversion failures; {TCL VALUE LIST BRACE} for an unmatched opening brace in list input; {TCL
+ * VALUE DICTIONARY} for a Tcl dictionary conversion failure.
+ * The generation loop sets {TCLLLAMA GENERATION reason} on its explicit control, sampling,
+ * conversion, callback and decode errors. The reasons are control_error, sampling_error,
+ * conversion_error, callback_error and decode_error.
+ * Binding checks that set only a diagnostic message assign no structured error code of their
+ * own.
+ *
+ * @par Template handling
+ * The binding reads tokenizer.chat_template into a 256-byte array.
+ * Reported lengths 1 through 255 use that array. Lengths above 256 use
+ * a dynamic buffer. Missing or empty metadata and length exactly 256
+ * select the embedded fallback. Native recognition determines whether
+ * that template is usable. A negative sizing result terminates the call.
+ * The formatting pass requests an assistant prompt and its return is not
+ * checked separately. Chat tokenization both adds and parses special tokens.
+ *
+ * @par Ownership
+ * Message strings are copied and owned locally until formatting completes.
+ * The explicit validation and allocation failure paths free acquired strings.
+ * Throwing C++ operations can bypass the manual cleanup. No message copies
+ * survive an ordinary successful call.
+ *
+ * @par Processing flow
+ * - P1. Validate and preserve the handle, then parse the conversation and switches.
+ * - P2. Copy role and content strings for native formatting.
+ * - P3. Read the template and size and render the conversation.
+ * - P4. Tokenize, check capacity, and commit sampling before resetting active state.
+ * - P5. Decode the conversation, update position and telemetry, then generate.
+ *
+ * @par Execution cycle
+ * The interpreter invokes the command synchronously. The conversation is decoded
+ * from position zero before the first control poll. Streaming, cancellation,
+ * error reset, and handle deletion follow the shared generation loop.
+ */
 static int Llama_Chat(ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
+    // --- P1. Validate and preserve the handle, then parse the conversation and switches
     if (objc < 3) {
         Tcl_SetObjResult(interp, Tcl_NewStringObj("Usage: llama::chat handle messages ?-callback proc? ?-control commandPrefix? ?-details bool? ?-options dict? ?-stop_ids list? ?-max_tokens int?", -1));
         return TCL_ERROR;
     }
-    
+
     LlamaState *state = GetLlamaState(interp, objv[1]);
-    if (!state) return TCL_ERROR;
-    if (RequireSynchronizedBindingState(interp, state) != TCL_OK) return TCL_ERROR;
-    if (RequireSingleSequence(interp, state) != TCL_OK) return TCL_ERROR;
+    if (!state)
+        return TCL_ERROR;
+    if (RequireSynchronizedBindingState(interp, state) != TCL_OK)
+        return TCL_ERROR;
+    if (RequireSingleSequence(interp, state) != TCL_OK)
+        return TCL_ERROR;
     LlamaOperation operation(state);
 
     int n_msgs;
@@ -1657,95 +3045,101 @@ static int Llama_Chat(ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *cons
         return TCL_ERROR;
     }
     if (n_msgs == 0) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("messages must contain at least one message", -1));
+        Tcl_SetObjResult(
+            interp, Tcl_NewStringObj("messages must contain at least one message", -1));
         return TCL_ERROR;
     }
 
     ParsedCallOptions parsed;
-    if (ParseCallOptions(interp, objc, objv, state, 1, &parsed) != TCL_OK) return TCL_ERROR;
-    
+    if (ParseCallOptions(interp, objc, objv, state, 1, &parsed) != TCL_OK)
+        return TCL_ERROR;
+
+    // --- P2. Copy role and content strings for native formatting
     std::vector<llama_chat_message> cmsgs;
-    std::vector<char*> allocated_strings;
-    
+    std::vector<char *> allocated_strings;
+
     for (int i = 0; i < n_msgs; i++) {
         Tcl_Obj *v_role, *v_content;
         Tcl_Obj *role_key = Tcl_NewStringObj("role", -1);
         Tcl_Obj *content_key = Tcl_NewStringObj("content", -1);
-        
+
         Tcl_IncrRefCount(role_key);
         Tcl_IncrRefCount(content_key);
-        
+
         int role_code = Tcl_DictObjGet(interp, msgs_elems[i], role_key, &v_role);
         int content_code = Tcl_DictObjGet(interp, msgs_elems[i], content_key, &v_content);
-        
+
         Tcl_DecrRefCount(role_key);
         Tcl_DecrRefCount(content_key);
-        
+
         if (role_code != TCL_OK || content_code != TCL_OK || !v_role || !v_content ||
             Tcl_GetCharLength(v_role) == 0) {
-            for (auto ptr : allocated_strings) free(ptr);
-            Tcl_SetObjResult(interp, Tcl_ObjPrintf(
-                "message %d must be a dict with non-empty role and content fields", i));
+            for (auto ptr : allocated_strings)
+                free(ptr);
+            Tcl_SetObjResult(interp,
+                Tcl_ObjPrintf(
+                    "message %d must be a dict with non-empty role and content fields", i));
             return TCL_ERROR;
         }
         if (v_role && v_content) {
-            char* role_str = strdup(Tcl_GetString(v_role));
-            char* content_str = strdup(Tcl_GetString(v_content));
-            
+            char *role_str = strdup(Tcl_GetString(v_role));
+            char *content_str = strdup(Tcl_GetString(v_content));
+
             if (!role_str || !content_str) {
-                // Cleanup on allocation failure
-                for (auto ptr : allocated_strings) free(ptr);
+                for (auto ptr : allocated_strings)
+                    free(ptr);
                 free(role_str);
                 free(content_str);
                 Tcl_SetObjResult(interp, Tcl_NewStringObj("Memory allocation failed", -1));
                 return TCL_ERROR;
             }
-            
+
             allocated_strings.push_back(role_str);
             allocated_strings.push_back(content_str);
             cmsgs.push_back({role_str, content_str});
         }
     }
 
-    // Obtener template del modelo con buffer dinámico
+    // --- P3. Read the template and size and render the conversation
     char tmpl_buffer[256];
-    int tmpl_ret = llama_model_meta_val_str(state->model, "tokenizer.chat_template", 
-                                             tmpl_buffer, sizeof(tmpl_buffer));
-    
+    int tmpl_ret = llama_model_meta_val_str(
+        state->model, "tokenizer.chat_template", tmpl_buffer, sizeof(tmpl_buffer));
+
     std::string tmpl;
     if (tmpl_ret > 0 && tmpl_ret < (int)sizeof(tmpl_buffer)) {
         tmpl = std::string(tmpl_buffer);
     } else if (tmpl_ret > (int)sizeof(tmpl_buffer)) {
-        // Template es más grande, usar buffer dinámico
         std::vector<char> large_buffer(tmpl_ret + 1);
-        llama_model_meta_val_str(state->model, "tokenizer.chat_template", 
-                                  large_buffer.data(), large_buffer.size());
+        llama_model_meta_val_str(
+            state->model, "tokenizer.chat_template", large_buffer.data(), large_buffer.size());
         tmpl = std::string(large_buffer.data());
     } else {
-        // Sin template, usar fallback simple
-        tmpl = "{% for message in messages %}{{ message.role }}: {{ message.content }}\n{% endfor %}";
+        tmpl =
+            "{% for message in messages %}{{ message.role }}: {{ message.content }}\n{% endfor %}";
     }
 
-    int32_t fmt_len = llama_chat_apply_template(tmpl.c_str(), cmsgs.data(), cmsgs.size(), 
-                                                  true, NULL, 0);
-    
+    int32_t fmt_len =
+        llama_chat_apply_template(tmpl.c_str(), cmsgs.data(), cmsgs.size(), true, NULL, 0);
+
     if (fmt_len < 0) {
-        for (auto ptr : allocated_strings) free(ptr);
+        for (auto ptr : allocated_strings)
+            free(ptr);
         Tcl_SetObjResult(interp, Tcl_NewStringObj("Template application failed", -1));
         return TCL_ERROR;
     }
-    
-    std::vector<char> formatted(fmt_len + 1);
-    llama_chat_apply_template(tmpl.c_str(), cmsgs.data(), cmsgs.size(), true, 
-                               formatted.data(), fmt_len + 1);
-    
-    // Liberar strings asignados
-    for (auto ptr : allocated_strings) free(ptr);
 
+    std::vector<char> formatted(fmt_len + 1);
+    llama_chat_apply_template(
+        tmpl.c_str(), cmsgs.data(), cmsgs.size(), true, formatted.data(), fmt_len + 1);
+
+    for (auto ptr : allocated_strings)
+        free(ptr);
+
+    // --- P4. Tokenize, check capacity, and commit sampling before resetting active state
     std::vector<llama_token> tokens(fmt_len + 1024);
-    int n_tok = llama_tokenize(state->vocab, formatted.data(), fmt_len,
-                                tokens.data(), tokens.size(), true, true);
-    
+    int n_tok = llama_tokenize(
+        state->vocab, formatted.data(), fmt_len, tokens.data(), tokens.size(), true, true);
+
     if (n_tok < 0) {
         Tcl_SetObjResult(interp, Tcl_NewStringObj("Tokenization failed", -1));
         return TCL_ERROR;
@@ -1755,19 +3149,19 @@ static int Llama_Chat(ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *cons
         Tcl_SetObjResult(interp, Tcl_NewStringObj("Context overflow in chat", -1));
         return TCL_ERROR;
     }
-    if (CommitCallSampling(interp, state, parsed) != TCL_OK) return TCL_ERROR;
-    // Chat has always used an independent context; clear only after all input
-    // parsing, template preparation and tokenization have succeeded.
+    if (CommitCallSampling(interp, state, parsed) != TCL_OK)
+        return TCL_ERROR;
     ResetInferenceState(state);
 
     // Telemetría: medir tiempo de ingestión
     auto t_start_eval = std::chrono::high_resolution_clock::now();
-    
+
+    // --- P5. Decode the conversation, update position and telemetry, then generate
     struct llama_batch batch = llama_batch_init(n_tok, 0, 1);
     for (int i = 0; i < n_tok; i++) {
         fill_batch(batch, tokens[i], i, (i == n_tok - 1));
     }
-    
+
     if (llama_decode(state->ctx, batch) != 0) {
         llama_batch_free(batch);
         ResetInferenceState(state);
@@ -1776,7 +3170,7 @@ static int Llama_Chat(ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *cons
     }
     llama_batch_free(batch);
     state->n_past = n_tok;
-    
+
     auto t_end_eval = std::chrono::high_resolution_clock::now();
     state->t_eval_ms = std::chrono::duration<double, std::milli>(t_end_eval - t_start_eval).count();
     state->n_eval = n_tok;
@@ -1790,17 +3184,68 @@ static int Llama_Chat(ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *cons
  * ByteArray, because llama_detokenize returns bytes and does not promise that
  * every model vocabulary yields valid UTF-8.
  */
-static int Llama_Detokenize_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
+/**
+ * @brief Implement llama::detokenize handle token_list with optional native output.
+ * @param[in] cd Unused Tcl client data.
+ * @param[in,out] interp Interpreter that owns the command and receives its result.
+ * @param[in] objc Number of command words, at least three.
+ * @param[in,out] objv Borrowed handle, token list and options. Tcl may cache parsed forms.
+ * @retval TCL_OK A legacy Tcl string or a native Tcl byte array is returned.
+ * @retval TCL_ERROR Invalid arity, handle, list, ID, or switches, or a checked buffer or native
+ *     size failure.
+ *
+ * Accepts an idle generation or embedding handle. The token list can be empty.
+ * Each ID is checked after Tcl integer conversion against the loaded vocabulary.
+ * The optional -native switch enables -remove_special and -unparse_special,
+ * each a Boolean that defaults to false. Repeated switches are rejected.
+ *
+ * @par Tcl error codes
+ * The command word-count guard uses Tcl_WrongNumArgs and {TCL WRONGARGS}.
+ * Tcl converts the option Booleans, token list, and token IDs. The token-list failure replaces
+ * the result message and retains the Tcl error code, if set. For a failed token ID conversion,
+ * the legacy branch replaces the result with "Invalid token ID" and retains the Tcl error code.
+ * The -native branch propagates both the Tcl result and code. Examples include
+ * {TCL VALUE INTEGER} for a noninteger ID, {TCL VALUE NUMBER} for some scalar conversion
+ * failures, and {TCL VALUE LIST BRACE} for an unmatched opening brace in list input.
+ * A converted ID outside the vocabulary is rejected by a separate validation branch.
+ * Binding checks that set only a diagnostic message assign no structured error code of their
+ * own.
+ *
+ * @par Representation
+ * The legacy loop requests display pieces with a 255-byte capacity per token.
+ * Nonpositive piece results are skipped. The final string is constructed from a
+ * NUL-terminated buffer, so a literal zero byte ends the result. Native mode
+ * starts with an estimate of eight bytes per token, bounded to 32 bytes through
+ * one MiB. A negative count requests a larger byte buffer; INT32_MIN is treated
+ * as overflow. The second count must fit the buffer. Byte array construction
+ * copies exactly the returned bytes, including zero bytes and non-UTF-8 bytes.
+ *
+ * @par Ownership
+ * Model vocabulary and Tcl arguments are borrowed. Temporary ID and byte buffers
+ * are local. The native calls are outside the allocation handlers. Inference
+ * positions and samplers are unchanged.
+ *
+ * @par Processing flow
+ * - P1. Validate switches and obtain the borrowed token list.
+ * - P2. Convert IDs and run native detokenization with a checked retry.
+ * - P3. Render legacy token pieces and copy the terminated string.
+ */
+static int Llama_Detokenize_Cmd(
+    ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     (void)cd;
     if (objc < 3) {
-        Tcl_WrongNumArgs(interp, 1, objv,
+        Tcl_WrongNumArgs(interp,
+            1,
+            objv,
             "handle token_list ?-native? ?-remove_special boolean? ?-unparse_special boolean?");
         return TCL_ERROR;
     }
 
     LlamaState *state = GetLlamaState(interp, objv[1], false, true);
-    if (!state) return TCL_ERROR;
+    if (!state)
+        return TCL_ERROR;
 
+    // --- P1. Validate switches and obtain the borrowed token list
     bool native = false;
     bool remove_special = false;
     bool unparse_special = false;
@@ -1830,7 +3275,8 @@ static int Llama_Detokenize_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl
                 return TCL_ERROR;
             }
             int parsed_boolean;
-            if (Tcl_GetBooleanFromObj(interp, objv[i + 1], &parsed_boolean) != TCL_OK) return TCL_ERROR;
+            if (Tcl_GetBooleanFromObj(interp, objv[i + 1], &parsed_boolean) != TCL_OK)
+                return TCL_ERROR;
             *value = parsed_boolean != 0;
             *seen = true;
             i += 2;
@@ -1847,6 +3293,7 @@ static int Llama_Detokenize_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl
         return TCL_ERROR;
     }
 
+    // --- P2. Convert IDs and run native detokenization with a checked retry
     if (native) {
         const int32_t n_vocab = llama_vocab_n_tokens(state->vocab);
         std::vector<llama_token> tokens;
@@ -1855,26 +3302,31 @@ static int Llama_Detokenize_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl
             tokens.reserve(static_cast<size_t>(n_tokens));
             for (int i = 0; i < n_tokens; ++i) {
                 int token_id;
-                if (Tcl_GetIntFromObj(interp, token_elems[i], &token_id) != TCL_OK) return TCL_ERROR;
+                if (Tcl_GetIntFromObj(interp, token_elems[i], &token_id) != TCL_OK)
+                    return TCL_ERROR;
                 if (token_id < 0 || token_id >= n_vocab) {
-                    Tcl_SetObjResult(interp, Tcl_ObjPrintf(
-                        "token ID must be between 0 and %d", n_vocab - 1));
+                    Tcl_SetObjResult(
+                        interp, Tcl_ObjPrintf("token ID must be between 0 and %d", n_vocab - 1));
                     return TCL_ERROR;
                 }
                 tokens.push_back(static_cast<llama_token>(token_id));
             }
 
-            // A modest initial buffer avoids a sizing pass for common cases.
-            // llama_detokenize reports the exact required byte count if short.
             const int64_t estimate = std::max<int64_t>(32, static_cast<int64_t>(n_tokens) * 8);
             output.resize(static_cast<size_t>(std::min<int64_t>(estimate, 1024 * 1024)));
         } catch (const std::exception &) {
-            Tcl_SetObjResult(interp, Tcl_NewStringObj("Unable to allocate detokenization buffers", -1));
+            Tcl_SetObjResult(
+                interp, Tcl_NewStringObj("Unable to allocate detokenization buffers", -1));
             return TCL_ERROR;
         }
 
-        int32_t n_bytes = llama_detokenize(state->vocab, tokens.data(), n_tokens,
-            output.data(), static_cast<int32_t>(output.size()), remove_special, unparse_special);
+        int32_t n_bytes = llama_detokenize(state->vocab,
+            tokens.data(),
+            n_tokens,
+            output.data(),
+            static_cast<int32_t>(output.size()),
+            remove_special,
+            unparse_special);
         if (n_bytes == INT32_MIN) {
             Tcl_SetObjResult(interp, Tcl_NewStringObj("Native detokenization size overflow", -1));
             return TCL_ERROR;
@@ -1884,34 +3336,43 @@ static int Llama_Detokenize_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl
             try {
                 output.resize(static_cast<size_t>(required));
             } catch (const std::exception &) {
-                Tcl_SetObjResult(interp, Tcl_NewStringObj("Unable to allocate native detokenization output", -1));
+                Tcl_SetObjResult(interp,
+                    Tcl_NewStringObj("Unable to allocate native detokenization output", -1));
                 return TCL_ERROR;
             }
-            n_bytes = llama_detokenize(state->vocab, tokens.data(), n_tokens,
-                output.data(), required, remove_special, unparse_special);
+            n_bytes = llama_detokenize(state->vocab,
+                tokens.data(),
+                n_tokens,
+                output.data(),
+                required,
+                remove_special,
+                unparse_special);
             if (n_bytes < 0 || n_bytes > required) {
-                Tcl_SetObjResult(interp, Tcl_NewStringObj("Native detokenization failed after buffer resize", -1));
+                Tcl_SetObjResult(interp,
+                    Tcl_NewStringObj("Native detokenization failed after buffer resize", -1));
                 return TCL_ERROR;
             }
         }
         if (static_cast<size_t>(n_bytes) > output.size()) {
-            Tcl_SetObjResult(interp, Tcl_NewStringObj("Native detokenization returned an invalid byte count", -1));
+            Tcl_SetObjResult(interp,
+                Tcl_NewStringObj("Native detokenization returned an invalid byte count", -1));
             return TCL_ERROR;
         }
-        Tcl_SetObjResult(interp, Tcl_NewByteArrayObj(
-            reinterpret_cast<const unsigned char *>(output.data()), n_bytes));
+        Tcl_SetObjResult(interp,
+            Tcl_NewByteArrayObj(reinterpret_cast<const unsigned char *>(output.data()), n_bytes));
         return TCL_OK;
     }
 
+    // --- P3. Render legacy token pieces and copy the terminated string
     if (seen_remove || seen_unparse) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj(
-            "-remove_special and -unparse_special require -native", -1));
+        Tcl_SetObjResult(
+            interp, Tcl_NewStringObj("-remove_special and -unparse_special require -native", -1));
         return TCL_ERROR;
     }
 
     Tcl_DString result;
     Tcl_DStringInit(&result);
-    
+
     for (int i = 0; i < n_tokens; i++) {
         int token_id;
         if (Tcl_GetIntFromObj(interp, token_elems[i], &token_id) != TCL_OK) {
@@ -1922,11 +3383,12 @@ static int Llama_Detokenize_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl
 
         if (token_id < 0 || token_id >= llama_vocab_n_tokens(state->vocab)) {
             Tcl_DStringFree(&result);
-            Tcl_SetObjResult(interp, Tcl_ObjPrintf("token ID must be between 0 and %d",
-                llama_vocab_n_tokens(state->vocab) - 1));
+            Tcl_SetObjResult(interp,
+                Tcl_ObjPrintf(
+                    "token ID must be between 0 and %d", llama_vocab_n_tokens(state->vocab) - 1));
             return TCL_ERROR;
         }
-        
+
         char piece[256];
         int n = llama_token_to_piece(state->vocab, token_id, piece, sizeof(piece) - 1, 0, false);
         if (n > 0) {
@@ -1934,57 +3396,131 @@ static int Llama_Detokenize_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl
             Tcl_DStringAppend(&result, piece, n);
         }
     }
-    
+
     Tcl_SetObjResult(interp, Tcl_NewStringObj(Tcl_DStringValue(&result), -1));
     Tcl_DStringFree(&result);
     return TCL_OK;
 }
 
+/* VocabTypeName: see the contract at its definition below. */
 static const char *VocabTypeName(enum llama_vocab_type type);
 
-/* ----------------- LLAMA::VOCAB — Public vocabulary queries -----------------
- * Results are copied into Tcl values; no pointer outlives this call. Token text
- * is native vocabulary bytes, distinct from llama_token_to_piece display text.
+/**
+ * @brief Inspect vocabulary through llama::vocab handle info|token|special|suppress.
+ * @param[in] cd Unused Tcl client data.
+ * @param[in,out] interp Interpreter that owns the command and receives its result.
+ * @param[in] objc Three words, or four for token with an ID.
+ * @param[in,out] objv Borrowed command words that may gain parsed Tcl representations.
+ * @retval TCL_OK The result is a dictionary or a list, depending on the subcommand.
+ * @retval TCL_ERROR Invalid handle, subcommand, arity, or token ID.
+ * Reads an idle generation or embedding handle without advancing its position.
+ * info returns n_vocab and type. token takes a converted ID in the vocabulary
+ * range and returns id, score, the native attribute bit mask, EOG and control
+ * booleans, and text when the native pointer is present. Text is copied as a
+ * terminated vocabulary string, distinct from the rendered token piece.
+ * special returns raw native IDs for BOS, EOS, EOT, SEP, newline, padding, mask,
+ * and fill-in-the-middle roles. Unavailable IDs retain the native sentinel.
+ * suppress copies the native suppression list in its reported order. Missing
+ * storage or a nonpositive count yields an empty list. Returned Tcl objects
+ * retain no vocabulary pointers.
+ *
+ * @par Tcl error codes
+ * The initial and recognized-subcommand word-count checks use Tcl_WrongNumArgs and {TCL
+ * WRONGARGS}. An unknown subcommand has a binding diagnostic.
+ * The token operation propagates Tcl integer conversion errors before checking the vocabulary
+ * range. A conversion failure retains the error code supplied by Tcl, if set. Tcl error codes on
+ * these paths include {TCL VALUE INTEGER} for a noninteger passed to Tcl_GetIntFromObj.
+ * Binding checks that set only a diagnostic message assign no structured error code of their
+ * own.
+ *
+ * @par Processing flow
+ * - P1. Dispatch the query and copy individual token metadata when requested.
+ * - P2. Report vocabulary size and type for info.
+ * - P3. Read native sentinel-bearing IDs and the suppression list.
+ *
+ * @par Local vocabulary table
+ * Special pairs a static Tcl result key with a native getter. Each getter
+ * borrows the live vocabulary for one call and returns a token ID or the
+ * native sentinel. The Tcl result copies the key and stores the integer.
  */
-static int Llama_Vocab_Cmd(ClientData cd, Tcl_Interp *interp, int objc,
-                           Tcl_Obj *const objv[]) {
+static int Llama_Vocab_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     (void)cd;
     if (objc < 3) {
         Tcl_WrongNumArgs(interp, 1, objv, "handle info|token id|special|suppress");
         return TCL_ERROR;
     }
     LlamaState *state = GetLlamaState(interp, objv[1], false, true);
-    if (!state) return TCL_ERROR;
+    if (!state)
+        return TCL_ERROR;
+    // --- P1. Dispatch the query and copy individual token metadata when requested
     const char *operation = Tcl_GetString(objv[2]);
     const llama_vocab *vocab = state->vocab;
     if (!strcmp(operation, "token")) {
-        if (objc != 4) { Tcl_WrongNumArgs(interp, 3, objv, "tokenId"); return TCL_ERROR; }
+        if (objc != 4) {
+            Tcl_WrongNumArgs(interp, 3, objv, "tokenId");
+            return TCL_ERROR;
+        }
         int id;
-        if (Tcl_GetIntFromObj(interp, objv[3], &id) != TCL_OK) return TCL_ERROR;
+        if (Tcl_GetIntFromObj(interp, objv[3], &id) != TCL_OK)
+            return TCL_ERROR;
         if (id < 0 || id >= llama_vocab_n_tokens(vocab)) {
-            Tcl_SetObjResult(interp, Tcl_ObjPrintf("token ID must be between 0 and %d", llama_vocab_n_tokens(vocab)-1));
+            Tcl_SetObjResult(interp,
+                Tcl_ObjPrintf(
+                    "token ID must be between 0 and %d", llama_vocab_n_tokens(vocab) - 1));
             return TCL_ERROR;
         }
         const char *text = llama_vocab_get_text(vocab, (llama_token)id);
         Tcl_Obj *result = Tcl_NewDictObj();
-        Tcl_DictObjPut(interp,result,Tcl_NewStringObj("id",-1),Tcl_NewIntObj(id));
-        if (text) Tcl_DictObjPut(interp,result,Tcl_NewStringObj("text",-1),Tcl_NewStringObj(text,-1));
-        Tcl_DictObjPut(interp,result,Tcl_NewStringObj("score",-1),Tcl_NewDoubleObj(llama_vocab_get_score(vocab,id)));
-        Tcl_DictObjPut(interp,result,Tcl_NewStringObj("attr",-1),Tcl_NewIntObj((int)llama_vocab_get_attr(vocab,id)));
-        Tcl_DictObjPut(interp,result,Tcl_NewStringObj("eog",-1),Tcl_NewBooleanObj(llama_vocab_is_eog(vocab,id)));
-        Tcl_DictObjPut(interp,result,Tcl_NewStringObj("control",-1),Tcl_NewBooleanObj(llama_vocab_is_control(vocab,id)));
-        Tcl_SetObjResult(interp,result); return TCL_OK;
+        Tcl_DictObjPut(interp, result, Tcl_NewStringObj("id", -1), Tcl_NewIntObj(id));
+        if (text)
+            Tcl_DictObjPut(
+                interp, result, Tcl_NewStringObj("text", -1), Tcl_NewStringObj(text, -1));
+        Tcl_DictObjPut(interp,
+            result,
+            Tcl_NewStringObj("score", -1),
+            Tcl_NewDoubleObj(llama_vocab_get_score(vocab, id)));
+        Tcl_DictObjPut(interp,
+            result,
+            Tcl_NewStringObj("attr", -1),
+            Tcl_NewIntObj((int)llama_vocab_get_attr(vocab, id)));
+        Tcl_DictObjPut(interp,
+            result,
+            Tcl_NewStringObj("eog", -1),
+            Tcl_NewBooleanObj(llama_vocab_is_eog(vocab, id)));
+        Tcl_DictObjPut(interp,
+            result,
+            Tcl_NewStringObj("control", -1),
+            Tcl_NewBooleanObj(llama_vocab_is_control(vocab, id)));
+        Tcl_SetObjResult(interp, result);
+        return TCL_OK;
     }
-    if (!strcmp(operation,"info")) {
-        if(objc!=3){Tcl_WrongNumArgs(interp,3,objv,"");return TCL_ERROR;}
-        Tcl_Obj *result=Tcl_NewDictObj();
-        Tcl_DictObjPut(interp,result,Tcl_NewStringObj("n_vocab",-1),Tcl_NewIntObj(llama_vocab_n_tokens(vocab)));
-        Tcl_DictObjPut(interp,result,Tcl_NewStringObj("type",-1),Tcl_NewStringObj(VocabTypeName(llama_vocab_type(vocab)),-1));
-        Tcl_SetObjResult(interp,result);return TCL_OK;
+    // --- P2. Report vocabulary size and type for info
+    if (!strcmp(operation, "info")) {
+        if (objc != 3) {
+            Tcl_WrongNumArgs(interp, 3, objv, "");
+            return TCL_ERROR;
+        }
+        Tcl_Obj *result = Tcl_NewDictObj();
+        Tcl_DictObjPut(interp,
+            result,
+            Tcl_NewStringObj("n_vocab", -1),
+            Tcl_NewIntObj(llama_vocab_n_tokens(vocab)));
+        Tcl_DictObjPut(interp,
+            result,
+            Tcl_NewStringObj("type", -1),
+            Tcl_NewStringObj(VocabTypeName(llama_vocab_type(vocab)), -1));
+        Tcl_SetObjResult(interp, result);
+        return TCL_OK;
     }
+    // --- P3. Read native sentinel-bearing IDs and the suppression list
     if (!strcmp(operation,"special")) {
         if(objc!=3){Tcl_WrongNumArgs(interp,3,objv,"");return TCL_ERROR;}
-        struct Special { const char *name; llama_token (*get)(const llama_vocab *); };
+        /** @brief Describe one special token field in the Tcl result. */
+        struct Special {
+            const char *name; ///< NUL-terminated result key with static storage.
+            /// Borrow the live vocabulary and return the raw token ID or sentinel.
+            llama_token (*get)(const llama_vocab *);
+        };
         const Special specials[]={
             {"bos",llama_vocab_bos},{"eos",llama_vocab_eos},{"eot",llama_vocab_eot},
             {"sep",llama_vocab_sep},{"nl",llama_vocab_nl},{"pad",llama_vocab_pad},{"mask",llama_vocab_mask},
@@ -1996,49 +3532,89 @@ static int Llama_Vocab_Cmd(ClientData cd, Tcl_Interp *interp, int objc,
             llama_token id=specials[i].get(vocab);
             Tcl_DictObjPut(interp,result,Tcl_NewStringObj(specials[i].name,-1),Tcl_NewIntObj(id));
         }
-        Tcl_SetObjResult(interp,result);return TCL_OK;
+        Tcl_SetObjResult(interp, result);
+        return TCL_OK;
     }
-    if (!strcmp(operation,"suppress")) {
-        if(objc!=3){Tcl_WrongNumArgs(interp,3,objv,"");return TCL_ERROR;}
-        int32_t count=0;const llama_token *ids=llama_vocab_get_suppress_tokens(vocab,&count);
-        Tcl_Obj *result=Tcl_NewListObj(0,NULL);
-        if(ids && count>0)for(int32_t i=0;i<count;++i)Tcl_ListObjAppendElement(interp,result,Tcl_NewIntObj(ids[i]));
-        Tcl_SetObjResult(interp,result);return TCL_OK;
+    if (!strcmp(operation, "suppress")) {
+        if (objc != 3) {
+            Tcl_WrongNumArgs(interp, 3, objv, "");
+            return TCL_ERROR;
+        }
+        int32_t count = 0;
+        const llama_token *ids = llama_vocab_get_suppress_tokens(vocab, &count);
+        Tcl_Obj *result = Tcl_NewListObj(0, NULL);
+        if (ids && count > 0)
+            for (int32_t i = 0; i < count; ++i)
+                Tcl_ListObjAppendElement(interp, result, Tcl_NewIntObj(ids[i]));
+        Tcl_SetObjResult(interp, result);
+        return TCL_OK;
     }
-    Tcl_SetObjResult(interp,Tcl_NewStringObj("expected info, token, special or suppress",-1));return TCL_ERROR;
+    Tcl_SetObjResult(interp, Tcl_NewStringObj("expected info, token, special or suppress", -1));
+    return TCL_ERROR;
 }
 
-/** @brief Return the Tcl package version, edition, and compilation timestamp.
- * @param[in] cd Unused command client data.
- * @param[in,out] interp Interpreter that receives the result or usage error.
- * @param[in] objc Number of arguments, including the command name.
- * @param[in] objv Tcl argument vector. The command accepts no additional arguments.
- * @retval TCL_OK The result is a dictionary with version, edition, and compiled.
- * @retval TCL_ERROR The argument count is incorrect.
+
+// ---------- Package and native engine introspection ----------
+
+/**
+ * @brief Return Tcl-Llama package information through llama::version.
+ * @param[in] cd Unused Tcl client data.
+ * @param[in,out] interp Interpreter that owns the command and receives its result.
+ * @param[in] objc Exactly one command word.
+ * @param[in] objv Unused argument vector.
+ * @retval TCL_OK The dictionary contains version, edition, and compiled.
+ * @retval TCL_ERROR Extra arguments were supplied.
+ * version comes from the generated package configuration. The edition is
+ * Universal Edition. compiled combines the compiler date and time macros
+ * and describes the build. No model or native engine query is required.
  */
 static int Llama_Version_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     if (objc != 1) {
         Tcl_SetObjResult(interp, Tcl_NewStringObj("Usage: llama::version", -1));
         return TCL_ERROR;
     }
-    
+
     Tcl_Obj *dict = Tcl_NewDictObj();
-    
-    Tcl_DictObjPut(interp, dict, Tcl_NewStringObj("version", -1),
-                   Tcl_NewStringObj(TCLLLAMA_PACKAGE_VERSION, -1));
-    Tcl_DictObjPut(interp, dict, Tcl_NewStringObj("edition", -1),
-                   Tcl_NewStringObj("Universal Edition", -1));
-    Tcl_DictObjPut(interp, dict, Tcl_NewStringObj("compiled", -1),
-                   Tcl_NewStringObj(__DATE__ " " __TIME__, -1));
-    
+
+    Tcl_DictObjPut(interp,
+        dict,
+        Tcl_NewStringObj("version", -1),
+        Tcl_NewStringObj(TCLLLAMA_PACKAGE_VERSION, -1));
+    Tcl_DictObjPut(interp,
+        dict,
+        Tcl_NewStringObj("edition", -1),
+        Tcl_NewStringObj("Universal Edition", -1));
+    Tcl_DictObjPut(interp,
+        dict,
+        Tcl_NewStringObj("compiled", -1),
+        Tcl_NewStringObj(__DATE__ " " __TIME__, -1));
+
     Tcl_SetObjResult(interp, dict);
     return TCL_OK;
 }
 
-/* Return general llama.cpp build/runtime information without loading a model.
- * The version is upstream's llama.cpp version, distinct from llama::version. */
-static int Llama_EngineInfo_Cmd(ClientData cd, Tcl_Interp *interp,
-                                int objc, Tcl_Obj *const objv[]) {
+/**
+ * @brief Report the pinned native engine through llama::engine_info.
+ * @param[in] cd Unused Tcl client data.
+ * @param[in,out] interp Interpreter that owns the command and receives its result.
+ * @param[in] objc Exactly one command word.
+ * @param[in] objv Unused argument vector.
+ * @retval TCL_OK The result is a dictionary with version, system_info and two engine-wide limits.
+ * @retval TCL_ERROR Extra arguments or a native limit exceeds the Tcl wide integer range.
+ * max_parallel_sequences and max_tensor_buft_overrides are native counts,
+ * independent of the settings of any loaded context. The version and system
+ * feature strings are copied into Tcl, substituting an empty string for a
+ * null pointer. The upstream system_info pointer refers to mutable shared
+ * string storage. Concurrent queries across threads have no serialization
+ * in this command. No model handle is required.
+ *
+ * @par Tcl error codes
+ * The command word-count guard uses Tcl_WrongNumArgs and {TCL WRONGARGS}.
+ * Binding checks that set only a diagnostic message assign no structured error code of their
+ * own.
+ */
+static int Llama_EngineInfo_Cmd(
+    ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     (void)cd;
     if (objc != 1) {
         Tcl_WrongNumArgs(interp, 1, objv, "");
@@ -2051,58 +3627,91 @@ static int Llama_EngineInfo_Cmd(ClientData cd, Tcl_Interp *interp,
     const size_t max_buft_overrides = llama_max_tensor_buft_overrides();
     const size_t tcl_wide_max = (size_t)std::numeric_limits<Tcl_WideInt>::max();
     if (max_sequences > tcl_wide_max || max_buft_overrides > tcl_wide_max) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj(
-            "native engine limits exceed Tcl wide-integer range", -1));
+        Tcl_SetObjResult(
+            interp, Tcl_NewStringObj("native engine limits exceed Tcl wide-integer range", -1));
         return TCL_ERROR;
     }
 
     Tcl_Obj *result = Tcl_NewDictObj();
-    Tcl_DictObjPut(interp, result, Tcl_NewStringObj("version", -1),
+    Tcl_DictObjPut(interp,
+        result,
+        Tcl_NewStringObj("version", -1),
         Tcl_NewStringObj(version ? version : "", -1));
-    Tcl_DictObjPut(interp, result, Tcl_NewStringObj("system_info", -1),
+    Tcl_DictObjPut(interp,
+        result,
+        Tcl_NewStringObj("system_info", -1),
         Tcl_NewStringObj(system_info ? system_info : "", -1));
-    Tcl_DictObjPut(interp, result, Tcl_NewStringObj("max_parallel_sequences", -1),
+    Tcl_DictObjPut(interp,
+        result,
+        Tcl_NewStringObj("max_parallel_sequences", -1),
         Tcl_NewWideIntObj((Tcl_WideInt)max_sequences));
-    Tcl_DictObjPut(interp, result, Tcl_NewStringObj("max_tensor_buft_overrides", -1),
+    Tcl_DictObjPut(interp,
+        result,
+        Tcl_NewStringObj("max_tensor_buft_overrides", -1),
         Tcl_NewWideIntObj((Tcl_WideInt)max_buft_overrides));
     Tcl_SetObjResult(interp, result);
     return TCL_OK;
 }
 
-/* Copy llama.cpp's process-wide built-in template names into a Tcl list. */
-static int Llama_ChatTemplates_Cmd(ClientData cd, Tcl_Interp *interp,
-                                   int objc, Tcl_Obj *const objv[]) {
+
+// ---------- Chat template queries ----------
+
+/**
+ * @brief List built-in engine template names through llama::chat_templates.
+ * @param[in] cd Unused Tcl client data.
+ * @param[in,out] interp Interpreter that owns the command and receives its result.
+ * @param[in] objc Exactly one command word.
+ * @param[in] objv Unused argument vector.
+ * @retval TCL_OK A Tcl list in native catalog order, possibly empty.
+ * @retval TCL_ERROR Invalid arity, failed or inconsistent native count, null name, or caught standard exception.
+ * The temporary vector holds borrowed pointers. Each name is copied into a
+ * Tcl string. This queries the engine-wide catalog independently of the model.
+ *
+ * @par Tcl error codes
+ * The command word-count guard uses Tcl_WrongNumArgs and {TCL WRONGARGS}.
+ * Binding checks that set only a diagnostic message assign no structured error code of their
+ * own.
+ *
+ * @par Processing flow
+ * - P1. Query the catalog size.
+ * - P2. Read the borrowed names and check the size again.
+ * - P3. Validate names and copy them into the result list.
+ */
+static int Llama_ChatTemplates_Cmd(
+    ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     (void)cd;
     if (objc != 1) {
         Tcl_WrongNumArgs(interp, 1, objv, "");
         return TCL_ERROR;
     }
 
+    // --- P1. Query the catalog size
     const int32_t count = llama_chat_builtin_templates(NULL, 0);
     if (count < 0) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj(
-            "could not query native chat template count", -1));
+        Tcl_SetObjResult(
+            interp, Tcl_NewStringObj("could not query native chat template count", -1));
         return TCL_ERROR;
     }
     try {
         std::vector<const char *> templates((size_t)count, NULL);
-        const int32_t actual = count == 0 ? 0 :
-            llama_chat_builtin_templates(templates.data(), templates.size());
+        // --- P2. Read the borrowed names and check the size again
+        const int32_t actual =
+            count == 0 ? 0 : llama_chat_builtin_templates(templates.data(), templates.size());
         if (actual != count) {
-            Tcl_SetObjResult(interp, Tcl_NewStringObj(
-                "native chat template count changed during query", -1));
+            Tcl_SetObjResult(
+                interp, Tcl_NewStringObj("native chat template count changed during query", -1));
             return TCL_ERROR;
         }
 
+        // --- P3. Validate names and copy them into the result list
         Tcl_Obj *result = Tcl_NewListObj(0, NULL);
         for (int32_t i = 0; i < count; ++i) {
             if (!templates[(size_t)i]) {
-                Tcl_SetObjResult(interp, Tcl_NewStringObj(
-                    "native chat template list contains a null name", -1));
+                Tcl_SetObjResult(
+                    interp, Tcl_NewStringObj("native chat template list contains a null name", -1));
                 return TCL_ERROR;
             }
-            Tcl_ListObjAppendElement(interp, result,
-                Tcl_NewStringObj(templates[(size_t)i], -1));
+            Tcl_ListObjAppendElement(interp, result, Tcl_NewStringObj(templates[(size_t)i], -1));
         }
         Tcl_SetObjResult(interp, result);
         return TCL_OK;
@@ -2112,111 +3721,260 @@ static int Llama_ChatTemplates_Cmd(ClientData cd, Tcl_Interp *interp,
     }
 }
 
-/* Query the native default or a named chat template from a loaded model.
- * Returned pointers are borrowed, so the template is copied into Tcl at once. */
-static int Llama_ModelTemplate_Cmd(ClientData cd, Tcl_Interp *interp,
-                                   int objc, Tcl_Obj *const objv[]) {
+/**
+ * @brief Query llama::model_template model_handle ?template_name?.
+ * @param[in] cd Unused Tcl client data.
+ * @param[in,out] interp Interpreter that owns the command and receives its result.
+ * @param[in] objc Two or three command words.
+ * @param[in,out] objv Borrowed command words that may gain parsed Tcl representations.
+ * @retval TCL_OK The selected native template string is copied into the Tcl result.
+ * @retval TCL_ERROR Invalid arity, invalid or busy model handle, invalid name, or a missing
+ *     native template.
+ *
+ * The handle is a model command. With no name the engine supplies its default,
+ * which can be an upstream-provided template. Named lookup uses the given name
+ * literally. An empty name, a zero byte, or Tcl 8.6's modified UTF-8 encoding of
+ * U+0000 (C0 80) is rejected. The returned pointer is borrowed and copied as a
+ * terminated string before returning. The command retrieves text and changes
+ * no context or template selection.
+ *
+ * @par Tcl error codes
+ * The command word-count guard uses Tcl_WrongNumArgs and {TCL WRONGARGS}.
+ * Binding checks that set only a diagnostic message assign no structured error code of their
+ * own.
+ *
+ * @par Processing flow
+ * - P1. Validate the optional lookup name in Tcl string bytes.
+ * - P2. Query the native model and copy the result.
+ */
+static int Llama_ModelTemplate_Cmd(
+    ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     (void)cd;
     if (objc != 2 && objc != 3) {
         Tcl_WrongNumArgs(interp, 1, objv, "model_handle ?template_name?");
         return TCL_ERROR;
     }
     LlamaModelOwner *owner = GetLlamaModelOwner(interp, objv[1]);
-    if (!owner) return TCL_ERROR;
+    if (!owner)
+        return TCL_ERROR;
 
+    // --- P1. Validate the optional lookup name in Tcl string bytes
     const char *name = NULL;
     bool named = objc == 3;
     if (named) {
         int length = 0;
         name = Tcl_GetStringFromObj(objv[2], &length);
         if (length == 0) {
-            Tcl_SetObjResult(interp, Tcl_NewStringObj(
-                "template name must not be empty", -1));
+            Tcl_SetObjResult(interp, Tcl_NewStringObj("template name must not be empty", -1));
             return TCL_ERROR;
         }
         bool contains_nul = memchr(name, '\0', (size_t)length) != NULL;
-        /* Tcl 8.6's modified UTF-8 encodes embedded U+0000 as C0 80. */
         for (int i = 0; !contains_nul && i + 1 < length; ++i) {
-            contains_nul =
-                (unsigned char)name[i] == 0xC0 &&
-                (unsigned char)name[i + 1] == 0x80;
+            contains_nul = (unsigned char)name[i] == 0xC0 && (unsigned char)name[i + 1] == 0x80;
         }
         if (contains_nul) {
-            Tcl_SetObjResult(interp, Tcl_NewStringObj(
-                "template name must not contain NUL bytes", -1));
+            Tcl_SetObjResult(
+                interp, Tcl_NewStringObj("template name must not contain NUL bytes", -1));
             return TCL_ERROR;
         }
     }
 
+    // --- P2. Query the native model and copy the result
     const char *value = llama_model_chat_template(owner->model, name);
     if (!value) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj(named ?
-            "named chat template is not available in model" :
-            "model has no default chat template", -1));
+        Tcl_SetObjResult(interp,
+            Tcl_NewStringObj(named ? "named chat template is not available in model"
+                                   : "model has no default chat template",
+                -1));
         return TCL_ERROR;
     }
     Tcl_SetObjResult(interp, Tcl_NewStringObj(value, -1));
     return TCL_OK;
 }
 
-/* Add an optional scalar GGUF value without manufacturing a fallback value. */
-static void PutModelMeta(Tcl_Interp *interp, Tcl_Obj *dict,
-                         const struct llama_model *model,
-                         const char *field, const char *metadata_key) {
+
+// ---------- Model and context information ----------
+
+/**
+ * @brief Add an optional model metadata string using its native length.
+ * @param[in,out] interp Interpreter used for the dictionary update.
+ * @param[in,out] dict Writable, unshared Tcl dictionary.
+ * @param[in] model Borrowed live model with stable scalar metadata during the call.
+ * @param[in] field NUL-terminated Tcl key for the result.
+ * @param[in] metadata_key NUL-terminated native GGUF key.
+ * Negative results omit the field. The first read has room for 255 bytes plus
+ * the terminator. Lengths of 256 or more trigger a second read with one extra
+ * byte for the terminator. Tcl copies the reported bytes into its own string.
+ * The native string accessor describes the C string representation of the
+ * metadata and cannot report bytes after an embedded zero.
+ * @throws std::exception If allocating the larger buffer fails.
+ */
+static void PutModelMeta(Tcl_Interp *interp,
+    Tcl_Obj *dict,
+    const struct llama_model *model,
+    const char *field,
+    const char *metadata_key) {
     char small[256];
     int32_t length = llama_model_meta_val_str(model, metadata_key, small, sizeof(small));
-    if (length < 0) return;
+    if (length < 0)
+        return;
     Tcl_Obj *value;
     if ((size_t)length < sizeof(small)) {
         value = Tcl_NewStringObj(small, length);
     } else {
         std::vector<char> buffer((size_t)length + 1);
-        int32_t actual = llama_model_meta_val_str(model, metadata_key, buffer.data(), buffer.size());
-        if (actual < 0) return;
+        int32_t actual =
+            llama_model_meta_val_str(model, metadata_key, buffer.data(), buffer.size());
+        if (actual < 0)
+            return;
         value = Tcl_NewStringObj(buffer.data(), actual);
     }
     Tcl_DictObjPut(interp, dict, Tcl_NewStringObj(field, -1), value);
 }
 
+/**
+ * @brief Map a native vocabulary enum to the binding's lowercase name.
+ * @param[in] type Vocabulary enum reported by the pinned engine.
+ * @return Borrowed static name, or null for an unrecognized enum value.
+ * The model dictionary omits vocab_type when there is no mapping. The
+ * standalone vocabulary info path passes the result to the Tcl string constructor.
+ */
 static const char *VocabTypeName(enum llama_vocab_type type) {
     switch (type) {
-        case LLAMA_VOCAB_TYPE_NONE: return "none";
-        case LLAMA_VOCAB_TYPE_SPM: return "spm";
-        case LLAMA_VOCAB_TYPE_BPE: return "bpe";
-        case LLAMA_VOCAB_TYPE_WPM: return "wpm";
-        case LLAMA_VOCAB_TYPE_UGM: return "ugm";
-        case LLAMA_VOCAB_TYPE_RWKV: return "rwkv";
-        case LLAMA_VOCAB_TYPE_PLAMO2: return "plamo2";
-        case LLAMA_VOCAB_TYPE_TEST: return "test";
-        case LLAMA_VOCAB_TYPE_PLAMO3: return "plamo3";
+    case LLAMA_VOCAB_TYPE_NONE:
+        return "none";
+    case LLAMA_VOCAB_TYPE_SPM:
+        return "spm";
+    case LLAMA_VOCAB_TYPE_BPE:
+        return "bpe";
+    case LLAMA_VOCAB_TYPE_WPM:
+        return "wpm";
+    case LLAMA_VOCAB_TYPE_UGM:
+        return "ugm";
+    case LLAMA_VOCAB_TYPE_RWKV:
+        return "rwkv";
+    case LLAMA_VOCAB_TYPE_PLAMO2:
+        return "plamo2";
+    case LLAMA_VOCAB_TYPE_TEST:
+        return "test";
+    case LLAMA_VOCAB_TYPE_PLAMO3:
+        return "plamo3";
     }
     return NULL;
 }
 
-/* ----------------- LLAMA::INFO - Model metadata and effective context ----------------- */
+/**
+ * @def REQUEST_INT(field)
+ * @brief Copy a requested integer field as a Tcl wide integer.
+ * @param[in] field Integer or enum member of the saved context parameters.
+ * @return Tcl_DictObjPut status. The caller discards it.
+ * Uses cp, requested and interp in Llama_Info_Cmd. The spelling of field
+ * becomes the key in the writable requested dictionary.
+ */
+
+/**
+ * @def REQUEST_FLOAT(field)
+ * @brief Copy a requested floating-point field as a Tcl double.
+ * @param[in] field Floating-point member of the saved context parameters.
+ * @return Tcl_DictObjPut status. The caller discards it.
+ * Uses cp, requested and interp in Llama_Info_Cmd. The spelling of field
+ * becomes the key in the writable requested dictionary.
+ */
+
+/**
+ * @def REQUEST_BOOL(field)
+ * @brief Copy a requested flag as a Tcl Boolean.
+ * @param[in] field Boolean member of the saved context parameters.
+ * @return Tcl_DictObjPut status. The caller discards it.
+ * Uses cp, requested and interp in Llama_Info_Cmd. The spelling of field
+ * becomes the key in the writable requested dictionary.
+ */
+
+/**
+ * @def EFFECTIVE_INT(key, value)
+ * @brief Copy an effective native getter value as a Tcl wide integer.
+ * @param[in] key Borrowed NUL-terminated string copied into a Tcl key.
+ * @param[in] value Native integer value representable as a Tcl_WideInt.
+ * @return Tcl_DictObjPut status. The caller discards it.
+ * Evaluates value once and writes to effective using interp in Llama_Info_Cmd.
+ */
+
+/**
+ * @brief Report model, context, sampling and telemetry through llama::info handle.
+ * @param[in] cd Unused Tcl client data.
+ * @param[in,out] interp Interpreter that owns the command and receives its result.
+ * @param[in] objc Exactly two command words.
+ * @param[in,out] objv Borrowed command and context handle.
+ * @retval TCL_OK The result is a Tcl dictionary of copied values and nested dictionaries.
+ * @retval TCL_ERROR Invalid arity or invalid or busy context handle.
+ * Both generation and embedding contexts are accepted. This is a read-only
+ * query, including in native-only mode. It reports counts of tokens, threads,
+ * model parameters, and bytes of model tensors along with effective native
+ * context and batch sizes. Sequence mode is single, prefill_only, or independent.
+ *
+ * @par Positions and configuration
+ * n_past and n_ctx_used are the binding position, or sequence-zero native
+ * maximum plus one in native-only mode (zero for absent or empty memory).
+ * These are positions rather than a count of occupied cells. n_ctx_available
+ * subtracts this number from the binding's requested n_ctx. The top-level
+ * n_ctx instead comes from the engine. context.requested records the
+ * parameters sent at creation, including binding defaults. context.effective
+ * contains only values reported by the native getters used here.
+ *
+ * @par Metadata and telemetry
+ * Model strings such as architecture and tokenizer model are optional.
+ * model_desc is read with a fixed 256-byte buffer. Native token IDs and
+ * architecture fields retain their sentinel values. The sampling dictionary
+ * reports selected configured controls, with suppress for infinite bias.
+ * Telemetry returns prompt and generation durations in milliseconds and token
+ * counts. Rates are tokens per second, or zero for a nonpositive duration.
+ * @throws std::exception If an unguarded metadata allocation or native call throws.
+ *
+ * @par Processing flow
+ * - P1. Report context mode, positions, and native sizes.
+ * - P2. Report model dimensions, metadata, and vocabulary attributes.
+ * - P3. Record requested parameters and available effective getters.
+ * - P4. Copy configured sampling values.
+ * - P5. Compute telemetry and publish the result dictionary.
+ */
 static int Llama_Info_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     if (objc != 2) {
         Tcl_SetObjResult(interp, Tcl_NewStringObj("Usage: llama::info handle", -1));
         return TCL_ERROR;
     }
-    
+
     LlamaState *state = GetLlamaState(interp, objv[1], false, true);
-    if (!state) return TCL_ERROR;
-    
+    if (!state)
+        return TCL_ERROR;
+
+    // --- P1. Report context mode, positions, and native sizes
     Tcl_Obj *dict = Tcl_NewDictObj();
-    
-    // Información del contexto (v6.9)
-    Tcl_DictObjPut(interp, dict, Tcl_NewStringObj("n_seq_max", -1), Tcl_NewIntObj(llama_n_seq_max(state->ctx)));
-    Tcl_DictObjPut(interp, dict, Tcl_NewStringObj("n_ctx_seq", -1), Tcl_NewIntObj(llama_n_ctx_seq(state->ctx)));
-    Tcl_DictObjPut(interp, dict, Tcl_NewStringObj("native_state_only", -1),
-                   Tcl_NewBooleanObj(state->native_state_only));
-    Tcl_DictObjPut(interp, dict, Tcl_NewStringObj("sequence_mode", -1),
-                   Tcl_NewStringObj(state->sequence_generation ? "independent" :
-                       (state->sequence_positions ? "prefill_only" : "single"), -1));
-    Tcl_DictObjPut(interp, dict, Tcl_NewStringObj("context_kind", -1),
-                   Tcl_NewStringObj(state->embedding_context ? "embedding" : "generation", -1));
-    Tcl_DictObjPut(interp, dict, Tcl_NewStringObj("n_ctx", -1), 
-                   Tcl_NewIntObj(llama_n_ctx(state->ctx)));
+
+    Tcl_DictObjPut(interp,
+        dict,
+        Tcl_NewStringObj("n_seq_max", -1),
+        Tcl_NewIntObj(llama_n_seq_max(state->ctx)));
+    Tcl_DictObjPut(interp,
+        dict,
+        Tcl_NewStringObj("n_ctx_seq", -1),
+        Tcl_NewIntObj(llama_n_ctx_seq(state->ctx)));
+    Tcl_DictObjPut(interp,
+        dict,
+        Tcl_NewStringObj("native_state_only", -1),
+        Tcl_NewBooleanObj(state->native_state_only));
+    Tcl_DictObjPut(interp,
+        dict,
+        Tcl_NewStringObj("sequence_mode", -1),
+        Tcl_NewStringObj(state->sequence_generation
+                             ? "independent"
+                             : (state->sequence_positions ? "prefill_only" : "single"),
+            -1));
+    Tcl_DictObjPut(interp,
+        dict,
+        Tcl_NewStringObj("context_kind", -1),
+        Tcl_NewStringObj(state->embedding_context ? "embedding" : "generation", -1));
+    Tcl_DictObjPut(
+        interp, dict, Tcl_NewStringObj("n_ctx", -1), Tcl_NewIntObj(llama_n_ctx(state->ctx)));
     int n_past = state->n_past;
     if (state->native_state_only) {
         llama_memory_t memory = llama_get_memory(state->ctx);
@@ -2224,33 +3982,44 @@ static int Llama_Info_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *
         n_past = max_position < 0 ? 0 : (int)max_position + 1;
     }
     Tcl_DictObjPut(interp, dict, Tcl_NewStringObj("n_past", -1), Tcl_NewIntObj(n_past));
-    Tcl_DictObjPut(interp, dict, Tcl_NewStringObj("n_ctx_used", -1),
-                   Tcl_NewIntObj(n_past));
-    Tcl_DictObjPut(interp, dict, Tcl_NewStringObj("n_ctx_available", -1),
-                   Tcl_NewIntObj(state->n_ctx - n_past));
-    Tcl_DictObjPut(interp, dict, Tcl_NewStringObj("n_batch", -1),
-                   Tcl_NewIntObj(llama_n_batch(state->ctx)));
-    Tcl_DictObjPut(interp, dict, Tcl_NewStringObj("n_ubatch", -1),
-                   Tcl_NewIntObj(llama_n_ubatch(state->ctx)));
-    Tcl_DictObjPut(interp, dict, Tcl_NewStringObj("n_threads", -1),
-                   Tcl_NewIntObj(llama_n_threads(state->ctx)));
-    Tcl_DictObjPut(interp, dict, Tcl_NewStringObj("n_threads_batch", -1),
-                   Tcl_NewIntObj(llama_n_threads_batch(state->ctx)));
-    
-    // Información del modelo (v6.9)
+    Tcl_DictObjPut(interp, dict, Tcl_NewStringObj("n_ctx_used", -1), Tcl_NewIntObj(n_past));
+    Tcl_DictObjPut(interp,
+        dict,
+        Tcl_NewStringObj("n_ctx_available", -1),
+        Tcl_NewIntObj(state->n_ctx - n_past));
+    Tcl_DictObjPut(
+        interp, dict, Tcl_NewStringObj("n_batch", -1), Tcl_NewIntObj(llama_n_batch(state->ctx)));
+    Tcl_DictObjPut(
+        interp, dict, Tcl_NewStringObj("n_ubatch", -1), Tcl_NewIntObj(llama_n_ubatch(state->ctx)));
+    Tcl_DictObjPut(interp,
+        dict,
+        Tcl_NewStringObj("n_threads", -1),
+        Tcl_NewIntObj(llama_n_threads(state->ctx)));
+    Tcl_DictObjPut(interp,
+        dict,
+        Tcl_NewStringObj("n_threads_batch", -1),
+        Tcl_NewIntObj(llama_n_threads_batch(state->ctx)));
+
+    // --- P2. Report model dimensions, metadata, and vocabulary attributes
     char model_desc[256];
     llama_model_desc(state->model, model_desc, sizeof(model_desc));
-    Tcl_DictObjPut(interp, dict, Tcl_NewStringObj("model_desc", -1),
-                   Tcl_NewStringObj(model_desc, -1));
-    
-    Tcl_DictObjPut(interp, dict, Tcl_NewStringObj("n_vocab", -1),
-                   Tcl_NewIntObj(llama_vocab_n_tokens(state->vocab)));
-    
-    Tcl_DictObjPut(interp, dict, Tcl_NewStringObj("model_size", -1),
-                   Tcl_NewWideIntObj(llama_model_size(state->model)));
-    
-    Tcl_DictObjPut(interp, dict, Tcl_NewStringObj("model_n_params", -1),
-                   Tcl_NewWideIntObj(llama_model_n_params(state->model)));
+    Tcl_DictObjPut(
+        interp, dict, Tcl_NewStringObj("model_desc", -1), Tcl_NewStringObj(model_desc, -1));
+
+    Tcl_DictObjPut(interp,
+        dict,
+        Tcl_NewStringObj("n_vocab", -1),
+        Tcl_NewIntObj(llama_vocab_n_tokens(state->vocab)));
+
+    Tcl_DictObjPut(interp,
+        dict,
+        Tcl_NewStringObj("model_size", -1),
+        Tcl_NewWideIntObj(llama_model_size(state->model)));
+
+    Tcl_DictObjPut(interp,
+        dict,
+        Tcl_NewStringObj("model_n_params", -1),
+        Tcl_NewWideIntObj(llama_model_n_params(state->model)));
 
     Tcl_Obj *model_info = Tcl_NewDictObj();
     PutModelMeta(interp, model_info, state->model, "architecture", "general.architecture");
@@ -2261,205 +4030,356 @@ static int Llama_Info_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *
     PutModelMeta(interp, model_info, state->model, "size_label", "general.size_label");
     PutModelMeta(interp, model_info, state->model, "tokenizer_model", "tokenizer.ggml.model");
     PutModelMeta(interp, model_info, state->model, "tokenizer_pre", "tokenizer.ggml.pre");
-    Tcl_DictObjPut(interp, model_info, Tcl_NewStringObj("file_type", -1),
-                   Tcl_NewStringObj(llama_ftype_name(llama_model_ftype(state->model)), -1));
-    Tcl_DictObjPut(interp, model_info, Tcl_NewStringObj("n_ctx_train", -1),
-                   Tcl_NewIntObj(llama_model_n_ctx_train(state->model)));
-    Tcl_DictObjPut(interp, model_info, Tcl_NewStringObj("n_embd", -1),
-                   Tcl_NewIntObj(llama_model_n_embd(state->model)));
-    Tcl_DictObjPut(interp, model_info, Tcl_NewStringObj("n_embd_inp", -1),
-                   Tcl_NewIntObj(llama_model_n_embd_inp(state->model)));
-    Tcl_DictObjPut(interp, model_info, Tcl_NewStringObj("n_embd_out", -1),
-                   Tcl_NewIntObj(llama_model_n_embd_out(state->model)));
-    Tcl_DictObjPut(interp, model_info, Tcl_NewStringObj("n_layer", -1),
-                   Tcl_NewIntObj(llama_model_n_layer(state->model)));
-    Tcl_DictObjPut(interp, model_info, Tcl_NewStringObj("n_head", -1),
-                   Tcl_NewIntObj(llama_model_n_head(state->model)));
-    Tcl_DictObjPut(interp, model_info, Tcl_NewStringObj("n_head_kv", -1),
-                   Tcl_NewIntObj(llama_model_n_head_kv(state->model)));
+    Tcl_DictObjPut(interp,
+        model_info,
+        Tcl_NewStringObj("file_type", -1),
+        Tcl_NewStringObj(llama_ftype_name(llama_model_ftype(state->model)), -1));
+    Tcl_DictObjPut(interp,
+        model_info,
+        Tcl_NewStringObj("n_ctx_train", -1),
+        Tcl_NewIntObj(llama_model_n_ctx_train(state->model)));
+    Tcl_DictObjPut(interp,
+        model_info,
+        Tcl_NewStringObj("n_embd", -1),
+        Tcl_NewIntObj(llama_model_n_embd(state->model)));
+    Tcl_DictObjPut(interp,
+        model_info,
+        Tcl_NewStringObj("n_embd_inp", -1),
+        Tcl_NewIntObj(llama_model_n_embd_inp(state->model)));
+    Tcl_DictObjPut(interp,
+        model_info,
+        Tcl_NewStringObj("n_embd_out", -1),
+        Tcl_NewIntObj(llama_model_n_embd_out(state->model)));
+    Tcl_DictObjPut(interp,
+        model_info,
+        Tcl_NewStringObj("n_layer", -1),
+        Tcl_NewIntObj(llama_model_n_layer(state->model)));
+    Tcl_DictObjPut(interp,
+        model_info,
+        Tcl_NewStringObj("n_head", -1),
+        Tcl_NewIntObj(llama_model_n_head(state->model)));
+    Tcl_DictObjPut(interp,
+        model_info,
+        Tcl_NewStringObj("n_head_kv", -1),
+        Tcl_NewIntObj(llama_model_n_head_kv(state->model)));
     const char *vocab_type = VocabTypeName(llama_vocab_type(state->vocab));
     if (vocab_type) {
-        Tcl_DictObjPut(interp, model_info, Tcl_NewStringObj("vocab_type", -1),
-                       Tcl_NewStringObj(vocab_type, -1));
+        Tcl_DictObjPut(interp,
+            model_info,
+            Tcl_NewStringObj("vocab_type", -1),
+            Tcl_NewStringObj(vocab_type, -1));
     }
-    Tcl_DictObjPut(interp, model_info, Tcl_NewStringObj("has_encoder", -1),
-                   Tcl_NewBooleanObj(llama_model_has_encoder(state->model)));
-    Tcl_DictObjPut(interp, model_info, Tcl_NewStringObj("has_decoder", -1),
-                   Tcl_NewBooleanObj(llama_model_has_decoder(state->model)));
-    Tcl_DictObjPut(interp, model_info, Tcl_NewStringObj("is_recurrent", -1),
-                   Tcl_NewBooleanObj(llama_model_is_recurrent(state->model)));
-    Tcl_DictObjPut(interp, model_info, Tcl_NewStringObj("is_hybrid", -1),
-                   Tcl_NewBooleanObj(llama_model_is_hybrid(state->model)));
-    Tcl_DictObjPut(interp, model_info, Tcl_NewStringObj("is_diffusion", -1),
-                   Tcl_NewBooleanObj(llama_model_is_diffusion(state->model)));
-    Tcl_DictObjPut(interp, model_info, Tcl_NewStringObj("n_layer_nextn", -1),Tcl_NewIntObj(llama_model_n_layer_nextn(state->model)));
-    Tcl_DictObjPut(interp, model_info, Tcl_NewStringObj("n_swa", -1),Tcl_NewIntObj(llama_model_n_swa(state->model)));
-    Tcl_DictObjPut(interp, model_info, Tcl_NewStringObj("rope_type", -1),Tcl_NewIntObj(llama_model_rope_type(state->model)));
-    Tcl_DictObjPut(interp, model_info, Tcl_NewStringObj("rope_freq_scale_train", -1),Tcl_NewDoubleObj(llama_model_rope_freq_scale_train(state->model)));
-    Tcl_DictObjPut(interp, model_info, Tcl_NewStringObj("decoder_start_token", -1),Tcl_NewIntObj(llama_model_decoder_start_token(state->model)));
-    const char *chat_template=llama_model_chat_template(state->model,NULL);
-    if(chat_template)Tcl_DictObjPut(interp, model_info, Tcl_NewStringObj("chat_template", -1),Tcl_NewStringObj(chat_template,-1));
-    Tcl_DictObjPut(interp, model_info, Tcl_NewStringObj("token_bos", -1),
-                   Tcl_NewIntObj(llama_vocab_bos(state->vocab)));
-    Tcl_DictObjPut(interp, model_info, Tcl_NewStringObj("token_eos", -1),
-                   Tcl_NewIntObj(llama_vocab_eos(state->vocab)));
-    Tcl_DictObjPut(interp, model_info, Tcl_NewStringObj("token_eot", -1),
-                   Tcl_NewIntObj(llama_vocab_eot(state->vocab)));
-    Tcl_DictObjPut(interp, model_info, Tcl_NewStringObj("tokenizer_add_bos", -1),
-                   Tcl_NewBooleanObj(llama_vocab_get_add_bos(state->vocab)));
-    Tcl_DictObjPut(interp, model_info, Tcl_NewStringObj("tokenizer_add_eos", -1),
-                   Tcl_NewBooleanObj(llama_vocab_get_add_eos(state->vocab)));
-    Tcl_DictObjPut(interp, model_info, Tcl_NewStringObj("tokenizer_add_sep", -1),
-                   Tcl_NewBooleanObj(llama_vocab_get_add_sep(state->vocab)));
+    Tcl_DictObjPut(interp,
+        model_info,
+        Tcl_NewStringObj("has_encoder", -1),
+        Tcl_NewBooleanObj(llama_model_has_encoder(state->model)));
+    Tcl_DictObjPut(interp,
+        model_info,
+        Tcl_NewStringObj("has_decoder", -1),
+        Tcl_NewBooleanObj(llama_model_has_decoder(state->model)));
+    Tcl_DictObjPut(interp,
+        model_info,
+        Tcl_NewStringObj("is_recurrent", -1),
+        Tcl_NewBooleanObj(llama_model_is_recurrent(state->model)));
+    Tcl_DictObjPut(interp,
+        model_info,
+        Tcl_NewStringObj("is_hybrid", -1),
+        Tcl_NewBooleanObj(llama_model_is_hybrid(state->model)));
+    Tcl_DictObjPut(interp,
+        model_info,
+        Tcl_NewStringObj("is_diffusion", -1),
+        Tcl_NewBooleanObj(llama_model_is_diffusion(state->model)));
+    Tcl_DictObjPut(interp,
+        model_info,
+        Tcl_NewStringObj("n_layer_nextn", -1),
+        Tcl_NewIntObj(llama_model_n_layer_nextn(state->model)));
+    Tcl_DictObjPut(interp,
+        model_info,
+        Tcl_NewStringObj("n_swa", -1),
+        Tcl_NewIntObj(llama_model_n_swa(state->model)));
+    Tcl_DictObjPut(interp,
+        model_info,
+        Tcl_NewStringObj("rope_type", -1),
+        Tcl_NewIntObj(llama_model_rope_type(state->model)));
+    Tcl_DictObjPut(interp,
+        model_info,
+        Tcl_NewStringObj("rope_freq_scale_train", -1),
+        Tcl_NewDoubleObj(llama_model_rope_freq_scale_train(state->model)));
+    Tcl_DictObjPut(interp,
+        model_info,
+        Tcl_NewStringObj("decoder_start_token", -1),
+        Tcl_NewIntObj(llama_model_decoder_start_token(state->model)));
+    const char *chat_template = llama_model_chat_template(state->model, NULL);
+    if (chat_template)
+        Tcl_DictObjPut(interp,
+            model_info,
+            Tcl_NewStringObj("chat_template", -1),
+            Tcl_NewStringObj(chat_template, -1));
+    Tcl_DictObjPut(interp,
+        model_info,
+        Tcl_NewStringObj("token_bos", -1),
+        Tcl_NewIntObj(llama_vocab_bos(state->vocab)));
+    Tcl_DictObjPut(interp,
+        model_info,
+        Tcl_NewStringObj("token_eos", -1),
+        Tcl_NewIntObj(llama_vocab_eos(state->vocab)));
+    Tcl_DictObjPut(interp,
+        model_info,
+        Tcl_NewStringObj("token_eot", -1),
+        Tcl_NewIntObj(llama_vocab_eot(state->vocab)));
+    Tcl_DictObjPut(interp,
+        model_info,
+        Tcl_NewStringObj("tokenizer_add_bos", -1),
+        Tcl_NewBooleanObj(llama_vocab_get_add_bos(state->vocab)));
+    Tcl_DictObjPut(interp,
+        model_info,
+        Tcl_NewStringObj("tokenizer_add_eos", -1),
+        Tcl_NewBooleanObj(llama_vocab_get_add_eos(state->vocab)));
+    Tcl_DictObjPut(interp,
+        model_info,
+        Tcl_NewStringObj("tokenizer_add_sep", -1),
+        Tcl_NewBooleanObj(llama_vocab_get_add_sep(state->vocab)));
     Tcl_DictObjPut(interp, dict, Tcl_NewStringObj("model", -1), model_info);
-    
-    // Preserve requested creation values separately from public native getters.
-    Tcl_Obj *configuration=Tcl_NewDictObj(),*requested=Tcl_NewDictObj(),*effective=Tcl_NewDictObj();
-    const llama_context_params &cp=state->context_params;
-#define REQUEST_INT(field) Tcl_DictObjPut(interp,requested,Tcl_NewStringObj(#field,-1),Tcl_NewWideIntObj(cp.field))
-#define REQUEST_FLOAT(field) Tcl_DictObjPut(interp,requested,Tcl_NewStringObj(#field,-1),Tcl_NewDoubleObj(cp.field))
-#define REQUEST_BOOL(field) Tcl_DictObjPut(interp,requested,Tcl_NewStringObj(#field,-1),Tcl_NewBooleanObj(cp.field))
-    REQUEST_INT(n_ctx); REQUEST_INT(n_batch); REQUEST_INT(n_ubatch); REQUEST_INT(n_seq_max);
-    REQUEST_INT(n_threads); REQUEST_INT(n_threads_batch);
-    REQUEST_INT(n_outputs_max); REQUEST_INT(n_outputs_max_per_seq);
-    REQUEST_INT(rope_scaling_type); REQUEST_INT(pooling_type); REQUEST_INT(attention_type); REQUEST_INT(flash_attn_type);
-    REQUEST_FLOAT(rope_freq_base); REQUEST_FLOAT(rope_freq_scale); REQUEST_FLOAT(yarn_ext_factor);
-    REQUEST_FLOAT(yarn_attn_factor); REQUEST_FLOAT(yarn_beta_fast); REQUEST_FLOAT(yarn_beta_slow); REQUEST_INT(yarn_orig_ctx);
-    REQUEST_BOOL(no_perf); REQUEST_BOOL(offload_kqv); REQUEST_BOOL(op_offload); REQUEST_BOOL(swa_full); REQUEST_BOOL(kv_unified);
+
+    // --- P3. Record requested parameters and available effective getters
+    Tcl_Obj *configuration = Tcl_NewDictObj(), *requested = Tcl_NewDictObj(),
+            *effective = Tcl_NewDictObj();
+    const llama_context_params &cp = state->context_params;
+    /* REQUEST_INT inserts cp.field as a Tcl wide integer in requested.
+     * The field name supplies the key. Uses interp and leaves the put status unchecked.
+     */
+#define REQUEST_INT(field)                                                                         \
+    Tcl_DictObjPut(interp, requested, Tcl_NewStringObj(#field, -1), Tcl_NewWideIntObj(cp.field))
+    /* REQUEST_FLOAT inserts cp.field as a Tcl double in requested.
+     * The field name supplies the key. Uses interp and leaves the put status unchecked.
+     */
+#define REQUEST_FLOAT(field)                                                                       \
+    Tcl_DictObjPut(interp, requested, Tcl_NewStringObj(#field, -1), Tcl_NewDoubleObj(cp.field))
+    /* REQUEST_BOOL inserts cp.field as a Tcl Boolean in requested.
+     * The field name supplies the key. Uses interp and leaves the put status unchecked.
+     */
+#define REQUEST_BOOL(field)                                                                        \
+    Tcl_DictObjPut(interp, requested, Tcl_NewStringObj(#field, -1), Tcl_NewBooleanObj(cp.field))
+    REQUEST_INT(n_ctx);
+    REQUEST_INT(n_batch);
+    REQUEST_INT(n_ubatch);
+    REQUEST_INT(n_seq_max);
+    REQUEST_INT(n_threads);
+    REQUEST_INT(n_threads_batch);
+    REQUEST_INT(n_outputs_max);
+    REQUEST_INT(n_outputs_max_per_seq);
+    REQUEST_INT(rope_scaling_type);
+    REQUEST_INT(pooling_type);
+    REQUEST_INT(attention_type);
+    REQUEST_INT(flash_attn_type);
+    REQUEST_FLOAT(rope_freq_base);
+    REQUEST_FLOAT(rope_freq_scale);
+    REQUEST_FLOAT(yarn_ext_factor);
+    REQUEST_FLOAT(yarn_attn_factor);
+    REQUEST_FLOAT(yarn_beta_fast);
+    REQUEST_FLOAT(yarn_beta_slow);
+    REQUEST_INT(yarn_orig_ctx);
+    REQUEST_BOOL(no_perf);
+    REQUEST_BOOL(offload_kqv);
+    REQUEST_BOOL(op_offload);
+    REQUEST_BOOL(swa_full);
+    REQUEST_BOOL(kv_unified);
 #undef REQUEST_INT
 #undef REQUEST_FLOAT
 #undef REQUEST_BOOL
-    Tcl_DictObjPut(interp,requested,Tcl_NewStringObj("type_k",-1),Tcl_NewStringObj(ggml_type_name(cp.type_k),-1));
-    Tcl_DictObjPut(interp,requested,Tcl_NewStringObj("type_v",-1),Tcl_NewStringObj(ggml_type_name(cp.type_v),-1));
-#define EFFECTIVE_INT(key, value) Tcl_DictObjPut(interp,effective,Tcl_NewStringObj(key,-1),Tcl_NewWideIntObj(value))
-    EFFECTIVE_INT("n_ctx",llama_n_ctx(state->ctx)); EFFECTIVE_INT("n_batch",llama_n_batch(state->ctx));
-    EFFECTIVE_INT("n_ubatch",llama_n_ubatch(state->ctx)); EFFECTIVE_INT("n_seq_max",llama_n_seq_max(state->ctx));
-    EFFECTIVE_INT("n_ctx_seq",llama_n_ctx_seq(state->ctx)); EFFECTIVE_INT("pooling_type",llama_pooling_type(state->ctx));
-    EFFECTIVE_INT("n_threads",llama_n_threads(state->ctx)); EFFECTIVE_INT("n_threads_batch",llama_n_threads_batch(state->ctx));
+    Tcl_DictObjPut(interp,
+        requested,
+        Tcl_NewStringObj("type_k", -1),
+        Tcl_NewStringObj(ggml_type_name(cp.type_k), -1));
+    Tcl_DictObjPut(interp,
+        requested,
+        Tcl_NewStringObj("type_v", -1),
+        Tcl_NewStringObj(ggml_type_name(cp.type_v), -1));
+    /* EFFECTIVE_INT copies key and inserts one Tcl wide integer built from value.
+     * Uses the local effective dictionary and interp. The put status is unchecked.
+     */
+#define EFFECTIVE_INT(key, value)                                                                  \
+    Tcl_DictObjPut(interp, effective, Tcl_NewStringObj(key, -1), Tcl_NewWideIntObj(value))
+    EFFECTIVE_INT("n_ctx", llama_n_ctx(state->ctx));
+    EFFECTIVE_INT("n_batch", llama_n_batch(state->ctx));
+    EFFECTIVE_INT("n_ubatch", llama_n_ubatch(state->ctx));
+    EFFECTIVE_INT("n_seq_max", llama_n_seq_max(state->ctx));
+    EFFECTIVE_INT("n_ctx_seq", llama_n_ctx_seq(state->ctx));
+    EFFECTIVE_INT("pooling_type", llama_pooling_type(state->ctx));
+    EFFECTIVE_INT("n_threads", llama_n_threads(state->ctx));
+    EFFECTIVE_INT("n_threads_batch", llama_n_threads_batch(state->ctx));
 #undef EFFECTIVE_INT
-    Tcl_DictObjPut(interp,effective,Tcl_NewStringObj("causal_attn",-1),Tcl_NewBooleanObj(llama_get_causal_attn(state->ctx)));
-    Tcl_DictObjPut(interp,configuration,Tcl_NewStringObj("requested",-1),requested);
-    Tcl_DictObjPut(interp,configuration,Tcl_NewStringObj("effective",-1),effective);
-    Tcl_DictObjPut(interp,dict,Tcl_NewStringObj("context",-1),configuration);
+    Tcl_DictObjPut(interp,
+        effective,
+        Tcl_NewStringObj("causal_attn", -1),
+        Tcl_NewBooleanObj(llama_get_causal_attn(state->ctx)));
+    Tcl_DictObjPut(interp, configuration, Tcl_NewStringObj("requested", -1), requested);
+    Tcl_DictObjPut(interp, configuration, Tcl_NewStringObj("effective", -1), effective);
+    Tcl_DictObjPut(interp, dict, Tcl_NewStringObj("context", -1), configuration);
 
-    // Parámetros de sampling actuales (v6.9)
+    // --- P4. Copy configured sampling values
     Tcl_Obj *sampling = Tcl_NewDictObj();
-    Tcl_DictObjPut(interp, sampling, Tcl_NewStringObj("temperature", -1),
-                   Tcl_NewDoubleObj(state->temp));
-    Tcl_DictObjPut(interp, sampling, Tcl_NewStringObj("temperature_delta", -1),
-                   Tcl_NewDoubleObj(state->temperature_delta));
-    Tcl_DictObjPut(interp, sampling, Tcl_NewStringObj("temperature_exponent", -1),
-                   Tcl_NewDoubleObj(state->temperature_exponent));
-    Tcl_DictObjPut(interp, sampling, Tcl_NewStringObj("top_k", -1),
-                   Tcl_NewIntObj(state->top_k));
-    Tcl_DictObjPut(interp, sampling, Tcl_NewStringObj("top_p", -1),
-                   Tcl_NewDoubleObj(state->top_p));
-    Tcl_DictObjPut(interp, sampling, Tcl_NewStringObj("min_p", -1),
-                   Tcl_NewDoubleObj(state->min_p));
-    Tcl_DictObjPut(interp, sampling, Tcl_NewStringObj("top_n_sigma", -1),
-                   Tcl_NewDoubleObj(state->top_n_sigma));
-    Tcl_DictObjPut(interp, sampling, Tcl_NewStringObj("adaptive_p_target", -1),
-                   Tcl_NewDoubleObj(state->adaptive_p_target));
-    Tcl_DictObjPut(interp, sampling, Tcl_NewStringObj("adaptive_p_decay", -1),
-                   Tcl_NewDoubleObj(state->adaptive_p_decay));
-    Tcl_DictObjPut(interp, sampling, Tcl_NewStringObj("typical_p", -1),
-                   Tcl_NewDoubleObj(state->typical_p));
-    Tcl_DictObjPut(interp, sampling, Tcl_NewStringObj("repeat_penalty", -1),
-                   Tcl_NewDoubleObj(state->repeat_penalty));
-    Tcl_DictObjPut(interp, sampling, Tcl_NewStringObj("dry_multiplier", -1),
-                   Tcl_NewDoubleObj(state->dry_multiplier));
-    Tcl_DictObjPut(interp, sampling, Tcl_NewStringObj("dry_base", -1),
-                   Tcl_NewDoubleObj(state->dry_base));
-    Tcl_DictObjPut(interp, sampling, Tcl_NewStringObj("dry_allowed_length", -1),
-                   Tcl_NewIntObj(state->dry_allowed_length));
-    Tcl_DictObjPut(interp, sampling, Tcl_NewStringObj("dry_penalty_last_n", -1),
-                   Tcl_NewIntObj(state->dry_penalty_last_n));
+    Tcl_DictObjPut(
+        interp, sampling, Tcl_NewStringObj("temperature", -1), Tcl_NewDoubleObj(state->temp));
+    Tcl_DictObjPut(interp,
+        sampling,
+        Tcl_NewStringObj("temperature_delta", -1),
+        Tcl_NewDoubleObj(state->temperature_delta));
+    Tcl_DictObjPut(interp,
+        sampling,
+        Tcl_NewStringObj("temperature_exponent", -1),
+        Tcl_NewDoubleObj(state->temperature_exponent));
+    Tcl_DictObjPut(interp, sampling, Tcl_NewStringObj("top_k", -1), Tcl_NewIntObj(state->top_k));
+    Tcl_DictObjPut(interp, sampling, Tcl_NewStringObj("top_p", -1), Tcl_NewDoubleObj(state->top_p));
+    Tcl_DictObjPut(interp, sampling, Tcl_NewStringObj("min_p", -1), Tcl_NewDoubleObj(state->min_p));
+    Tcl_DictObjPut(interp,
+        sampling,
+        Tcl_NewStringObj("top_n_sigma", -1),
+        Tcl_NewDoubleObj(state->top_n_sigma));
+    Tcl_DictObjPut(interp,
+        sampling,
+        Tcl_NewStringObj("adaptive_p_target", -1),
+        Tcl_NewDoubleObj(state->adaptive_p_target));
+    Tcl_DictObjPut(interp,
+        sampling,
+        Tcl_NewStringObj("adaptive_p_decay", -1),
+        Tcl_NewDoubleObj(state->adaptive_p_decay));
+    Tcl_DictObjPut(
+        interp, sampling, Tcl_NewStringObj("typical_p", -1), Tcl_NewDoubleObj(state->typical_p));
+    Tcl_DictObjPut(interp,
+        sampling,
+        Tcl_NewStringObj("repeat_penalty", -1),
+        Tcl_NewDoubleObj(state->repeat_penalty));
+    Tcl_DictObjPut(interp,
+        sampling,
+        Tcl_NewStringObj("dry_multiplier", -1),
+        Tcl_NewDoubleObj(state->dry_multiplier));
+    Tcl_DictObjPut(
+        interp, sampling, Tcl_NewStringObj("dry_base", -1), Tcl_NewDoubleObj(state->dry_base));
+    Tcl_DictObjPut(interp,
+        sampling,
+        Tcl_NewStringObj("dry_allowed_length", -1),
+        Tcl_NewIntObj(state->dry_allowed_length));
+    Tcl_DictObjPut(interp,
+        sampling,
+        Tcl_NewStringObj("dry_penalty_last_n", -1),
+        Tcl_NewIntObj(state->dry_penalty_last_n));
     Tcl_Obj *breakers = Tcl_NewListObj(0, NULL);
     for (size_t i = 0; i < state->dry_sequence_breakers->size(); ++i) {
         const std::string &breaker = (*state->dry_sequence_breakers)[i];
-        Tcl_ListObjAppendElement(interp, breakers,
-            Tcl_NewStringObj(breaker.data(), (int)breaker.size()));
+        Tcl_ListObjAppendElement(
+            interp, breakers, Tcl_NewStringObj(breaker.data(), (int)breaker.size()));
     }
     Tcl_DictObjPut(interp, sampling, Tcl_NewStringObj("dry_sequence_breakers", -1), breakers);
-    Tcl_DictObjPut(interp, sampling, Tcl_NewStringObj("xtc_probability", -1),
-                   Tcl_NewDoubleObj(state->xtc_probability));
-    Tcl_DictObjPut(interp, sampling, Tcl_NewStringObj("xtc_threshold", -1),
-                   Tcl_NewDoubleObj(state->xtc_threshold));
+    Tcl_DictObjPut(interp,
+        sampling,
+        Tcl_NewStringObj("xtc_probability", -1),
+        Tcl_NewDoubleObj(state->xtc_probability));
+    Tcl_DictObjPut(interp,
+        sampling,
+        Tcl_NewStringObj("xtc_threshold", -1),
+        Tcl_NewDoubleObj(state->xtc_threshold));
     Tcl_Obj *bias_info = Tcl_NewDictObj();
     for (size_t i = 0; i < state->logit_bias->size(); ++i) {
         const llama_logit_bias &entry = (*state->logit_bias)[i];
-        Tcl_Obj *value = std::isinf(entry.bias) ? Tcl_NewStringObj("suppress", -1) :
-            Tcl_NewDoubleObj(entry.bias);
+        Tcl_Obj *value = std::isinf(entry.bias) ? Tcl_NewStringObj("suppress", -1)
+                                                : Tcl_NewDoubleObj(entry.bias);
         Tcl_DictObjPut(interp, bias_info, Tcl_NewIntObj(entry.token), value);
     }
     Tcl_DictObjPut(interp, sampling, Tcl_NewStringObj("logit_bias", -1), bias_info);
-    
+
     Tcl_DictObjPut(interp, dict, Tcl_NewStringObj("sampling", -1), sampling);
-    
-    // Telemetría (v7.0) - Con protección contra división por cero
+
+    // --- P5. Compute telemetry and publish the result dictionary
     Tcl_Obj *telemetry = Tcl_NewDictObj();
-    Tcl_DictObjPut(interp, telemetry, Tcl_NewStringObj("t_eval_ms", -1),
-                   Tcl_NewDoubleObj(state->t_eval_ms));
-    Tcl_DictObjPut(interp, telemetry, Tcl_NewStringObj("t_gen_ms", -1),
-                   Tcl_NewDoubleObj(state->t_gen_ms));
-    Tcl_DictObjPut(interp, telemetry, Tcl_NewStringObj("n_eval", -1),
-                   Tcl_NewIntObj(state->n_eval));
-    Tcl_DictObjPut(interp, telemetry, Tcl_NewStringObj("n_gen", -1),
-                   Tcl_NewIntObj(state->n_gen));
-    
-    // TPS con protección contra división por cero
-    double eval_tps = (state->t_eval_ms > 0.0) 
-        ? (state->n_eval / (state->t_eval_ms / 1000.0)) 
-        : 0.0;
-    double gen_tps = (state->t_gen_ms > 0.0) 
-        ? (state->n_gen / (state->t_gen_ms / 1000.0)) 
-        : 0.0;
-    
-    Tcl_DictObjPut(interp, telemetry, Tcl_NewStringObj("eval_tps", -1),
-                   Tcl_NewDoubleObj(eval_tps));
-    Tcl_DictObjPut(interp, telemetry, Tcl_NewStringObj("gen_tps", -1),
-                   Tcl_NewDoubleObj(gen_tps));
-    
+    Tcl_DictObjPut(
+        interp, telemetry, Tcl_NewStringObj("t_eval_ms", -1), Tcl_NewDoubleObj(state->t_eval_ms));
+    Tcl_DictObjPut(
+        interp, telemetry, Tcl_NewStringObj("t_gen_ms", -1), Tcl_NewDoubleObj(state->t_gen_ms));
+    Tcl_DictObjPut(interp, telemetry, Tcl_NewStringObj("n_eval", -1), Tcl_NewIntObj(state->n_eval));
+    Tcl_DictObjPut(interp, telemetry, Tcl_NewStringObj("n_gen", -1), Tcl_NewIntObj(state->n_gen));
+
+    double eval_tps =
+        (state->t_eval_ms > 0.0) ? (state->n_eval / (state->t_eval_ms / 1000.0)) : 0.0;
+    double gen_tps = (state->t_gen_ms > 0.0) ? (state->n_gen / (state->t_gen_ms / 1000.0)) : 0.0;
+
+    Tcl_DictObjPut(interp, telemetry, Tcl_NewStringObj("eval_tps", -1), Tcl_NewDoubleObj(eval_tps));
+    Tcl_DictObjPut(interp, telemetry, Tcl_NewStringObj("gen_tps", -1), Tcl_NewDoubleObj(gen_tps));
+
     Tcl_DictObjPut(interp, dict, Tcl_NewStringObj("telemetry", -1), telemetry);
-    
+
     Tcl_SetObjResult(interp, dict);
     return TCL_OK;
 }
 
-/* ----------------- LLAMA::VERBOSE - Control de verbosidad ----------------- */
+
+// ---------- Diagnostics and memory management ----------
+
+/**
+ * @brief Query or change diagnostics through llama::verbose handle ?boolean?.
+ * @param[in] cd Unused Tcl client data.
+ * @param[in,out] interp Interpreter that owns the command and receives its result.
+ * @param[in] objc Two or three command words.
+ * @param[in,out] objv Borrowed handle and optional Tcl Boolean argument.
+ * @retval TCL_OK The resulting per-context diagnostic flag as an integer, zero or one.
+ * @retval TCL_ERROR Invalid arity, generation handle, or Boolean value.
+ * Without a value the command is read-only. With a valid value it updates
+ * the flag used for binding diagnostics. The engine-wide log callback or
+ * level is outside this setting. Embedding handles are rejected.
+ *
+ * @par Tcl error codes
+ * The initial word-count rejection sets a usage message directly.
+ * Tcl converts the optional Boolean before changing the flag. A conversion failure retains the
+ * error code supplied by Tcl, if set. Tcl error codes on these paths include {TCL VALUE NUMBER}
+ * for some scalar conversion failures.
+ * Binding checks that set only a diagnostic message assign no structured error code of their
+ * own.
+ */
 static int Llama_Verbose_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     if (objc < 2 || objc > 3) {
         Tcl_SetObjResult(interp, Tcl_NewStringObj("Usage: llama::verbose handle ?0|1?", -1));
         return TCL_ERROR;
     }
-    
+
     LlamaState *state = GetLlamaState(interp, objv[1]);
-    if (!state) return TCL_ERROR;
-    
+    if (!state)
+        return TCL_ERROR;
+
     if (objc == 3) {
-        // Set verbose
         int verbose;
         if (Tcl_GetBooleanFromObj(interp, objv[2], &verbose) != TCL_OK) {
             return TCL_ERROR;
         }
         state->verbose = verbose;
     }
-    
-    // Return current verbose state
+
     Tcl_SetObjResult(interp, Tcl_NewIntObj(state->verbose));
     return TCL_OK;
 }
 
-/* ----------------- DIAGNÓSTICO: LLAMA::GET_CONTEXT ----------------- */
-static int Llama_GetContext_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
+/**
+ * @brief Read the next main token position through llama::get_context handle.
+ * @param[in] cd Unused Tcl client data.
+ * @param[in,out] interp Interpreter that owns the command and receives its result.
+ * @param[in] objc Exactly two command words.
+ * @param[in,out] objv Borrowed command and context handle.
+ * @retval TCL_OK An integer token position.
+ * @retval TCL_ERROR Invalid arity or invalid, busy, or embedding context handle.
+ * The normal value is the binding's n_past. In native-only mode the value is
+ * sequence-zero maximum plus one, or zero when native memory or positions are
+ * absent. This reports a boundary and does not certify continuity.
+ */
+static int Llama_GetContext_Cmd(
+    ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     if (objc != 2) {
         Tcl_SetObjResult(interp, Tcl_NewStringObj("Usage: llama::get_context handle", -1));
         return TCL_ERROR;
     }
-    
+
     LlamaState *state = GetLlamaState(interp, objv[1]);
-    if (!state) return TCL_ERROR;
-    
+    if (!state)
+        return TCL_ERROR;
+
     int position = state->n_past;
     if (state->native_state_only) {
         llama_memory_t memory = llama_get_memory(state->ctx);
@@ -2470,67 +4390,175 @@ static int Llama_GetContext_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl
     return TCL_OK;
 }
 
-/* Inspect the single sequence used by this binding; positions are native KV positions. */
-static int Llama_MemoryInfo_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
+/**
+ * @brief Inspect sequence-zero memory through llama::memory_info handle.
+ * @param[in] cd Unused Tcl client data.
+ * @param[in,out] interp Interpreter that owns the command and receives its result.
+ * @param[in] objc Exactly two command words.
+ * @param[in,out] objv Borrowed command and context handle.
+ * @retval TCL_OK The result contains sequence, pos_min, pos_max, n_past, and can_shift.
+ * @retval TCL_ERROR Invalid arity or handle, or the context exposes no native inference memory.
+ * Requires an idle generation context. This read-only query borrows native
+ * memory and reports sequence zero even when a multi-sequence table exists.
+ * Positions are in tokens. Empty memory bounds use the native -1 sentinel.
+ * n_past uses the binding position, or the native maximum plus one in
+ * native-only mode, bounded below by zero. can_shift reports a native
+ * capability for the memory type.
+ *
+ * @par Tcl error codes
+ * The command word-count guard uses Tcl_WrongNumArgs and {TCL WRONGARGS}.
+ * Binding checks that set only a diagnostic message assign no structured error code of their
+ * own.
+ */
+static int Llama_MemoryInfo_Cmd(
+    ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     (void)cd;
-    if (objc != 2) { Tcl_WrongNumArgs(interp, 1, objv, "handle"); return TCL_ERROR; }
+    if (objc != 2) {
+        Tcl_WrongNumArgs(interp, 1, objv, "handle");
+        return TCL_ERROR;
+    }
     LlamaState *state = GetLlamaState(interp, objv[1]);
-    if (!state) return TCL_ERROR;
+    if (!state)
+        return TCL_ERROR;
     llama_memory_t mem = llama_get_memory(state->ctx);
-    if (!mem) { Tcl_SetObjResult(interp, Tcl_NewStringObj("Model has no inference memory", -1)); return TCL_ERROR; }
+    if (!mem) {
+        Tcl_SetObjResult(interp, Tcl_NewStringObj("Model has no inference memory", -1));
+        return TCL_ERROR;
+    }
     Tcl_Obj *result = Tcl_NewDictObj();
     Tcl_DictObjPut(interp, result, Tcl_NewStringObj("sequence", -1), Tcl_NewIntObj(0));
-    Tcl_DictObjPut(interp, result, Tcl_NewStringObj("pos_min", -1), Tcl_NewIntObj(llama_memory_seq_pos_min(mem, 0)));
-    Tcl_DictObjPut(interp, result, Tcl_NewStringObj("pos_max", -1), Tcl_NewIntObj(llama_memory_seq_pos_max(mem, 0)));
+    Tcl_DictObjPut(interp,
+        result,
+        Tcl_NewStringObj("pos_min", -1),
+        Tcl_NewIntObj(llama_memory_seq_pos_min(mem, 0)));
+    Tcl_DictObjPut(interp,
+        result,
+        Tcl_NewStringObj("pos_max", -1),
+        Tcl_NewIntObj(llama_memory_seq_pos_max(mem, 0)));
     int n_past = state->n_past;
     if (state->native_state_only) {
         llama_pos max_position = llama_memory_seq_pos_max(mem, 0);
         n_past = max_position < 0 ? 0 : (int)max_position + 1;
     }
     Tcl_DictObjPut(interp, result, Tcl_NewStringObj("n_past", -1), Tcl_NewIntObj(n_past));
-    Tcl_DictObjPut(interp, result, Tcl_NewStringObj("can_shift", -1), Tcl_NewBooleanObj(llama_memory_can_shift(mem)));
+    Tcl_DictObjPut(interp,
+        result,
+        Tcl_NewStringObj("can_shift", -1),
+        Tcl_NewBooleanObj(llama_memory_can_shift(mem)));
     Tcl_SetObjResult(interp, result);
     return TCL_OK;
 }
 
-/* Truncate a suffix in a temporary native context, preserving active state on failure. */
-static int Llama_MemoryTruncate_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
+/**
+ * @brief Remove a suffix through llama::memory_truncate handle position.
+ * @param[in] cd Unused Tcl client data.
+ * @param[in,out] interp Interpreter that owns the command and receives its result.
+ * @param[in] objc Exactly three command words.
+ * @param[in,out] objv Borrowed handle and first token position to remove.
+ * @retval TCL_OK The result is the new main token position.
+ * @retval TCL_ERROR Invalid arity, handle, input or mode, unavailable native memory, or a
+ *     checked serialization, allocation, copy, or native removal failure.
+ *
+ * Requires synchronized single-sequence generation with no pending KV update.
+ * The converted position is inclusive from zero through n_past. Equality
+ * returns immediately without resetting history or requiring native memory.
+ * Other positive positions require native min zero and max n_past minus one.
+ * Those bounds alone do not prove gap-free memory. Position zero skips that
+ * bounds check. Native memory removal is used without a can_shift gate.
+ *
+ * @par Tcl error codes
+ * The command word-count guard uses Tcl_WrongNumArgs and {TCL WRONGARGS}.
+ * Tcl converts the position before the range check. A conversion failure retains the error code
+ * supplied by Tcl, if set. Tcl error codes on these paths include {TCL VALUE INTEGER} for a
+ * noninteger passed to Tcl_GetIntFromObj.
+ * Binding checks that set only a diagnostic message assign no structured error code of their
+ * own.
+ *
+ * @par Ownership and effects
+ * The binding serializes the active context to temporary malloc storage and
+ * restores it into a fresh configured context with the same native capacity.
+ * Removal applies to sequence zero from position to the end. Explicit
+ * failures before installation preserve active inference. Success transfers
+ * the replacement into the handle, frees the previous context, resets the
+ * sampler history and telemetry, and preserves persistent options and snapshots.
+ *
+ * @par Processing flow
+ * - P1. Validate the range and handle the unchanged position.
+ * - P2. Check the native memory and applicable bounds.
+ * - P3. Clone the native state and remove the suffix from the temporary context.
+ * - P4. Install the shortened context and reset reporting and sampler history.
+ */
+static int Llama_MemoryTruncate_Cmd(
+    ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     (void)cd;
-    if (objc != 3) { Tcl_WrongNumArgs(interp, 1, objv, "handle position"); return TCL_ERROR; }
-    LlamaState *state = GetLlamaState(interp, objv[1]);
-    if (!state) return TCL_ERROR;
-    if (RequireSingleSequence(interp, state) != TCL_OK) return TCL_ERROR;
-    if (RequireSynchronizedBindingState(interp, state) != TCL_OK) return TCL_ERROR;
-    if(state->sequence_fork_pending){Tcl_SetObjResult(interp,Tcl_NewStringObj("pending native memory update; prefill before truncation",-1));return TCL_ERROR;}
-    int position;
-    if (Tcl_GetIntFromObj(interp, objv[2], &position) != TCL_OK) return TCL_ERROR;
-    if (position < 0 || position > state->n_past) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("position must be between 0 and n_past", -1)); return TCL_ERROR;
+    if (objc != 3) {
+        Tcl_WrongNumArgs(interp, 1, objv, "handle position");
+        return TCL_ERROR;
     }
-    if (position == state->n_past) { Tcl_SetObjResult(interp, Tcl_NewIntObj(position)); return TCL_OK; }
+    LlamaState *state = GetLlamaState(interp, objv[1]);
+    if (!state)
+        return TCL_ERROR;
+    if (RequireSingleSequence(interp, state) != TCL_OK)
+        return TCL_ERROR;
+    if (RequireSynchronizedBindingState(interp, state) != TCL_OK)
+        return TCL_ERROR;
+    if (state->sequence_fork_pending) {
+        Tcl_SetObjResult(interp,
+            Tcl_NewStringObj("pending native memory update; prefill before truncation", -1));
+        return TCL_ERROR;
+    }
+    // --- P1. Validate the range and handle the unchanged position
+    int position;
+    if (Tcl_GetIntFromObj(interp, objv[2], &position) != TCL_OK)
+        return TCL_ERROR;
+    if (position < 0 || position > state->n_past) {
+        Tcl_SetObjResult(interp, Tcl_NewStringObj("position must be between 0 and n_past", -1));
+        return TCL_ERROR;
+    }
+    if (position == state->n_past) {
+        Tcl_SetObjResult(interp, Tcl_NewIntObj(position));
+        return TCL_OK;
+    }
+    // --- P2. Check the native memory and applicable bounds
     llama_memory_t active = llama_get_memory(state->ctx);
-    if (!active) { Tcl_SetObjResult(interp, Tcl_NewStringObj("Model has no inference memory", -1)); return TCL_ERROR; }
+    if (!active) {
+        Tcl_SetObjResult(interp, Tcl_NewStringObj("Model has no inference memory", -1));
+        return TCL_ERROR;
+    }
     int min = llama_memory_seq_pos_min(active, 0);
     int max = llama_memory_seq_pos_max(active, 0);
     if (position && (min != 0 || max != state->n_past - 1)) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("Cannot truncate non-contiguous or windowed memory", -1)); return TCL_ERROR;
+        Tcl_SetObjResult(
+            interp, Tcl_NewStringObj("Cannot truncate non-contiguous or windowed memory", -1));
+        return TCL_ERROR;
     }
+    // --- P3. Clone the native state and remove the suffix from the temporary context
     LlamaOperation operation(state);
     size_t size = llama_state_get_size(state->ctx);
     unsigned char *data = size ? (unsigned char *)malloc(size) : NULL;
-    if (!data) { Tcl_SetObjResult(interp, Tcl_NewStringObj("Cannot allocate temporary context state", -1)); return TCL_ERROR; }
+    if (!data) {
+        Tcl_SetObjResult(interp, Tcl_NewStringObj("Cannot allocate temporary context state", -1));
+        return TCL_ERROR;
+    }
     struct llama_context *context = NULL;
-    if (llama_state_get_data(state->ctx, data, size) == size) context = CreateConfiguredContext(state);
+    if (llama_state_get_data(state->ctx, data, size) == size)
+        context = CreateConfiguredContext(state);
     bool ok = context && llama_n_ctx(context) == llama_n_ctx(state->ctx) &&
-        llama_state_set_data(context, data, size) == size;
+              llama_state_set_data(context, data, size) == size;
     free(data);
     llama_memory_t memory = ok ? llama_get_memory(context) : NULL;
-    if (memory) ok = llama_memory_seq_rm(memory, 0, position, -1);
-    else ok = false;
+    if (memory)
+        ok = llama_memory_seq_rm(memory, 0, position, -1);
+    else
+        ok = false;
     if (!ok) {
-        if (context) llama_free(context);
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("Cannot truncate this model's inference memory", -1)); return TCL_ERROR;
+        if (context)
+            llama_free(context);
+        Tcl_SetObjResult(
+            interp, Tcl_NewStringObj("Cannot truncate this model's inference memory", -1));
+        return TCL_ERROR;
     }
+    // --- P4. Install the shortened context and reset reporting and sampler history
     struct llama_context *previous = state->ctx;
     state->ctx = context;
     state->n_past = position;
@@ -2542,17 +4570,60 @@ static int Llama_MemoryTruncate_Cmd(ClientData cd, Tcl_Interp *interp, int objc,
     return TCL_OK;
 }
 
-/* ----------------- SOPORTE E INIT ----------------- */
+
+// ---------- Text tokenization and inference reset ----------
+
+/**
+ * @brief Implement llama::tokenize handle text with optional special-token switches.
+ * @param[in] cd Unused Tcl client data.
+ * @param[in,out] interp Interpreter that owns the command and receives its result.
+ * @param[in] objc Number of command words, at least three.
+ * @param[in,out] objv Borrowed handle, text, and optional Boolean switches.
+ * @retval TCL_OK A Tcl list of vocabulary token IDs in native tokenization order.
+ * @retval TCL_ERROR Invalid arity, handle, or options, checked size or allocation failure, or invalid retry count.
+ * Accepts an idle generation or embedding context. -add_special defaults to
+ * true and uses the model's special-token insertion settings. -parse_special
+ * defaults to false and controls recognition of literal special-token spellings.
+ * Each switch may appear once. The text pointer and byte length come from Tcl's
+ * string representation. Tcl 8.6 may represent U+0000 as C0 80. The byte length
+ * is passed to the engine, so the input is not clipped using strlen or
+ * transcoded to standard UTF-8 here.
+ *
+ * @par Tcl error codes
+ * The command word-count guard uses Tcl_WrongNumArgs and {TCL WRONGARGS}.
+ * Tcl converts the recognized option Booleans. A conversion failure retains the error code
+ * supplied by Tcl, if set. Tcl error codes on these paths include {TCL VALUE NUMBER} for some
+ * scalar conversion failures.
+ * Binding checks that set only a diagnostic message assign no structured error code of their
+ * own.
+ *
+ * @par Buffers and errors
+ * The initial output capacity is text byte length plus two, clamped to 16–4096
+ * IDs with an overflow guard. INT32_MIN signals overflow and other negative
+ * counts request a resize and one retry. The native tokenizer calls are outside
+ * the allocation guards. The binding releases its local storage after copying
+ * the result. No inference state or sampler position changes.
+ * @throws std::exception If a native tokenizer exception propagates.
+ *
+ * @par Processing flow
+ * - P1. Apply the optional special-token switches.
+ * - P2. Borrow length-delimited Tcl string bytes and allocate initial token storage.
+ * - P3. Tokenize and retry on a representable short-buffer result.
+ * - P4. Copy the token IDs into an owned Tcl result.
+ */
 static int Llama_Tokenize_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     (void)cd;
     if (objc < 3) {
-        Tcl_WrongNumArgs(interp, 1, objv, "handle text ?-add_special boolean? ?-parse_special boolean?");
+        Tcl_WrongNumArgs(
+            interp, 1, objv, "handle text ?-add_special boolean? ?-parse_special boolean?");
         return TCL_ERROR;
     }
 
     LlamaState *state = GetLlamaState(interp, objv[1], false, true);
-    if (!state) return TCL_ERROR;
+    if (!state)
+        return TCL_ERROR;
 
+    // --- P1. Apply the optional special-token switches
     bool add_special = true;
     bool parse_special = false;
     bool seen_add = false;
@@ -2580,20 +4651,23 @@ static int Llama_Tokenize_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_O
             return TCL_ERROR;
         }
         int parsed_boolean;
-        if (Tcl_GetBooleanFromObj(interp, objv[i + 1], &parsed_boolean) != TCL_OK) return TCL_ERROR;
+        if (Tcl_GetBooleanFromObj(interp, objv[i + 1], &parsed_boolean) != TCL_OK)
+            return TCL_ERROR;
         *value = parsed_boolean != 0;
         *seen = true;
         i += 2;
     }
 
+    // --- P2. Borrow length-delimited Tcl string bytes and allocate initial token storage
     int text_len = 0;
     const char *text = Tcl_GetStringFromObj(objv[2], &text_len);
     if (text_len < 0) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("Tokenization input length is not representable", -1));
+        Tcl_SetObjResult(
+            interp, Tcl_NewStringObj("Tokenization input length is not representable", -1));
         return TCL_ERROR;
     }
-    const int32_t initial_capacity = std::max<int32_t>(16,
-        std::min<int32_t>(text_len > INT32_MAX - 2 ? INT32_MAX : text_len + 2, 4096));
+    const int32_t initial_capacity = std::max<int32_t>(
+        16, std::min<int32_t>(text_len > INT32_MAX - 2 ? INT32_MAX : text_len + 2, 4096));
     std::vector<llama_token> tokens;
     try {
         tokens.resize(static_cast<size_t>(initial_capacity));
@@ -2601,10 +4675,17 @@ static int Llama_Tokenize_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_O
         Tcl_SetObjResult(interp, Tcl_NewStringObj("Unable to allocate tokenization buffer", -1));
         return TCL_ERROR;
     }
-    int32_t n = llama_tokenize(state->vocab, text, static_cast<int32_t>(text_len),
-        tokens.data(), initial_capacity, add_special, parse_special);
+    // --- P3. Tokenize and retry on a representable short-buffer result
+    int32_t n = llama_tokenize(state->vocab,
+        text,
+        static_cast<int32_t>(text_len),
+        tokens.data(),
+        initial_capacity,
+        add_special,
+        parse_special);
     if (n == INT32_MIN) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("Tokenization result exceeds the native token limit", -1));
+        Tcl_SetObjResult(
+            interp, Tcl_NewStringObj("Tokenization result exceeds the native token limit", -1));
         return TCL_ERROR;
     }
     if (n < 0) {
@@ -2612,17 +4693,25 @@ static int Llama_Tokenize_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_O
         try {
             tokens.resize(static_cast<size_t>(required));
         } catch (const std::exception &) {
-            Tcl_SetObjResult(interp, Tcl_NewStringObj("Unable to allocate complete tokenization buffer", -1));
+            Tcl_SetObjResult(
+                interp, Tcl_NewStringObj("Unable to allocate complete tokenization buffer", -1));
             return TCL_ERROR;
         }
-        n = llama_tokenize(state->vocab, text, static_cast<int32_t>(text_len),
-            tokens.data(), required, add_special, parse_special);
+        n = llama_tokenize(state->vocab,
+            text,
+            static_cast<int32_t>(text_len),
+            tokens.data(),
+            required,
+            add_special,
+            parse_special);
         if (n < 0 || n > required) {
-            Tcl_SetObjResult(interp, Tcl_NewStringObj("Tokenization failed after buffer resize", -1));
+            Tcl_SetObjResult(
+                interp, Tcl_NewStringObj("Tokenization failed after buffer resize", -1));
             return TCL_ERROR;
         }
     }
 
+    // --- P4. Copy the token IDs into an owned Tcl result
     Tcl_Obj *res = Tcl_NewListObj(0, NULL);
     Tcl_IncrRefCount(res);
     for (int i = 0; i < n; i++) {
@@ -2636,49 +4725,88 @@ static int Llama_Tokenize_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_O
     return TCL_OK;
 }
 
-static int Llama_ClearCache_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
+/**
+ * @brief Clear active inference and telemetry through llama::clear_cache handle.
+ * @param[in] cd Unused Tcl client data.
+ * @param[in,out] interp Interpreter that owns the command and receives its result.
+ * @param[in] objc Exactly two command words.
+ * @param[in,out] objv Borrowed command and context handle.
+ * @retval TCL_OK The Tcl result is empty. The command does not set its own result.
+ * @retval TCL_ERROR Invalid arity or invalid, busy, or embedding context handle.
+ * Accepts generation handles in single- or multi-sequence mode, including
+ * native-only state and pending KV updates. ResetInferenceState clears native
+ * memory, sampler history, positions and continuation flags while preserving
+ * options, registrations and snapshots. This command also zeros the token
+ * and duration counters. The native context and model ownership are retained.
+ */
+static int Llama_ClearCache_Cmd(
+    ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     if (objc != 2) {
         Tcl_SetObjResult(interp, Tcl_NewStringObj("Usage: llama::clear_cache handle", -1));
         return TCL_ERROR;
     }
-    
+
     LlamaState *state = GetLlamaState(interp, objv[1]);
-    if (!state) return TCL_ERROR;
-    
+    if (!state)
+        return TCL_ERROR;
+
     ResetInferenceState(state);
-    
-    // Reset telemetría
+
     state->t_eval_ms = 0.0;
     state->t_gen_ms = 0.0;
     state->n_eval = 0;
     state->n_gen = 0;
-    
+
     return TCL_OK;
 }
 
+// ---------- Snapshot eligibility and ownership ----------
+
+/**
+ * @brief Check model eligibility for multi-sequence snapshots.
+ * @param[in] model Borrowed live model.
+ * @return True for metadata naming llama or qwen3, without recurrent,
+ *         hybrid, or sliding-window attention memory.
+ * The architecture string must fit in 63 bytes plus its terminator.
+ * Context mode, registry, and native position bounds are checked separately.
+ */
 static bool SupportsMultiSequenceSnapshot(const llama_model *model) {
     char architecture[64];
-    const int length = llama_model_meta_val_str(model, "general.architecture",
-                                                architecture, sizeof(architecture));
+    const int length =
+        llama_model_meta_val_str(model, "general.architecture", architecture, sizeof(architecture));
     return length > 0 && length < (int)sizeof(architecture) &&
-        (!strcmp(architecture, "llama") || !strcmp(architecture, "qwen3")) &&
-        !llama_model_is_recurrent(model) && !llama_model_is_hybrid(model) &&
-        llama_model_n_swa(model) == 0;
+           (!strcmp(architecture, "llama") || !strcmp(architecture, "qwen3")) &&
+           !llama_model_is_recurrent(model) && !llama_model_is_hybrid(model) &&
+           llama_model_n_swa(model) == 0;
 }
 
-/* Multi-sequence snapshots require contiguous, materialized decoder memory. */
-static bool ValidateSequenceMemory(const llama_context *context,
-                                   const std::vector<int> &positions) {
-    if (positions.size() != llama_n_seq_max(context)) return false;
+/**
+ * @brief Compare live native sequence bounds with the binding position table.
+ * @param[in] context Borrowed live context whose memory is queried.
+ * @param[in] positions One logical next position per native sequence slot.
+ * @return True when the table size matches the native sequence count, memory
+ *         exists, and every slot passes the position and bounds checks.
+ * The -1 sentinel denotes an unregistered slot. Both -1 and zero require
+ * empty native bounds (-1, -1). A positive position within the native
+ * per-sequence capacity requires bounds zero through position minus one.
+ * These bounds do not identify holes or overlapping cells inside the range.
+ */
+static bool ValidateSequenceMemory(
+    const llama_context *context, const std::vector<int> &positions) {
+    if (positions.size() != llama_n_seq_max(context))
+        return false;
     llama_memory_t memory = llama_get_memory(context);
-    if (!memory) return false;
+    if (!memory)
+        return false;
     for (size_t id = 0; id < positions.size(); ++id) {
         const int position = positions[id];
-        if (position < -1 || position > (int)llama_n_ctx_seq(context)) return false;
+        if (position < -1 || position > (int)llama_n_ctx_seq(context))
+            return false;
         const int min = llama_memory_seq_pos_min(memory, (llama_seq_id)id);
         const int max = llama_memory_seq_pos_max(memory, (llama_seq_id)id);
         if (position <= 0) {
-            if (min != -1 || max != -1) return false;
+            if (min != -1 || max != -1)
+                return false;
         } else if (min != 0 || max != position - 1) {
             return false;
         }
@@ -2686,50 +4814,140 @@ static bool ValidateSequenceMemory(const llama_context *context,
     return true;
 }
 
+/**
+ * @brief Destroy an owned per-sequence sampling table and all its entries.
+ * @param[in] table Table to consume or null for a no-op.
+ * Each non-null entry owns sampler state and is deleted before the vector.
+ */
 static void DeleteSequenceSamplingTable(std::vector<SequenceSampling *> *table) {
-    if (!table) return;
-    for (SequenceSampling *sampling : *table) delete sampling;
+    if (!table)
+        return;
+    for (SequenceSampling *sampling : *table)
+        delete sampling;
     delete table;
 }
 
+/**
+ * @brief Deleter for a scoped owner of an inference snapshot.
+ */
 struct InferenceSnapshotDeleter {
-    void operator()(InferenceSnapshot *snapshot) const { FreeSnapshot(snapshot); }
+    /**
+     * @brief Release native bytes, sampler clones and the snapshot.
+     * @param[in] snapshot Owned snapshot to consume, or null.
+     */
+    void operator()(InferenceSnapshot *snapshot) const {
+        FreeSnapshot(snapshot);
+    }
 };
 
+/**
+ * @brief Deleter for a scoped owner of a native sampler.
+ */
 struct SnapshotSamplerDeleter {
+    /**
+     * @brief Free the sampler with llama_sampler_free.
+     * @param[in] sampler Owned sampler to consume, or null.
+     */
     void operator()(llama_sampler *sampler) const {
-        if (sampler) llama_sampler_free(sampler);
+        if (sampler)
+            llama_sampler_free(sampler);
     }
 };
 
+/**
+ * @brief Deleter for a scoped owner of a native context.
+ */
 struct SnapshotContextDeleter {
+    /**
+     * @brief Free the context with llama_free.
+     * @param[in] context Owned context to consume, or null.
+     */
     void operator()(llama_context *context) const {
-        if (context) llama_free(context);
+        if (context)
+            llama_free(context);
     }
 };
 
+/**
+ * @brief Deleter for a scoped owner of a per-sequence sampling table.
+ */
 struct SequenceSamplingTableDeleter {
+    /**
+     * @brief Delete all sequence sampling objects and their table.
+     * @param[in] table Owned table to consume, or null.
+     */
     void operator()(std::vector<SequenceSampling *> *table) const {
         DeleteSequenceSamplingTable(table);
     }
 };
 
-/* Each command operates on the owning handle's single private snapshot. */
-static int Llama_SnapshotSave_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
+
+// ---------- Private binding snapshots ----------
+
+/**
+ * @brief Capture a private snapshot through llama::snapshot_save handle.
+ * @param[in] cd Unused Tcl client data.
+ * @param[in,out] interp Interpreter used for lookup, conversion, and results.
+ * @param[in] objc Exactly two command words.
+ * @param[in,out] objv Borrowed command words. Tcl may cache parsed representations.
+ * @retval TCL_OK A Tcl wide integer reports the number of native context bytes saved.
+ * @retval TCL_ERROR Invalid arity or handle, incompatible state or sampler, or checked capture
+ *     failure.
+ *
+ * Requires an idle generation context with synchronized binding state and
+ * no pending KV edit. Multi-sequence contexts must pass the eligibility,
+ * registry, position, and sampler consistency checks. The main and any
+ * populated independent sampler options must disable Adaptive-P because
+ * the pinned clone omits its RNG state.
+ *
+ * @par Tcl error codes
+ * The command word-count guard uses Tcl_WrongNumArgs and {TCL WRONGARGS}.
+ * Binding checks that set only a diagnostic message assign no structured error code of their
+ * own.
+ *
+ * @par Ownership
+ * The handle owns a single snapshot. A scoped owner holds native memory
+ * bytes, copied options and positions, and cloned sampler state until
+ * publication. For independent sampling it also owns cached logits and
+ * generation flags per sequence. The size result counts the native buffer
+ * only. The previous snapshot is freed after successful publication.
+ * Checked failures before publication preserve it. No live state is replaced.
+ *
+ * @throws std::exception If copying the main options for the initial
+ *                        Adaptive-P check fails before the guarded capture.
+ *
+ * @par Processing flow
+ * - P1. Reject incompatible handles and live state.
+ * - P2. Capture native bytes, persistent options and the main sampler.
+ * - P3. Copy positions and validate and clone independent sequence state.
+ * - P4. Publish the completed snapshot and free the previous one.
+ */
+static int Llama_SnapshotSave_Cmd(
+    ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
+    // --- P1. Reject incompatible handles and live state
     (void)cd;
-    if (objc != 2) { Tcl_WrongNumArgs(interp, 1, objv, "handle"); return TCL_ERROR; }
+    if (objc != 2) {
+        Tcl_WrongNumArgs(interp, 1, objv, "handle");
+        return TCL_ERROR;
+    }
     LlamaState *state = GetLlamaState(interp, objv[1]);
-    if (!state) return TCL_ERROR;
+    if (!state)
+        return TCL_ERROR;
     if (AdaptivePEnabled(SamplingOptionsFromState(state))) {
         Tcl_SetObjResult(interp, Tcl_NewStringObj(
             "Adaptive-P snapshots are unavailable: llama_sampler_clone in the pinned engine does not preserve its RNG state", -1));
         return TCL_ERROR;
     }
     const bool multisequence = state->sequence_positions != NULL;
-    if(state->sequence_fork_pending){Tcl_SetObjResult(interp,Tcl_NewStringObj("cannot save snapshot while a native KV copy/shift is pending",-1));return TCL_ERROR;}
+    if (state->sequence_fork_pending) {
+        Tcl_SetObjResult(interp,
+            Tcl_NewStringObj("cannot save snapshot while a native KV copy/shift is pending", -1));
+        return TCL_ERROR;
+    }
     if (state->native_state_only) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj(
-            "Cannot save a tclllama snapshot after loading native-only state", -1));
+        Tcl_SetObjResult(interp,
+            Tcl_NewStringObj(
+                "Cannot save a tclllama snapshot after loading native-only state", -1));
         return TCL_ERROR;
     }
     if (multisequence) {
@@ -2738,22 +4956,26 @@ static int Llama_SnapshotSave_Cmd(ClientData cd, Tcl_Interp *interp, int objc, T
             return TCL_ERROR;
         }
         if (state->sequence_fork_pending) {
-            Tcl_SetObjResult(interp, Tcl_NewStringObj(
-                "Cannot save a multisequence snapshot while a fork copy is pending", -1));
+            Tcl_SetObjResult(interp,
+                Tcl_NewStringObj(
+                    "Cannot save a multisequence snapshot while a fork copy is pending", -1));
             return TCL_ERROR;
         }
         if (!SupportsMultiSequenceSnapshot(state->model)) {
-            Tcl_SetObjResult(interp, Tcl_NewStringObj(
-                "Multisequence snapshots support only tested llama/qwen3 decoder memory", -1));
+            Tcl_SetObjResult(interp,
+                Tcl_NewStringObj(
+                    "Multisequence snapshots support only tested llama/qwen3 decoder memory", -1));
             return TCL_ERROR;
         }
         if (!ValidateSequenceMemory(state->ctx, *state->sequence_positions) ||
             state->n_past != (*state->sequence_positions)[0]) {
-            Tcl_SetObjResult(interp, Tcl_NewStringObj(
-                "Cannot snapshot inconsistent multisequence positions or memory", -1));
+            Tcl_SetObjResult(interp,
+                Tcl_NewStringObj(
+                    "Cannot snapshot inconsistent multisequence positions or memory", -1));
             return TCL_ERROR;
         }
     }
+    // --- P2. Capture native bytes, persistent options and the main sampler
     LlamaOperation operation(state);
     try {
         const size_t size = llama_state_get_size(state->ctx);
@@ -2784,12 +5006,14 @@ static int Llama_SnapshotSave_Cmd(ClientData cd, Tcl_Interp *interp, int objc, T
             return TCL_ERROR;
         }
 
+        // --- P3. Copy positions and validate and clone independent sequence state
         if (multisequence) {
             snapshot->sequence_positions = *state->sequence_positions;
             if (state->sequence_generation) {
                 if (!state->sequence_sampling ||
                     state->sequence_sampling->size() != snapshot->sequence_positions.size()) {
-                    Tcl_SetObjResult(interp, Tcl_NewStringObj("Invalid sequence sampler table", -1));
+                    Tcl_SetObjResult(
+                        interp, Tcl_NewStringObj("Invalid sequence sampler table", -1));
                     return TCL_ERROR;
                 }
                 snapshot->sequences.reserve(state->sequence_sampling->size());
@@ -2799,12 +5023,13 @@ static int Llama_SnapshotSave_Cmd(ClientData cd, Tcl_Interp *interp, int objc, T
                     const int position = snapshot->sequence_positions[id];
                     if ((!active && position > 0) ||
                         (active && (position < 0 ||
-                        (position == 0 && (active->started || active->finished ||
-                            !active->logits.empty())) ||
-                        (snapshot->sequence_positions[id] > 0 && active->logits.size() != vocabulary) ||
-                        (active->started && !active->sampler)))) {
-                        Tcl_SetObjResult(interp, Tcl_ObjPrintf(
-                            "Sequence %d has inconsistent sampler state", (int)id));
+                                       (position == 0 && (active->started || active->finished ||
+                                                             !active->logits.empty())) ||
+                                       (snapshot->sequence_positions[id] > 0 &&
+                                           active->logits.size() != vocabulary) ||
+                                       (active->started && !active->sampler)))) {
+                        Tcl_SetObjResult(interp,
+                            Tcl_ObjPrintf("Sequence %d has inconsistent sampler state", (int)id));
                         return TCL_ERROR;
                     }
                     std::unique_ptr<SequenceSnapshot> saved;
@@ -2816,8 +5041,8 @@ static int Llama_SnapshotSave_Cmd(ClientData cd, Tcl_Interp *interp, int objc, T
                         }
                         saved.reset(new (std::nothrow) SequenceSnapshot());
                         if (!saved) {
-                            Tcl_SetObjResult(interp, Tcl_NewStringObj(
-                                "Sequence snapshot allocation failed", -1));
+                            Tcl_SetObjResult(interp,
+                                Tcl_NewStringObj("Sequence snapshot allocation failed", -1));
                             return TCL_ERROR;
                         }
                         saved->present = true;
@@ -2828,8 +5053,9 @@ static int Llama_SnapshotSave_Cmd(ClientData cd, Tcl_Interp *interp, int objc, T
                         if (active->sampler) {
                             saved->sampler = llama_sampler_clone(active->sampler);
                             if (!saved->sampler) {
-                                Tcl_SetObjResult(interp, Tcl_ObjPrintf(
-                                    "Failed to clone sampler for sequence %d", (int)id));
+                                Tcl_SetObjResult(interp,
+                                    Tcl_ObjPrintf(
+                                        "Failed to clone sampler for sequence %d", (int)id));
                                 return TCL_ERROR;
                             }
                         }
@@ -2839,6 +5065,7 @@ static int Llama_SnapshotSave_Cmd(ClientData cd, Tcl_Interp *interp, int objc, T
             }
         }
 
+        // --- P4. Publish the completed snapshot and free the previous one
         InferenceSnapshot *previous = state->snapshot;
         state->snapshot = snapshot.release();
         FreeSnapshot(previous);
@@ -2850,16 +5077,70 @@ static int Llama_SnapshotSave_Cmd(ClientData cd, Tcl_Interp *interp, int objc, T
     }
 }
 
-static int Llama_SnapshotRestore_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
+/**
+ * @brief Restore the private snapshot through llama::snapshot_restore handle.
+ * @param[in] cd Unused Tcl client data.
+ * @param[in,out] interp Interpreter used for lookup, conversion, and results.
+ * @param[in] objc Exactly two command words.
+ * @param[in,out] objv Borrowed command words. Tcl may cache parsed representations.
+ * @retval TCL_OK The snapshot was restored. The result is empty.
+ * @retval TCL_ERROR Invalid arity or handle, missing snapshot, incompatible or invalid state,
+ *     or checked restore failure.
+ *
+ * Requires an idle generation context of the snapshot's binding mode.
+ * Reads the handle-owned snapshot without consuming it. New native memory
+ * is loaded into a temporary context made with the current model and
+ * creation settings, including the current adapters and control vector.
+ * The native capacity and consumed byte count must match. Multi-sequence
+ * position and sampler metadata are checked before installation.
+ *
+ * @par Tcl error codes
+ * The command word-count guard uses Tcl_WrongNumArgs and {TCL WRONGARGS}.
+ * Binding checks that set only a diagnostic message assign no structured error code of their
+ * own.
+ *
+ * @par State and recovery
+ * Clones the stored samplers for repeated restoration and installs the
+ * saved logical positions, options, and independent sampler data.
+ * The saved snapshot remains available. Telemetry and the native-only flag
+ * are cleared. The multi-sequence branch clears the pending KV flag.
+ * The single-sequence branch leaves that flag as it was on entry.
+ * The native serializer in the pinned engine stores memory, without
+ * context output logits or embeddings. Independent sequence cached logits
+ * come from the binding snapshot itself. Use new prompt input before
+ * ordinary single-context sampling. Exact continuation depends on
+ * native clone support, model, and backend.
+ *
+ * Checked failures before the swap preserve active inference resources.
+ * Test builds can inject native restore or pre-swap failure.
+ *
+ * @par Processing flow
+ * - P1. Validate snapshot existence and compatibility.
+ * - P2. Clone main sampling and prepare the restored registry.
+ * - P3. Load native bytes into a compatible temporary context and verify bounds.
+ * - P4. Swap prepared state, reset telemetry and release the old resources.
+ */
+static int Llama_SnapshotRestore_Cmd(
+    ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     (void)cd;
-    if (objc != 2) { Tcl_WrongNumArgs(interp, 1, objv, "handle"); return TCL_ERROR; }
+    if (objc != 2) {
+        Tcl_WrongNumArgs(interp, 1, objv, "handle");
+        return TCL_ERROR;
+    }
     LlamaState *state = GetLlamaState(interp, objv[1]);
-    if (!state) return TCL_ERROR;
+    if (!state)
+        return TCL_ERROR;
     LlamaOperation operation(state);
+    // --- P1. Validate snapshot existence and compatibility
     InferenceSnapshot *snapshot = state->snapshot;
-    if (!snapshot) { Tcl_SetObjResult(interp, Tcl_NewStringObj("No snapshot saved for handle", -1)); return TCL_ERROR; }
-    if (!snapshot->data || !snapshot->size || snapshot->n_past < 0 || snapshot->n_past > state->n_ctx) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("Invalid snapshot", -1)); return TCL_ERROR;
+    if (!snapshot) {
+        Tcl_SetObjResult(interp, Tcl_NewStringObj("No snapshot saved for handle", -1));
+        return TCL_ERROR;
+    }
+    if (!snapshot->data || !snapshot->size || snapshot->n_past < 0 ||
+        snapshot->n_past > state->n_ctx) {
+        Tcl_SetObjResult(interp, Tcl_NewStringObj("Invalid snapshot", -1));
+        return TCL_ERROR;
     }
     const bool multisequence = state->sequence_positions != NULL;
     if (snapshot->multisequence != multisequence ||
@@ -2867,18 +5148,22 @@ static int Llama_SnapshotRestore_Cmd(ClientData cd, Tcl_Interp *interp, int objc
         Tcl_SetObjResult(interp, Tcl_NewStringObj("Snapshot mode does not match this handle", -1));
         return TCL_ERROR;
     }
-    if (multisequence && (snapshot->fork_pending ||
-        snapshot->sequence_positions.size() != state->sequence_positions->size() ||
-        (snapshot->sequence_generation &&
-            snapshot->sequences.size() != snapshot->sequence_positions.size()) ||
-        snapshot->sequence_generation != (state->sequence_sampling != NULL) ||
-        (snapshot->sequence_generation && snapshot->sequences.size() != state->sequence_sampling->size()) ||
-        !SupportsMultiSequenceSnapshot(state->model))) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("Invalid or incompatible multisequence snapshot", -1));
+    if (multisequence &&
+        (snapshot->fork_pending ||
+            snapshot->sequence_positions.size() != state->sequence_positions->size() ||
+            (snapshot->sequence_generation &&
+                snapshot->sequences.size() != snapshot->sequence_positions.size()) ||
+            snapshot->sequence_generation != (state->sequence_sampling != NULL) ||
+            (snapshot->sequence_generation &&
+                snapshot->sequences.size() != state->sequence_sampling->size()) ||
+            !SupportsMultiSequenceSnapshot(state->model))) {
+        Tcl_SetObjResult(
+            interp, Tcl_NewStringObj("Invalid or incompatible multisequence snapshot", -1));
         return TCL_ERROR;
     }
 
     try {
+        // --- P2. Clone main sampling and prepare the restored registry
         SamplingOptions restored_options = snapshot->options;
         std::unique_ptr<llama_sampler, SnapshotSamplerDeleter> sampler(
             llama_sampler_clone(snapshot->sampler));
@@ -2888,45 +5173,49 @@ static int Llama_SnapshotRestore_Cmd(ClientData cd, Tcl_Interp *interp, int objc
         }
 
         std::vector<int> restored_positions;
-        std::unique_ptr<std::vector<SequenceSampling *>, SequenceSamplingTableDeleter> restored_sequences;
+        std::unique_ptr<std::vector<SequenceSampling *>, SequenceSamplingTableDeleter>
+            restored_sequences;
         if (multisequence) {
             restored_positions = snapshot->sequence_positions;
             if (restored_positions.empty() || restored_positions[0] != snapshot->n_past ||
-                restored_positions[0] < 0 || restored_positions[0] > (int)llama_n_ctx_seq(state->ctx)) {
-                Tcl_SetObjResult(interp, Tcl_NewStringObj("Invalid positions in multisequence snapshot", -1));
+                restored_positions[0] < 0 ||
+                restored_positions[0] > (int)llama_n_ctx_seq(state->ctx)) {
+                Tcl_SetObjResult(
+                    interp, Tcl_NewStringObj("Invalid positions in multisequence snapshot", -1));
                 return TCL_ERROR;
             }
             if (snapshot->sequence_generation) {
-                restored_sequences.reset(new std::vector<SequenceSampling *>(
-                    snapshot->sequences.size(), NULL));
+                restored_sequences.reset(
+                    new std::vector<SequenceSampling *>(snapshot->sequences.size(), NULL));
                 const size_t vocabulary = (size_t)llama_vocab_n_tokens(state->vocab);
                 for (size_t id = 0; id < snapshot->sequences.size(); ++id) {
                     const SequenceSnapshot *saved = snapshot->sequences[id].get();
                     const int position = restored_positions[id];
                     if (!saved) {
                         if (position > 0) {
-                            Tcl_SetObjResult(interp, Tcl_ObjPrintf(
-                                "Sequence %d has prefill but no saved sampler state", (int)id));
+                            Tcl_SetObjResult(interp,
+                                Tcl_ObjPrintf(
+                                    "Sequence %d has prefill but no saved sampler state", (int)id));
                             restored_sequences.reset();
                             return TCL_ERROR;
                         }
                         continue;
                     }
                     if (!saved->present || position < 0 ||
-                        (position == 0 && (saved->started || saved->finished ||
-                            !saved->logits.empty())) ||
+                        (position == 0 &&
+                            (saved->started || saved->finished || !saved->logits.empty())) ||
                         (position > 0 && saved->logits.size() != vocabulary) ||
                         (saved->started && !saved->sampler)) {
-                        Tcl_SetObjResult(interp, Tcl_ObjPrintf(
-                            "Invalid saved sampler state for sequence %d", (int)id));
+                        Tcl_SetObjResult(interp,
+                            Tcl_ObjPrintf("Invalid saved sampler state for sequence %d", (int)id));
                         restored_sequences.reset();
                         return TCL_ERROR;
                     }
                     std::unique_ptr<SequenceSampling> active(
                         new (std::nothrow) SequenceSampling(saved->options));
                     if (!active) {
-                        Tcl_SetObjResult(interp, Tcl_NewStringObj(
-                            "Sequence restore allocation failed", -1));
+                        Tcl_SetObjResult(
+                            interp, Tcl_NewStringObj("Sequence restore allocation failed", -1));
                         restored_sequences.reset();
                         return TCL_ERROR;
                     }
@@ -2936,8 +5225,9 @@ static int Llama_SnapshotRestore_Cmd(ClientData cd, Tcl_Interp *interp, int objc
                     if (saved->sampler) {
                         active->sampler = llama_sampler_clone(saved->sampler);
                         if (!active->sampler) {
-                            Tcl_SetObjResult(interp, Tcl_ObjPrintf(
-                                "Failed to clone saved sampler for sequence %d", (int)id));
+                            Tcl_SetObjResult(interp,
+                                Tcl_ObjPrintf(
+                                    "Failed to clone saved sampler for sequence %d", (int)id));
                             restored_sequences.reset();
                             return TCL_ERROR;
                         }
@@ -2947,6 +5237,7 @@ static int Llama_SnapshotRestore_Cmd(ClientData cd, Tcl_Interp *interp, int objc
             }
         }
 
+        // --- P3. Load native bytes into a compatible temporary context and verify bounds
         std::unique_ptr<llama_context, SnapshotContextDeleter> context(
             CreateConfiguredContext(state));
         if (!context) {
@@ -2962,18 +5253,20 @@ static int Llama_SnapshotRestore_Cmd(ClientData cd, Tcl_Interp *interp, int objc
             injected_state_restore_failure ||
             llama_state_set_data(context.get(), snapshot->data, snapshot->size) != snapshot->size ||
             (multisequence && !ValidateSequenceMemory(context.get(), restored_positions))) {
-            Tcl_SetObjResult(interp, Tcl_NewStringObj("Failed to restore or validate snapshot state", -1));
+            Tcl_SetObjResult(
+                interp, Tcl_NewStringObj("Failed to restore or validate snapshot state", -1));
             return TCL_ERROR;
         }
 
 #ifdef TCLLLAMA_TESTING
         if (ConsumeTestFailure("snapshot_before_swap")) {
-            Tcl_SetObjResult(interp, Tcl_NewStringObj(
-                "Injected failure before replacing active context", -1));
+            Tcl_SetObjResult(
+                interp, Tcl_NewStringObj("Injected failure before replacing active context", -1));
             return TCL_ERROR;
         }
 #endif
 
+        // --- P4. Swap prepared state, reset telemetry and release the old resources
         llama_context *old_context = state->ctx;
         llama_sampler *old_sampler = state->sampler;
         std::vector<SequenceSampling *> *old_sequences = state->sequence_sampling;
@@ -2982,7 +5275,8 @@ static int Llama_SnapshotRestore_Cmd(ClientData cd, Tcl_Interp *interp, int objc
         if (multisequence) {
             state->sequence_positions->swap(restored_positions);
             state->n_past = state->sequence_positions->at(0);
-            if (snapshot->sequence_generation) state->sequence_sampling = restored_sequences.release();
+            if (snapshot->sequence_generation)
+                state->sequence_sampling = restored_sequences.release();
             state->sequence_fork_pending = false;
         } else {
             state->n_past = snapshot->n_past;
@@ -2992,7 +5286,8 @@ static int Llama_SnapshotRestore_Cmd(ClientData cd, Tcl_Interp *interp, int objc
         state->n_eval = state->n_gen = 0;
         llama_sampler_free(old_sampler);
         llama_free(old_context);
-        if (multisequence && snapshot->sequence_generation) DeleteSequenceSamplingTable(old_sequences);
+        if (multisequence && snapshot->sequence_generation)
+            DeleteSequenceSamplingTable(old_sequences);
         state->native_state_only = 0;
         return TCL_OK;
     } catch (const std::exception &e) {
@@ -3001,34 +5296,88 @@ static int Llama_SnapshotRestore_Cmd(ClientData cd, Tcl_Interp *interp, int objc
     }
 }
 
-static int Llama_SnapshotDiscard_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
+/**
+ * @brief Release the private snapshot through llama::snapshot_discard handle.
+ * @param[in] cd Unused Tcl client data.
+ * @param[in,out] interp Interpreter used for lookup, conversion, and results.
+ * @param[in] objc Exactly two command words.
+ * @param[in,out] objv Borrowed command words. Tcl may cache parsed representations.
+ * @retval TCL_OK The stored snapshot was freed. The result is empty.
+ * @retval TCL_ERROR Invalid arity, invalid or busy generation handle, or no snapshot was saved.
+ *
+ * Clears the snapshot slot on the owning handle. The active context, sampling
+ * state, options, and telemetry are retained.
+ *
+ * @par Tcl error codes
+ * The command word-count guard uses Tcl_WrongNumArgs and {TCL WRONGARGS}.
+ * Binding checks that set only a diagnostic message assign no structured error code of their
+ * own.
+ */
+static int Llama_SnapshotDiscard_Cmd(
+    ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     (void)cd;
-    if (objc != 2) { Tcl_WrongNumArgs(interp, 1, objv, "handle"); return TCL_ERROR; }
+    if (objc != 2) {
+        Tcl_WrongNumArgs(interp, 1, objv, "handle");
+        return TCL_ERROR;
+    }
     LlamaState *state = GetLlamaState(interp, objv[1]);
-    if (!state) return TCL_ERROR;
-    if (!state->snapshot) { Tcl_SetObjResult(interp, Tcl_NewStringObj("No snapshot saved for handle", -1)); return TCL_ERROR; }
+    if (!state)
+        return TCL_ERROR;
+    if (!state->snapshot) {
+        Tcl_SetObjResult(interp, Tcl_NewStringObj("No snapshot saved for handle", -1));
+        return TCL_ERROR;
+    }
     FreeSnapshot(state->snapshot);
     state->snapshot = NULL;
     return TCL_OK;
 }
 
-/* Native state operations use temporary contexts for transactional restore. */
+// ---------- Native-state conversion and temporary contexts ----------
+
+/**
+ * @brief Release an owned native context when a scoped owner resets or leaves scope.
+ * The model and the configured resources must remain live through llama_free.
+ */
 struct NativeContextDeleter {
+    /**
+     * @brief Free the native context with llama_free.
+     * @param[in] context Owned context to consume, or null.
+     */
     void operator()(llama_context *context) const {
-        if (context) llama_free(context);
+        if (context)
+            llama_free(context);
     }
 };
 
+/**
+ * @brief Unique owner of a temporary native context, released when installed.
+ * The model and configured resources must outlive the owned context.
+ */
 typedef std::unique_ptr<llama_context, NativeContextDeleter> NativeContextPtr;
 
+/**
+ * @brief Check the slot range for an opaque native sequence operation.
+ * @param[in] state Borrowed handle and optional sequence position table.
+ * @param[in] id Converted native sequence ID.
+ * @return True for zero through the table length minus one, or only zero
+ *         on a single-sequence handle. Registration is not checked.
+ */
 static bool NativeStateSequenceIdValid(const LlamaState *state, int id) {
-    const int limit = state->sequence_positions
-        ? (int)state->sequence_positions->size() : 1;
+    const int limit = state->sequence_positions ? (int)state->sequence_positions->size() : 1;
     return id >= 0 && id < limit;
 }
 
-static int ParseNativeStateFlags(Tcl_Interp *interp, Tcl_Obj *obj,
-                                 llama_state_seq_flags *flags) {
+/**
+ * @brief Convert a Tcl word to an exposed host sequence-state flag.
+ * @param[in,out] interp Interpreter that receives the diagnostic.
+ * @param[in] obj Borrowed Tcl value naming the flag.
+ * @param[out] flags Writable flags output.
+ * @retval TCL_OK none selects full state. partial_only and its alias swa_only
+ *                select the native partial-memory flag.
+ * @retval TCL_ERROR Unknown or unsupported flag, including on_device.
+ *                   Leaves the output unchanged.
+ */
+static int ParseNativeStateFlags(Tcl_Interp *interp, Tcl_Obj *obj, llama_state_seq_flags *flags) {
     const char *name = Tcl_GetString(obj);
     if (!strcmp(name, "none")) {
         *flags = LLAMA_STATE_SEQ_FLAGS_NONE;
@@ -3038,16 +5387,26 @@ static int ParseNativeStateFlags(Tcl_Interp *interp, Tcl_Obj *obj,
         *flags = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
         return TCL_OK;
     }
-    Tcl_SetObjResult(interp, Tcl_ObjPrintf(
-        "unsupported sequence state flags \"%s\"; use none or partial_only", name));
+    Tcl_SetObjResult(interp,
+        Tcl_ObjPrintf("unsupported sequence state flags \"%s\"; use none or partial_only", name));
     return TCL_ERROR;
 }
 
-static int ParseNativeStateFlagsOption(Tcl_Interp *interp, int objc,
-                                       Tcl_Obj *const objv[], int base,
-                                       llama_state_seq_flags *flags) {
+/**
+ * @brief Read the optional -flags pair on sequence byte operations.
+ * @param[in,out] interp Interpreter used for diagnostics.
+ * @param[in] objc Number of command words.
+ * @param[in] objv Borrowed Tcl argument vector.
+ * @param[in] base Number of words required before the optional pair.
+ * @param[out] flags Output initialized to full state before parsing.
+ * @retval TCL_OK No flags specified, or exactly one valid -flags pair.
+ * @retval TCL_ERROR Incorrect option syntax or unsupported flag.
+ */
+static int ParseNativeStateFlagsOption(
+    Tcl_Interp *interp, int objc, Tcl_Obj *const objv[], int base, llama_state_seq_flags *flags) {
     *flags = LLAMA_STATE_SEQ_FLAGS_NONE;
-    if (objc == base) return TCL_OK;
+    if (objc == base)
+        return TCL_OK;
     if (objc != base + 2 || strcmp(Tcl_GetString(objv[base]), "-flags")) {
         Tcl_SetObjResult(interp, Tcl_NewStringObj("expected ?-flags none|partial_only?", -1));
         return TCL_ERROR;
@@ -3055,14 +5414,31 @@ static int ParseNativeStateFlagsOption(Tcl_Interp *interp, int objc,
     return ParseNativeStateFlags(interp, objv[base + 1], flags);
 }
 
-static int ParseNativeTokens(Tcl_Interp *interp, LlamaState *state,
-                             Tcl_Obj *obj, int capacity,
-                             std::vector<llama_token> *tokens) {
+/**
+ * @brief Append a caller-provided token history to a native file buffer.
+ * @param[in,out] interp Interpreter used for conversions and errors.
+ * @param[in] state Borrowed handle providing the vocabulary.
+ * @param[in,out] obj Borrowed Tcl list, possibly empty.
+ * @param[in] capacity Max token count in this call, in addition to the uint32 limit.
+ * @param[in,out] tokens Caller-owned output vector, initially empty at call sites.
+ * @retval TCL_OK Every token ID was converted and validated.
+ * @retval TCL_ERROR Invalid list, count or ID, or caught allocation failure.
+ *                   A valid prefix may already be appended.
+ * Checks converted token IDs against the vocabulary. The caller supplies
+ * the history corresponding to the state being saved.
+ */
+static int ParseNativeTokens(Tcl_Interp *interp,
+    LlamaState *state,
+    Tcl_Obj *obj,
+    int capacity,
+    std::vector<llama_token> *tokens) {
     int count = 0;
     Tcl_Obj **items = NULL;
-    if (Tcl_ListObjGetElements(interp, obj, &count, &items) != TCL_OK) return TCL_ERROR;
+    if (Tcl_ListObjGetElements(interp, obj, &count, &items) != TCL_OK)
+        return TCL_ERROR;
     if (count > capacity || (uint64_t)count > UINT32_MAX) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("token list exceeds native session capacity", -1));
+        Tcl_SetObjResult(
+            interp, Tcl_NewStringObj("token list exceeds native session capacity", -1));
         return TCL_ERROR;
     }
     try {
@@ -3070,10 +5446,11 @@ static int ParseNativeTokens(Tcl_Interp *interp, LlamaState *state,
         const int vocabulary = llama_vocab_n_tokens(state->vocab);
         for (int i = 0; i < count; ++i) {
             int id;
-            if (Tcl_GetIntFromObj(interp, items[i], &id) != TCL_OK) return TCL_ERROR;
+            if (Tcl_GetIntFromObj(interp, items[i], &id) != TCL_OK)
+                return TCL_ERROR;
             if (id < 0 || id >= vocabulary) {
-                Tcl_SetObjResult(interp, Tcl_ObjPrintf(
-                    "token ID at index %d is outside the model vocabulary", i));
+                Tcl_SetObjResult(interp,
+                    Tcl_ObjPrintf("token ID at index %d is outside the model vocabulary", i));
                 return TCL_ERROR;
             }
             tokens->push_back((llama_token)id);
@@ -3085,17 +5462,32 @@ static int ParseNativeTokens(Tcl_Interp *interp, LlamaState *state,
     return TCL_OK;
 }
 
-static bool NativeTokensValid(LlamaState *state,
-                              const std::vector<llama_token> &tokens) {
+/**
+ * @brief Validate token IDs returned by a native file load.
+ * @param[in] state Borrowed handle providing the destination vocabulary.
+ * @param[in] tokens Borrowed native token list.
+ * @return True if all IDs are in the destination vocabulary, including an empty list.
+ */
+static bool NativeTokensValid(LlamaState *state, const std::vector<llama_token> &tokens) {
     const int vocabulary = llama_vocab_n_tokens(state->vocab);
     for (llama_token token : tokens) {
-        if (token < 0 || token >= vocabulary) return false;
+        if (token < 0 || token >= vocabulary)
+            return false;
     }
     return true;
 }
 
-static int CheckNativeStatePath(Tcl_Interp *interp, Tcl_Obj *obj,
-                                const char **path) {
+/**
+ * @brief Obtain a nonempty native path argument for a synchronous save or load.
+ * @param[in,out] interp Interpreter that receives the diagnostic.
+ * @param[in] obj Borrowed Tcl path argument.
+ * @param[out] path Pointer into the Tcl object's string representation.
+ * @retval TCL_OK The C string starts with a nonzero byte.
+ * @retval TCL_ERROR The string is empty.
+ * Keep obj alive until the native call returns. The accessor leaves path
+ * interpretation to the engine and performs no Tcl filesystem translation.
+ */
+static int CheckNativeStatePath(Tcl_Interp *interp, Tcl_Obj *obj, const char **path) {
     *path = Tcl_GetString(obj);
     if (!(*path)[0]) {
         Tcl_SetObjResult(interp, Tcl_NewStringObj("session path must not be empty", -1));
@@ -3104,29 +5496,58 @@ static int CheckNativeStatePath(Tcl_Interp *interp, Tcl_Obj *obj,
     return TCL_OK;
 }
 
-static int SetNativeBytesResult(Tcl_Interp *interp,
-                                const std::vector<uint8_t> &bytes) {
+/**
+ * @brief Publish a copy of native bytes as a Tcl byte array.
+ * @param[in,out] interp Interpreter that owns the command result.
+ * @param[in] bytes Borrowed byte vector, including zero and non-UTF-8 bytes.
+ * @retval TCL_OK The returned byte array owns a copy, including an empty array.
+ * @retval TCL_ERROR Its length exceeds the Tcl 8.6 signed int limit.
+ */
+static int SetNativeBytesResult(Tcl_Interp *interp, const std::vector<uint8_t> &bytes) {
     if (bytes.size() > (size_t)std::numeric_limits<int>::max()) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj(
-            "native state exceeds Tcl 8.6 byte-array length", -1));
+        Tcl_SetObjResult(
+            interp, Tcl_NewStringObj("native state exceeds Tcl 8.6 byte-array length", -1));
         return TCL_ERROR;
     }
-    Tcl_SetObjResult(interp, Tcl_NewByteArrayObj(
-        bytes.empty() ? NULL : bytes.data(), (int)bytes.size()));
+    Tcl_SetObjResult(
+        interp, Tcl_NewByteArrayObj(bytes.empty() ? NULL : bytes.data(), (int)bytes.size()));
     return TCL_OK;
 }
 
+/**
+ * @brief Create a scoped replacement context with the current configuration.
+ * @param[in] state Borrowed handle supplying the model and context controls.
+ * @return Owned new context, or an empty owner on construction failure.
+ * The model and configured resources continue to be retained by the handle.
+ */
 static NativeContextPtr NewNativeContext(LlamaState *state) {
     return NativeContextPtr(CreateConfiguredContext(state));
 }
 
+/**
+ * @brief Copy the active native state into a scoped replacement context.
+ * @param[in] state Borrowed handle under its operation guard.
+ * @return An owned context on success, or empty on an unusable size,
+ *         incomplete serialization or restore, creation failure, or bad_alloc.
+ * The temporary byte buffer is limited to INT_MAX bytes. Its sole purpose is
+ * the native memory transfer, without copying binding positions, sampler
+ * state, or native output logits. The active context remains installed.
+ *
+ * @par Processing flow
+ * - P1. Serialize the active native state within the temporary byte limit.
+ * - P2. Create a configured context and require complete restoration.
+ */
 static NativeContextPtr CloneNativeContext(LlamaState *state) {
+    // --- P1. Serialize the active native state within the temporary byte limit
     try {
         const size_t size = llama_state_get_size(state->ctx);
-        if (!size || size > (size_t)std::numeric_limits<int>::max()) return NativeContextPtr();
+        if (!size || size > (size_t)std::numeric_limits<int>::max())
+            return NativeContextPtr();
         std::vector<uint8_t> bytes(size);
         const size_t written = llama_state_get_data(state->ctx, bytes.data(), bytes.size());
-        if (written != size) return NativeContextPtr();
+        if (written != size)
+            return NativeContextPtr();
+        // --- P2. Create a configured context and require complete restoration
         NativeContextPtr context = NewNativeContext(state);
         if (!context || llama_state_set_data(context.get(), bytes.data(), bytes.size()) != size) {
             return NativeContextPtr();
@@ -3137,11 +5558,26 @@ static NativeContextPtr CloneNativeContext(LlamaState *state) {
     }
 }
 
+/**
+ * @brief Transfer a prepared whole-context native restore to the handle.
+ * @param[in,out] state Live handle under its operation guard.
+ * @param[in,out] replacement Scoped owner emptied by the transfer.
+ * @param[in] synchronized True when continuation position and sampler were prepared.
+ *                          Defaults to false.
+ * @param[in] next_position Position in tokens when synchronized, default zero.
+ * @param[in] fresh_sampler Owned sampler consumed on the synchronized path.
+ *                          Defaults to null and is unused otherwise.
+ * @pre A successful native load prepared the replacement. A synchronized
+ *      caller has a fresh sampler ready to install.
+ * Frees the old context, clears pending KV and telemetry, and sets the
+ * native-only flag from synchronized. Only synchronized replacement
+ * changes the main position and sampler. Snapshot and options are retained.
+ */
 static void ReplaceContextWithNativeState(LlamaState *state,
-                                          NativeContextPtr *replacement,
-                                          bool synchronized = false,
-                                          int next_position = 0,
-                                          llama_sampler *fresh_sampler = NULL) {
+    NativeContextPtr *replacement,
+    bool synchronized = false,
+    int next_position = 0,
+    llama_sampler *fresh_sampler = NULL) {
     llama_context *old_context = state->ctx;
     state->ctx = replacement->release();
     state->native_state_only = !synchronized;
@@ -3152,53 +5588,109 @@ static void ReplaceContextWithNativeState(LlamaState *state,
         llama_sampler *old_sampler = state->sampler;
         state->sampler = fresh_sampler;
         state->n_past = next_position;
-        if (old_sampler) llama_sampler_free(old_sampler);
+        if (old_sampler)
+            llama_sampler_free(old_sampler);
     }
     llama_free(old_context);
 }
 
-static int Llama_State_Size_Cmd(ClientData cd, Tcl_Interp *interp,
-                                int objc, Tcl_Obj *const objv[]) {
+
+// ---------- Whole-context bytes and native session files ----------
+
+/**
+ * @brief Query native save size through llama::state_size handle.
+ * @param[in] cd Unused Tcl client data.
+ * @param[in,out] interp Interpreter used for lookup, conversion, and results.
+ * @param[in] objc Exactly two command words.
+ * @param[in,out] objv Borrowed command words. Tcl may cache parsed representations.
+ * @retval TCL_OK A positive Tcl wide integer byte count for saving.
+ * @retval TCL_ERROR Invalid arity or handle, pending KV edit, zero size, or an unrepresentable
+ *     size.
+ *
+ * Reads native state under the operation guard. The pinned serializer counts
+ * model architecture metadata and native memory. This size describes a
+ * save of the current state. Restore takes the size of its input buffer.
+ *
+ * @par Tcl error codes
+ * The command word-count guard uses Tcl_WrongNumArgs and {TCL WRONGARGS}.
+ * Binding checks that set only a diagnostic message assign no structured error code of their
+ * own.
+ */
+static int Llama_State_Size_Cmd(
+    ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     (void)cd;
-    if (objc != 2) { Tcl_WrongNumArgs(interp, 1, objv, "handle"); return TCL_ERROR; }
+    if (objc != 2) {
+        Tcl_WrongNumArgs(interp, 1, objv, "handle");
+        return TCL_ERROR;
+    }
     LlamaState *state = GetLlamaState(interp, objv[1]);
-    if (!state) return TCL_ERROR;
+    if (!state)
+        return TCL_ERROR;
     if (state->sequence_fork_pending) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("Cannot query native state while a fork copy is pending", -1));
+        Tcl_SetObjResult(
+            interp, Tcl_NewStringObj("Cannot query native state while a fork copy is pending", -1));
         return TCL_ERROR;
     }
     LlamaOperation operation(state);
     const size_t size = llama_state_get_size(state->ctx);
     if (!size || size > (size_t)std::numeric_limits<Tcl_WideInt>::max()) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("Could not represent native context state size", -1));
+        Tcl_SetObjResult(
+            interp, Tcl_NewStringObj("Could not represent native context state size", -1));
         return TCL_ERROR;
     }
     Tcl_SetObjResult(interp, Tcl_NewWideIntObj((Tcl_WideInt)size));
     return TCL_OK;
 }
 
-static int Llama_State_Get_Cmd(ClientData cd, Tcl_Interp *interp,
-                               int objc, Tcl_Obj *const objv[]) {
+/**
+ * @brief Export native bytes through llama::state_get handle.
+ * @param[in] cd Unused Tcl client data.
+ * @param[in,out] interp Interpreter used for lookup, conversion, and results.
+ * @param[in] objc Exactly two command words.
+ * @param[in,out] objv Borrowed command words. Tcl may cache parsed representations.
+ * @retval TCL_OK A Tcl byte array containing the complete native save.
+ * @retval TCL_ERROR Invalid arity or handle, pending KV edit, unusable size, allocation
+ *     failure, or short serialization.
+ *
+ * Requires an idle generation context. Native-only state remains eligible.
+ * The size must be nonzero and fit the Tcl 8.6 int-length limit.
+ * A temporary vector owns the bytes until copied into Tcl. The pinned
+ * save carries architecture metadata and native memory, without the
+ * binding registry, sampler state, or context output logits.
+ *
+ * @par Tcl error codes
+ * The command word-count guard uses Tcl_WrongNumArgs and {TCL WRONGARGS}.
+ * Binding checks that set only a diagnostic message assign no structured error code of their
+ * own.
+ */
+static int Llama_State_Get_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     (void)cd;
-    if (objc != 2) { Tcl_WrongNumArgs(interp, 1, objv, "handle"); return TCL_ERROR; }
+    if (objc != 2) {
+        Tcl_WrongNumArgs(interp, 1, objv, "handle");
+        return TCL_ERROR;
+    }
     LlamaState *state = GetLlamaState(interp, objv[1]);
-    if (!state) return TCL_ERROR;
+    if (!state)
+        return TCL_ERROR;
     if (state->sequence_fork_pending) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("Cannot read native state while a fork copy is pending", -1));
+        Tcl_SetObjResult(
+            interp, Tcl_NewStringObj("Cannot read native state while a fork copy is pending", -1));
         return TCL_ERROR;
     }
     LlamaOperation operation(state);
     try {
         const size_t size = llama_state_get_size(state->ctx);
         if (!size || size > (size_t)std::numeric_limits<int>::max()) {
-            Tcl_SetObjResult(interp, Tcl_NewStringObj(
-                "native context state is empty or exceeds Tcl 8.6 byte-array capacity", -1));
+            Tcl_SetObjResult(interp,
+                Tcl_NewStringObj(
+                    "native context state is empty or exceeds Tcl 8.6 byte-array capacity", -1));
             return TCL_ERROR;
         }
         std::vector<uint8_t> bytes(size);
         const size_t written = llama_state_get_data(state->ctx, bytes.data(), bytes.size());
         if (written != size) {
-            Tcl_SetObjResult(interp, Tcl_NewStringObj("llama.cpp returned an unexpected context-state size", -1));
+            Tcl_SetObjResult(interp,
+                Tcl_NewStringObj("llama.cpp returned an unexpected context-state size", -1));
             return TCL_ERROR;
         }
         return SetNativeBytesResult(interp, bytes);
@@ -3208,33 +5700,72 @@ static int Llama_State_Get_Cmd(ClientData cd, Tcl_Interp *interp,
     }
 }
 
-static int Llama_State_Set_Cmd(ClientData cd, Tcl_Interp *interp,
-                               int objc, Tcl_Obj *const objv[]) {
+/**
+ * @brief Import native bytes through llama::state_set handle byteArray.
+ * @param[in] cd Unused Tcl client data.
+ * @param[in,out] interp Interpreter used for lookup, conversion, and results.
+ * @param[in] objc Exactly three command words.
+ * @param[in,out] objv Borrowed command words. Tcl may cache parsed representations.
+ * @retval TCL_OK The consumed byte count as a Tcl wide integer.
+ * @retval TCL_ERROR Invalid arity or handle, empty input, failed preparation, or rejected or
+ *     incomplete native read.
+ *
+ * Borrows a nonempty Tcl byte array and loads it into a fresh configured
+ * context. Compatibility is limited to native checks, including the
+ * architecture and native memory layout. Matching geometry does not
+ * establish model weight identity. A successful load can replace a
+ * handle with pending KV work. Snapshot and persistent settings are kept.
+ *
+ * A fresh sampler is prepared only for an eligible single sequence with
+ * usable native bounds. Other successful imports enter native-only mode.
+ * New prompt input is needed for binding inference from a reconciled
+ * position. Checked failures before installation preserve active state.
+ *
+ * @par Tcl error codes
+ * The command word-count guard uses Tcl_WrongNumArgs and {TCL WRONGARGS}.
+ * Binding checks that set only a diagnostic message assign no structured error code of their
+ * own.
+ *
+ * @par Processing flow
+ * - P1. Obtain the nonempty borrowed byte array.
+ * - P2. Load a configured temporary context and require exact consumption.
+ * - P3. Check continuation bounds and construct a fresh sampler when eligible.
+ * - P4. Transfer the restored context and report bytes read.
+ */
+static int Llama_State_Set_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     (void)cd;
-    if (objc != 3) { Tcl_WrongNumArgs(interp, 1, objv, "handle byteArray"); return TCL_ERROR; }
+    if (objc != 3) {
+        Tcl_WrongNumArgs(interp, 1, objv, "handle byteArray");
+        return TCL_ERROR;
+    }
     LlamaState *state = GetLlamaState(interp, objv[1]);
-    if (!state) return TCL_ERROR;
+    if (!state)
+        return TCL_ERROR;
+    // --- P1. Obtain the nonempty borrowed byte array
     int byte_count = 0;
     unsigned char *source = Tcl_GetByteArrayFromObj(objv[2], &byte_count);
     if (byte_count <= 0) {
         Tcl_SetObjResult(interp, Tcl_NewStringObj("native context state must not be empty", -1));
         return TCL_ERROR;
     }
+    // --- P2. Load a configured temporary context and require exact consumption
     LlamaOperation operation(state);
     NativeContextPtr context = NewNativeContext(state);
     if (!context) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("Failed to create temporary context for native state restore", -1));
+        Tcl_SetObjResult(interp,
+            Tcl_NewStringObj("Failed to create temporary context for native state restore", -1));
         return TCL_ERROR;
     }
     const size_t read = llama_state_set_data(context.get(), source, (size_t)byte_count);
     if (read != (size_t)byte_count) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("llama.cpp rejected or incompletely read native context state", -1));
+        Tcl_SetObjResult(interp,
+            Tcl_NewStringObj("llama.cpp rejected or incompletely read native context state", -1));
         return TCL_ERROR;
     }
+    // --- P3. Check continuation bounds and construct a fresh sampler when eligible
     int next_position = 0;
-    const bool can_continue = !state->sequence_positions &&
-        llama_n_seq_max(context.get()) == 1 &&
-        NativeContinuationPosition(state, context.get(), 0, &next_position);
+    const bool can_continue = !state->sequence_positions && llama_n_seq_max(context.get()) == 1 &&
+                              NativeContinuationPosition(state, context.get(), 0, &next_position);
     llama_sampler *fresh_sampler = NULL;
     if (can_continue) {
         try {
@@ -3244,75 +5775,161 @@ static int Llama_State_Set_Cmd(ClientData cd, Tcl_Interp *interp,
             return TCL_ERROR;
         }
         if (!fresh_sampler) {
-            Tcl_SetObjResult(interp, Tcl_NewStringObj("Could not initialize a fresh sampler for native state continuation", -1));
+            Tcl_SetObjResult(interp,
+                Tcl_NewStringObj(
+                    "Could not initialize a fresh sampler for native state continuation", -1));
             return TCL_ERROR;
         }
     }
+    // --- P4. Transfer the restored context and report bytes read
     ReplaceContextWithNativeState(state, &context, can_continue, next_position, fresh_sampler);
     Tcl_SetObjResult(interp, Tcl_NewWideIntObj((Tcl_WideInt)read));
     return TCL_OK;
 }
 
-static int Llama_State_Save_File_Cmd(ClientData cd, Tcl_Interp *interp,
-                                     int objc, Tcl_Obj *const objv[]) {
+/**
+ * @brief Write a native session through llama::state_save_file handle path tokens.
+ * @param[in] cd Unused Tcl client data.
+ * @param[in,out] interp Interpreter used for lookup, conversion, and results.
+ * @param[in] objc Exactly four command words.
+ * @param[in,out] objv Borrowed command words. Tcl may cache parsed representations.
+ * @retval TCL_OK The token count supplied for the saved session.
+ * @retval TCL_ERROR Invalid arity or handle, pending KV edit, invalid path or tokens, or a
+ *     native save failure.
+ *
+ * Takes a nonempty native path and a token list limited by the binding's
+ * configured n_ctx. The list is caller-supplied history and can be empty.
+ * The pinned writer opens the path for direct write and truncation. This
+ * file operation is not atomic. The save contains native context state and
+ * the supplied IDs, without binding sampler or registry state. The live
+ * inference state is unchanged by the save.
+ *
+ * @par Allocation failure
+ * If allocating the token vector in ParseNativeTokens fails, that helper catches std::bad_alloc,
+ * sets "Memory allocation failed", and returns TCL_ERROR. The command propagates the error
+ * before calling the native file writer.
+ *
+ * @par Tcl error codes
+ * The command word-count guard uses Tcl_WrongNumArgs and {TCL WRONGARGS}.
+ * ParseNativeTokens propagates Tcl list and integer conversion errors before the native save. A
+ * conversion failure retains the error code supplied by Tcl, if set. Tcl error codes on these
+ * paths include {TCL VALUE INTEGER} for a noninteger passed to Tcl_GetIntFromObj; {TCL VALUE
+ * LIST BRACE} for an unmatched opening brace in list input.
+ * Binding checks that set only a diagnostic message assign no structured error code of their
+ * own.
+ */
+static int Llama_State_Save_File_Cmd(
+    ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     (void)cd;
-    if (objc != 4) { Tcl_WrongNumArgs(interp, 1, objv, "handle path tokens"); return TCL_ERROR; }
+    if (objc != 4) {
+        Tcl_WrongNumArgs(interp, 1, objv, "handle path tokens");
+        return TCL_ERROR;
+    }
     LlamaState *state = GetLlamaState(interp, objv[1]);
-    if (!state) return TCL_ERROR;
+    if (!state)
+        return TCL_ERROR;
     if (state->sequence_fork_pending) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("Cannot save native state while a fork copy is pending", -1));
+        Tcl_SetObjResult(
+            interp, Tcl_NewStringObj("Cannot save native state while a fork copy is pending", -1));
         return TCL_ERROR;
     }
     const char *path;
-    if (CheckNativeStatePath(interp, objv[2], &path) != TCL_OK) return TCL_ERROR;
+    if (CheckNativeStatePath(interp, objv[2], &path) != TCL_OK)
+        return TCL_ERROR;
     std::vector<llama_token> tokens;
-    if (ParseNativeTokens(interp, state, objv[3], state->n_ctx, &tokens) != TCL_OK) return TCL_ERROR;
+    if (ParseNativeTokens(interp, state, objv[3], state->n_ctx, &tokens) != TCL_OK)
+        return TCL_ERROR;
     LlamaOperation operation(state);
-    const bool saved = llama_state_save_file(state->ctx, path,
-        tokens.empty() ? NULL : tokens.data(), tokens.size());
+    const bool saved = llama_state_save_file(
+        state->ctx, path, tokens.empty() ? NULL : tokens.data(), tokens.size());
     if (!saved) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("llama.cpp failed to save native session file", -1));
+        Tcl_SetObjResult(
+            interp, Tcl_NewStringObj("llama.cpp failed to save native session file", -1));
         return TCL_ERROR;
     }
     Tcl_SetObjResult(interp, Tcl_NewWideIntObj((Tcl_WideInt)tokens.size()));
     return TCL_OK;
 }
 
-static int Llama_State_Load_File_Cmd(ClientData cd, Tcl_Interp *interp,
-                                     int objc, Tcl_Obj *const objv[]) {
+/**
+ * @brief Load a native session through llama::state_load_file handle path.
+ * @param[in] cd Unused Tcl client data.
+ * @param[in,out] interp Interpreter used for lookup, conversion, and results.
+ * @param[in] objc Exactly three command words.
+ * @param[in,out] objv Borrowed command words. Tcl may cache parsed representations.
+ * @retval TCL_OK A Tcl dictionary with tokens and token_count.
+ * @retval TCL_ERROR Invalid arity, handle or path, temporary context or allocation failure,
+ *     native load failure, or invalid capacity, tokens or sampler preparation.
+ *
+ * Uses a fresh configured context. The pinned loader checks the native
+ * session header and consumes the complete file on success. Token capacity
+ * is the binding's configured n_ctx. Native layout compatibility does
+ * not establish model identity.
+ *
+ * Single-sequence continuation additionally requires the token count to
+ * match the next position inferred from native bounds. This prepares a
+ * new sampler, without replaying the saved token list into it. Otherwise
+ * a successful restore is native-only. The prior active context survives
+ * checked preparation failures. A saved binding snapshot is retained.
+ *
+ * @par Tcl error codes
+ * The command word-count guard uses Tcl_WrongNumArgs and {TCL WRONGARGS}.
+ * Binding checks that set only a diagnostic message assign no structured error code of their
+ * own.
+ *
+ * @par Processing flow
+ * - P1. Create a configured temporary context.
+ * - P2. Load the file and validate returned token count and IDs.
+ * - P3. Check continuation bounds and prepare a sampler if eligible.
+ * - P4. Complete the token result and install the prepared context.
+ */
+static int Llama_State_Load_File_Cmd(
+    ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     (void)cd;
-    if (objc != 3) { Tcl_WrongNumArgs(interp, 1, objv, "handle path"); return TCL_ERROR; }
+    if (objc != 3) {
+        Tcl_WrongNumArgs(interp, 1, objv, "handle path");
+        return TCL_ERROR;
+    }
     LlamaState *state = GetLlamaState(interp, objv[1]);
-    if (!state) return TCL_ERROR;
+    if (!state)
+        return TCL_ERROR;
     const char *path;
-    if (CheckNativeStatePath(interp, objv[2], &path) != TCL_OK) return TCL_ERROR;
+    if (CheckNativeStatePath(interp, objv[2], &path) != TCL_OK)
+        return TCL_ERROR;
+    // --- P1. Create a configured temporary context
     LlamaOperation operation(state);
     NativeContextPtr context = NewNativeContext(state);
     if (!context) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("Failed to create temporary context for native session load", -1));
+        Tcl_SetObjResult(interp,
+            Tcl_NewStringObj("Failed to create temporary context for native session load", -1));
         return TCL_ERROR;
     }
     try {
+        // --- P2. Load the file and validate returned token count and IDs
         std::vector<llama_token> tokens((size_t)state->n_ctx);
         size_t count = 0;
         if (!llama_state_load_file(context.get(), path, tokens.data(), tokens.size(), &count)) {
-            Tcl_SetObjResult(interp, Tcl_NewStringObj("llama.cpp failed to load native session file", -1));
+            Tcl_SetObjResult(
+                interp, Tcl_NewStringObj("llama.cpp failed to load native session file", -1));
             return TCL_ERROR;
         }
         if (count > tokens.size()) {
-            Tcl_SetObjResult(interp, Tcl_NewStringObj("llama.cpp returned an invalid session token count", -1));
+            Tcl_SetObjResult(
+                interp, Tcl_NewStringObj("llama.cpp returned an invalid session token count", -1));
             return TCL_ERROR;
         }
         tokens.resize(count);
         if (!NativeTokensValid(state, tokens)) {
-            Tcl_SetObjResult(interp, Tcl_NewStringObj("native session file contains token IDs outside this model vocabulary", -1));
+            Tcl_SetObjResult(interp,
+                Tcl_NewStringObj(
+                    "native session file contains token IDs outside this model vocabulary", -1));
             return TCL_ERROR;
         }
+        // --- P3. Check continuation bounds and prepare a sampler if eligible
         int next_position = 0;
-        bool can_continue = !state->sequence_positions &&
-            llama_n_seq_max(context.get()) == 1 &&
-            NativeContinuationPosition(state, context.get(), 0, &next_position) &&
-            next_position == (int)count;
+        bool can_continue = !state->sequence_positions && llama_n_seq_max(context.get()) == 1 &&
+                            NativeContinuationPosition(state, context.get(), 0, &next_position) &&
+                            next_position == (int)count;
         llama_sampler *fresh_sampler = NULL;
         if (can_continue) {
             try {
@@ -3322,15 +5939,23 @@ static int Llama_State_Load_File_Cmd(ClientData cd, Tcl_Interp *interp,
                 return TCL_ERROR;
             }
             if (!fresh_sampler) {
-                Tcl_SetObjResult(interp, Tcl_NewStringObj("Could not initialize a fresh sampler for native session continuation", -1));
+                Tcl_SetObjResult(interp,
+                    Tcl_NewStringObj(
+                        "Could not initialize a fresh sampler for native session continuation",
+                        -1));
                 return TCL_ERROR;
             }
         }
         Tcl_Obj *result = Tcl_NewDictObj();
         Tcl_Obj *token_list = Tcl_NewListObj(0, NULL);
-        for (llama_token token : tokens) Tcl_ListObjAppendElement(interp, token_list, Tcl_NewIntObj(token));
+        for (llama_token token : tokens)
+            Tcl_ListObjAppendElement(interp, token_list, Tcl_NewIntObj(token));
+        // --- P4. Complete the token result and install the prepared context
         Tcl_DictObjPut(interp, result, Tcl_NewStringObj("tokens", -1), token_list);
-        Tcl_DictObjPut(interp, result, Tcl_NewStringObj("token_count", -1), Tcl_NewWideIntObj((Tcl_WideInt)count));
+        Tcl_DictObjPut(interp,
+            result,
+            Tcl_NewStringObj("token_count", -1),
+            Tcl_NewWideIntObj((Tcl_WideInt)count));
         ReplaceContextWithNativeState(state, &context, can_continue, next_position, fresh_sampler);
         Tcl_SetObjResult(interp, result);
         return TCL_OK;
@@ -3340,44 +5965,135 @@ static int Llama_State_Load_File_Cmd(ClientData cd, Tcl_Interp *interp,
     }
 }
 
-static int Llama_State_Seq_Size_Cmd(ClientData cd, Tcl_Interp *interp,
-                                    int objc, Tcl_Obj *const objv[]) {
+
+// ---------- Per-sequence bytes and native session files ----------
+
+/**
+ * @brief Query a native save size through llama::state_seq_size handle sequenceId ?-flags value?.
+ * @param[in] cd Unused Tcl client data.
+ * @param[in,out] interp Interpreter used for lookup, conversion, and results.
+ * @param[in] objc Three words, or five with flags.
+ * @param[in,out] objv Borrowed command words. Tcl may cache parsed representations.
+ * @retval TCL_OK A positive Tcl wide integer byte count.
+ * @retval TCL_ERROR Invalid arity, handle, ID, flags, pending KV edit, or unusable native
+ *     count.
+ *
+ * Accepts slot IDs regardless of binding registration. none is the default.
+ * partial_only and swa_only select the same native partial-memory flag.
+ * The save-size query includes the native byte format header, even for a
+ * sequence with no populated positions. The result is not a token count.
+ *
+ * @par Tcl error codes
+ * The command word-count guard uses Tcl_WrongNumArgs and {TCL WRONGARGS}.
+ * Tcl converts the sequence ID before the slot and flags checks. A conversion failure retains
+ * the error code supplied by Tcl, if set. Tcl error codes on these paths include {TCL VALUE
+ * INTEGER} for a noninteger passed to Tcl_GetIntFromObj.
+ * Binding checks that set only a diagnostic message assign no structured error code of their
+ * own.
+ */
+static int Llama_State_Seq_Size_Cmd(
+    ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     (void)cd;
-    if (objc != 3 && objc != 5) { Tcl_WrongNumArgs(interp, 1, objv, "handle sequenceId ?-flags none|partial_only?"); return TCL_ERROR; }
+    if (objc != 3 && objc != 5) {
+        Tcl_WrongNumArgs(interp, 1, objv, "handle sequenceId ?-flags none|partial_only?");
+        return TCL_ERROR;
+    }
     LlamaState *state = GetLlamaState(interp, objv[1]);
-    if (!state) return TCL_ERROR;
+    if (!state)
+        return TCL_ERROR;
     int id;
-    if (Tcl_GetIntFromObj(interp, objv[2], &id) != TCL_OK) return TCL_ERROR;
-    if (!NativeStateSequenceIdValid(state, id)) { Tcl_SetObjResult(interp, Tcl_NewStringObj("sequence ID is outside this context's n_seq_max", -1)); return TCL_ERROR; }
-    if (state->sequence_fork_pending) { Tcl_SetObjResult(interp, Tcl_NewStringObj("Cannot query sequence state while a fork copy is pending", -1)); return TCL_ERROR; }
+    if (Tcl_GetIntFromObj(interp, objv[2], &id) != TCL_OK)
+        return TCL_ERROR;
+    if (!NativeStateSequenceIdValid(state, id)) {
+        Tcl_SetObjResult(
+            interp, Tcl_NewStringObj("sequence ID is outside this context's n_seq_max", -1));
+        return TCL_ERROR;
+    }
+    if (state->sequence_fork_pending) {
+        Tcl_SetObjResult(interp,
+            Tcl_NewStringObj("Cannot query sequence state while a fork copy is pending", -1));
+        return TCL_ERROR;
+    }
     llama_state_seq_flags flags;
-    if (ParseNativeStateFlagsOption(interp, objc, objv, 3, &flags) != TCL_OK) return TCL_ERROR;
+    if (ParseNativeStateFlagsOption(interp, objc, objv, 3, &flags) != TCL_OK)
+        return TCL_ERROR;
     LlamaOperation operation(state);
     const size_t size = llama_state_seq_get_size_ext(state->ctx, (llama_seq_id)id, flags);
-    if (!size || size > (size_t)std::numeric_limits<Tcl_WideInt>::max()) { Tcl_SetObjResult(interp, Tcl_NewStringObj("Could not determine native sequence state size", -1)); return TCL_ERROR; }
+    if (!size || size > (size_t)std::numeric_limits<Tcl_WideInt>::max()) {
+        Tcl_SetObjResult(
+            interp, Tcl_NewStringObj("Could not determine native sequence state size", -1));
+        return TCL_ERROR;
+    }
     Tcl_SetObjResult(interp, Tcl_NewWideIntObj((Tcl_WideInt)size));
     return TCL_OK;
 }
 
-static int Llama_State_Seq_Get_Cmd(ClientData cd, Tcl_Interp *interp,
-                                   int objc, Tcl_Obj *const objv[]) {
+/**
+ * @brief Export native bytes through llama::state_seq_get handle sequenceId ?-flags value?.
+ * @param[in] cd Unused Tcl client data.
+ * @param[in,out] interp Interpreter used for lookup, conversion, and results.
+ * @param[in] objc Three words, or five with flags.
+ * @param[in,out] objv Borrowed command words. Tcl may cache parsed representations.
+ * @retval TCL_OK A Tcl byte array for the native sequence state.
+ * @retval TCL_ERROR Invalid arity, handle, ID, flags, pending KV edit, or checked export
+ *     failure.
+ *
+ * Accepts an unregistered slot. Flags match state_seq_size.
+ * The pinned byte format contains a header and source sequence ID with the
+ * selected memory. Its length must be positive and fit the Tcl int limit.
+ * Tcl copies the exact bytes. Binding options, sampler history and cached
+ * logits are outside this format.
+ *
+ * @par Tcl error codes
+ * The command word-count guard uses Tcl_WrongNumArgs and {TCL WRONGARGS}.
+ * Tcl converts the sequence ID before the slot and flags checks. A conversion failure retains
+ * the error code supplied by Tcl, if set. Tcl error codes on these paths include {TCL VALUE
+ * INTEGER} for a noninteger passed to Tcl_GetIntFromObj.
+ * Binding checks that set only a diagnostic message assign no structured error code of their
+ * own.
+ */
+static int Llama_State_Seq_Get_Cmd(
+    ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     (void)cd;
-    if (objc != 3 && objc != 5) { Tcl_WrongNumArgs(interp, 1, objv, "handle sequenceId ?-flags none|partial_only?"); return TCL_ERROR; }
+    if (objc != 3 && objc != 5) {
+        Tcl_WrongNumArgs(interp, 1, objv, "handle sequenceId ?-flags none|partial_only?");
+        return TCL_ERROR;
+    }
     LlamaState *state = GetLlamaState(interp, objv[1]);
-    if (!state) return TCL_ERROR;
+    if (!state)
+        return TCL_ERROR;
     int id;
-    if (Tcl_GetIntFromObj(interp, objv[2], &id) != TCL_OK) return TCL_ERROR;
-    if (!NativeStateSequenceIdValid(state, id)) { Tcl_SetObjResult(interp, Tcl_NewStringObj("sequence ID is outside this context's n_seq_max", -1)); return TCL_ERROR; }
-    if (state->sequence_fork_pending) { Tcl_SetObjResult(interp, Tcl_NewStringObj("Cannot read sequence state while a fork copy is pending", -1)); return TCL_ERROR; }
+    if (Tcl_GetIntFromObj(interp, objv[2], &id) != TCL_OK)
+        return TCL_ERROR;
+    if (!NativeStateSequenceIdValid(state, id)) {
+        Tcl_SetObjResult(
+            interp, Tcl_NewStringObj("sequence ID is outside this context's n_seq_max", -1));
+        return TCL_ERROR;
+    }
+    if (state->sequence_fork_pending) {
+        Tcl_SetObjResult(interp,
+            Tcl_NewStringObj("Cannot read sequence state while a fork copy is pending", -1));
+        return TCL_ERROR;
+    }
     llama_state_seq_flags flags;
-    if (ParseNativeStateFlagsOption(interp, objc, objv, 3, &flags) != TCL_OK) return TCL_ERROR;
+    if (ParseNativeStateFlagsOption(interp, objc, objv, 3, &flags) != TCL_OK)
+        return TCL_ERROR;
     LlamaOperation operation(state);
     try {
         const size_t size = llama_state_seq_get_size_ext(state->ctx, (llama_seq_id)id, flags);
-        if (!size || size > (size_t)std::numeric_limits<int>::max()) { Tcl_SetObjResult(interp, Tcl_NewStringObj("native sequence state exceeds Tcl 8.6 byte-array capacity", -1)); return TCL_ERROR; }
+        if (!size || size > (size_t)std::numeric_limits<int>::max()) {
+            Tcl_SetObjResult(interp,
+                Tcl_NewStringObj("native sequence state exceeds Tcl 8.6 byte-array capacity", -1));
+            return TCL_ERROR;
+        }
         std::vector<uint8_t> bytes(size);
-        const size_t written = llama_state_seq_get_data_ext(state->ctx, bytes.data(), bytes.size(), (llama_seq_id)id, flags);
-        if (written != size) { Tcl_SetObjResult(interp, Tcl_NewStringObj("llama.cpp returned an unexpected sequence-state size", -1)); return TCL_ERROR; }
+        const size_t written = llama_state_seq_get_data_ext(
+            state->ctx, bytes.data(), bytes.size(), (llama_seq_id)id, flags);
+        if (written != size) {
+            Tcl_SetObjResult(interp,
+                Tcl_NewStringObj("llama.cpp returned an unexpected sequence-state size", -1));
+            return TCL_ERROR;
+        }
         return SetNativeBytesResult(interp, bytes);
     } catch (const std::bad_alloc &) {
         Tcl_SetObjResult(interp, Tcl_NewStringObj("Memory allocation failed", -1));
@@ -3385,124 +6101,352 @@ static int Llama_State_Seq_Get_Cmd(ClientData cd, Tcl_Interp *interp,
     }
 }
 
-static int Llama_State_Seq_Set_Cmd(ClientData cd, Tcl_Interp *interp,
-                                   int objc, Tcl_Obj *const objv[]) {
+/**
+ * @brief Import bytes through llama::state_seq_set handle destinationSequenceId byteArray ?-flags
+ *     value?.
+ * @param[in] cd Unused Tcl client data.
+ * @param[in,out] interp Interpreter used for lookup, conversion, and results.
+ * @param[in] objc Four words, or six with flags.
+ * @param[in,out] objv Borrowed command words. Tcl may cache parsed representations.
+ * @retval TCL_OK A Tcl wide integer reporting exactly the input bytes consumed.
+ * @retval TCL_ERROR Invalid arity, handle, destination, bytes, flags, pending KV edit, or
+ *     checked import failure.
+ *
+ * Borrows the nonempty byte array. Clones the active native context before
+ * restoring the specified destination slot, which need not be registered.
+ * The pinned native reader interprets the header and maps state to the
+ * destination ID. Complete byte consumption is required.
+ *
+ * For full, position-compatible state on a previously synchronized handle,
+ * updates the destination metadata, including registering an unregistered
+ * destination when it publishes a position. The applicable sampler is fresh.
+ * Independent sampling needs new prefill to obtain cached logits. Partial
+ * imports or incompatible logical bounds put the result in native-only mode.
+ * The active context is preserved on checked preparation failures.
+ * @throws std::exception A per-sequence option copy in preparation can
+ *                        fail outside the guarded native state call.
+ *
+ * @par Tcl error codes
+ * The command word-count guard uses Tcl_WrongNumArgs and {TCL WRONGARGS}.
+ * Tcl converts the destination ID before the slot and flags checks. Tcl_GetByteArrayFromObj
+ * obtains the input bytes without a conversion error return. A conversion failure retains the
+ * error code supplied by Tcl, if set. Tcl error codes on these paths include {TCL VALUE INTEGER}
+ * for a noninteger passed to Tcl_GetIntFromObj.
+ * Binding checks that set only a diagnostic message assign no structured error code of their
+ * own.
+ *
+ * @par Processing flow
+ * - P1. Validate the destination, flags, binary representation and pending state.
+ * - P2. Apply native bytes to the temporary clone and require exact consumption.
+ * - P3. Prepare destination continuation metadata and samplers if eligible.
+ * - P4. Transfer the context with its destination metadata or native-only status.
+ */
+static int Llama_State_Seq_Set_Cmd(
+    ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     (void)cd;
-    if (objc != 4 && objc != 6) { Tcl_WrongNumArgs(interp, 1, objv, "handle destinationSequenceId byteArray ?-flags none|partial_only?"); return TCL_ERROR; }
-    LlamaState *state = GetLlamaState(interp, objv[1]);
-    if (!state) return TCL_ERROR;
-    int dest;
-    if (Tcl_GetIntFromObj(interp, objv[2], &dest) != TCL_OK) return TCL_ERROR;
-    if (!NativeStateSequenceIdValid(state, dest)) { Tcl_SetObjResult(interp, Tcl_NewStringObj("destination sequence ID is outside this context's n_seq_max", -1)); return TCL_ERROR; }
-    llama_state_seq_flags flags;
-    if (ParseNativeStateFlagsOption(interp, objc, objv, 4, &flags) != TCL_OK) return TCL_ERROR;
-    int byte_count = 0;
-    unsigned char *source = Tcl_GetByteArrayFromObj(objv[3], &byte_count);
-    if (byte_count <= 0) { Tcl_SetObjResult(interp, Tcl_NewStringObj("native sequence state must not be empty", -1)); return TCL_ERROR; }
-    if (state->sequence_fork_pending) { Tcl_SetObjResult(interp, Tcl_NewStringObj("Cannot restore sequence state while a fork copy is pending", -1)); return TCL_ERROR; }
-    LlamaOperation operation(state);
-    NativeContextPtr context = CloneNativeContext(state);
-    if (!context) { Tcl_SetObjResult(interp, Tcl_NewStringObj("Failed to clone context for native sequence-state restore", -1)); return TCL_ERROR; }
-    size_t read = 0;
-    try {
-        read = llama_state_seq_set_data_ext(context.get(), source,
-            (size_t)byte_count, (llama_seq_id)dest, flags);
-    } catch (const std::exception &error) {
-        Tcl_SetObjResult(interp, Tcl_ObjPrintf(
-            "llama.cpp raised while restoring native sequence state: %s", error.what()));
-        return TCL_ERROR;
-    } catch (...) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj(
-            "llama.cpp raised an unknown error while restoring native sequence state", -1));
+    if (objc != 4 && objc != 6) {
+        Tcl_WrongNumArgs(
+            interp, 1, objv, "handle destinationSequenceId byteArray ?-flags none|partial_only?");
         return TCL_ERROR;
     }
-    if (read != (size_t)byte_count) { Tcl_SetObjResult(interp, Tcl_NewStringObj("llama.cpp rejected or incompletely read native sequence state", -1)); return TCL_ERROR; }
+    LlamaState *state = GetLlamaState(interp, objv[1]);
+    if (!state)
+        return TCL_ERROR;
+    // --- P1. Validate the destination, flags, binary representation and pending state
+    int dest;
+    if (Tcl_GetIntFromObj(interp, objv[2], &dest) != TCL_OK)
+        return TCL_ERROR;
+    if (!NativeStateSequenceIdValid(state, dest)) {
+        Tcl_SetObjResult(interp,
+            Tcl_NewStringObj("destination sequence ID is outside this context's n_seq_max", -1));
+        return TCL_ERROR;
+    }
+    llama_state_seq_flags flags;
+    if (ParseNativeStateFlagsOption(interp, objc, objv, 4, &flags) != TCL_OK)
+        return TCL_ERROR;
+    int byte_count = 0;
+    unsigned char *source = Tcl_GetByteArrayFromObj(objv[3], &byte_count);
+    if (byte_count <= 0) {
+        Tcl_SetObjResult(interp, Tcl_NewStringObj("native sequence state must not be empty", -1));
+        return TCL_ERROR;
+    }
+    if (state->sequence_fork_pending) {
+        Tcl_SetObjResult(interp,
+            Tcl_NewStringObj("Cannot restore sequence state while a fork copy is pending", -1));
+        return TCL_ERROR;
+    }
+    LlamaOperation operation(state);
+    NativeContextPtr context = CloneNativeContext(state);
+    if (!context) {
+        Tcl_SetObjResult(interp,
+            Tcl_NewStringObj("Failed to clone context for native sequence-state restore", -1));
+        return TCL_ERROR;
+    }
+    // --- P2. Apply native bytes to the temporary clone and require exact consumption
+    size_t read = 0;
+    try {
+        read = llama_state_seq_set_data_ext(
+            context.get(), source, (size_t)byte_count, (llama_seq_id)dest, flags);
+    } catch (const std::exception &error) {
+        Tcl_SetObjResult(interp,
+            Tcl_ObjPrintf(
+                "llama.cpp raised while restoring native sequence state: %s", error.what()));
+        return TCL_ERROR;
+    } catch (...) {
+        Tcl_SetObjResult(interp,
+            Tcl_NewStringObj(
+                "llama.cpp raised an unknown error while restoring native sequence state", -1));
+        return TCL_ERROR;
+    }
+    if (read != (size_t)byte_count) {
+        Tcl_SetObjResult(interp,
+            Tcl_NewStringObj("llama.cpp rejected or incompletely read native sequence state", -1));
+        return TCL_ERROR;
+    }
+    // --- P3. Prepare destination continuation metadata and samplers if eligible
     int next_position = 0;
     llama_sampler *fresh_handle_sampler = NULL;
     std::unique_ptr<SequenceSampling> fresh_sequence_sampler;
-    const int continuation_status = PrepareSequenceContinuation(state, context.get(), dest,
-        flags, 0, false, &next_position, &fresh_handle_sampler, &fresh_sequence_sampler);
+    const int continuation_status = PrepareSequenceContinuation(state,
+        context.get(),
+        dest,
+        flags,
+        0,
+        false,
+        &next_position,
+        &fresh_handle_sampler,
+        &fresh_sequence_sampler);
     if (continuation_status < 0) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("Could not prepare fresh sampler for native sequence continuation", -1));
+        Tcl_SetObjResult(interp,
+            Tcl_NewStringObj(
+                "Could not prepare fresh sampler for native sequence continuation", -1));
         return TCL_ERROR;
     }
-    ReplaceContextWithNativeSequenceState(state, context.release(), continuation_status == 1, dest,
-        next_position, fresh_handle_sampler, &fresh_sequence_sampler);
+    // --- P4. Transfer the context with its destination metadata or native-only status
+    ReplaceContextWithNativeSequenceState(state,
+        context.release(),
+        continuation_status == 1,
+        dest,
+        next_position,
+        fresh_handle_sampler,
+        &fresh_sequence_sampler);
     Tcl_SetObjResult(interp, Tcl_NewWideIntObj((Tcl_WideInt)read));
     return TCL_OK;
 }
 
-static int Llama_State_Seq_Save_File_Cmd(ClientData cd, Tcl_Interp *interp,
-                                         int objc, Tcl_Obj *const objv[]) {
+/**
+ * @brief Write a native sequence file through llama::state_seq_save_file handle sequenceId path
+ *     tokens.
+ * @param[in] cd Unused Tcl client data.
+ * @param[in,out] interp Interpreter used for lookup, conversion, and results.
+ * @param[in] objc Exactly five command words.
+ * @param[in,out] objv Borrowed command words. Tcl may cache parsed representations.
+ * @retval TCL_OK Native file bytes written, as a Tcl wide integer.
+ * @retval TCL_ERROR Invalid arity, handle, ID, path, tokens, pending KV edit, or failed or
+ *     unrepresentable write.
+ *
+ * A slot ID is sufficient, without binding registration. The token list is
+ * supplied by the caller and limited to native per-sequence token capacity.
+ * The pinned writer stores the session header, tokens and full sequence
+ * memory. It opens the target for direct write and truncation. Its byte count
+ * is checked after the file operation. Live inference state is retained.
+ *
+ * @par Allocation failure
+ * If allocating the token vector in ParseNativeTokens fails, that helper catches std::bad_alloc,
+ * sets "Memory allocation failed", and returns TCL_ERROR. The command propagates the error
+ * before calling the native file writer.
+ *
+ * @par Tcl error codes
+ * The command word-count guard uses Tcl_WrongNumArgs and {TCL WRONGARGS}.
+ * Tcl converts the sequence ID. ParseNativeTokens propagates list and integer conversion errors
+ * before the native save. A conversion failure retains the error code supplied by Tcl, if set.
+ * Tcl error codes on these paths include {TCL VALUE INTEGER} for a noninteger passed to
+ * Tcl_GetIntFromObj; {TCL VALUE LIST BRACE} for an unmatched opening brace in list input.
+ * Binding checks that set only a diagnostic message assign no structured error code of their
+ * own.
+ */
+static int Llama_State_Seq_Save_File_Cmd(
+    ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     (void)cd;
-    if (objc != 5) { Tcl_WrongNumArgs(interp, 1, objv, "handle sequenceId path tokens"); return TCL_ERROR; }
+    if (objc != 5) {
+        Tcl_WrongNumArgs(interp, 1, objv, "handle sequenceId path tokens");
+        return TCL_ERROR;
+    }
     LlamaState *state = GetLlamaState(interp, objv[1]);
-    if (!state) return TCL_ERROR;
+    if (!state)
+        return TCL_ERROR;
     int id;
-    if (Tcl_GetIntFromObj(interp, objv[2], &id) != TCL_OK) return TCL_ERROR;
-    if (!NativeStateSequenceIdValid(state, id)) { Tcl_SetObjResult(interp, Tcl_NewStringObj("sequence ID is outside this context's n_seq_max", -1)); return TCL_ERROR; }
-    if (state->sequence_fork_pending) { Tcl_SetObjResult(interp, Tcl_NewStringObj("Cannot save sequence state while a fork copy is pending", -1)); return TCL_ERROR; }
+    if (Tcl_GetIntFromObj(interp, objv[2], &id) != TCL_OK)
+        return TCL_ERROR;
+    if (!NativeStateSequenceIdValid(state, id)) {
+        Tcl_SetObjResult(
+            interp, Tcl_NewStringObj("sequence ID is outside this context's n_seq_max", -1));
+        return TCL_ERROR;
+    }
+    if (state->sequence_fork_pending) {
+        Tcl_SetObjResult(interp,
+            Tcl_NewStringObj("Cannot save sequence state while a fork copy is pending", -1));
+        return TCL_ERROR;
+    }
     const char *path;
-    if (CheckNativeStatePath(interp, objv[3], &path) != TCL_OK) return TCL_ERROR;
+    if (CheckNativeStatePath(interp, objv[3], &path) != TCL_OK)
+        return TCL_ERROR;
     std::vector<llama_token> tokens;
-    if (ParseNativeTokens(interp, state, objv[4], (int)llama_n_ctx_seq(state->ctx), &tokens) != TCL_OK) return TCL_ERROR;
+    if (ParseNativeTokens(interp, state, objv[4], (int)llama_n_ctx_seq(state->ctx), &tokens) !=
+        TCL_OK)
+        return TCL_ERROR;
     LlamaOperation operation(state);
-    const size_t written = llama_state_seq_save_file(state->ctx, path, (llama_seq_id)id,
-        tokens.empty() ? NULL : tokens.data(), tokens.size());
-    if (!written) { Tcl_SetObjResult(interp, Tcl_NewStringObj("llama.cpp failed to save native sequence-state file", -1)); return TCL_ERROR; }
+    const size_t written = llama_state_seq_save_file(
+        state->ctx, path, (llama_seq_id)id, tokens.empty() ? NULL : tokens.data(), tokens.size());
+    if (!written) {
+        Tcl_SetObjResult(
+            interp, Tcl_NewStringObj("llama.cpp failed to save native sequence-state file", -1));
+        return TCL_ERROR;
+    }
     if (written > (size_t)std::numeric_limits<Tcl_WideInt>::max()) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("native sequence-state file size exceeds Tcl integer range", -1));
+        Tcl_SetObjResult(interp,
+            Tcl_NewStringObj("native sequence-state file size exceeds Tcl integer range", -1));
         return TCL_ERROR;
     }
     Tcl_SetObjResult(interp, Tcl_NewWideIntObj((Tcl_WideInt)written));
     return TCL_OK;
 }
 
-static int Llama_State_Seq_Load_File_Cmd(ClientData cd, Tcl_Interp *interp,
-                                         int objc, Tcl_Obj *const objv[]) {
+/**
+ * @brief Load a sequence file through llama::state_seq_load_file handle destinationSequenceId
+ *     path.
+ * @param[in] cd Unused Tcl client data.
+ * @param[in,out] interp Interpreter used for lookup, conversion, and results.
+ * @param[in] objc Exactly four command words.
+ * @param[in,out] objv Borrowed command words. Tcl may cache parsed representations.
+ * @retval TCL_OK A Tcl dictionary with bytes_read, tokens, and token_count.
+ * @retval TCL_ERROR Invalid arity, handle, destination, path, pending KV edit, file or
+ *     preparation failure.
+ *
+ * Loads full native sequence memory into a clone of the active context.
+ * The file tokens are bounded by native per-sequence capacity and checked
+ * against the destination vocabulary. bytes_read is the engine's consumed
+ * file count. The pinned sequence loader may return before end of file.
+ * It has a different header from the whole-context file format.
+ *
+ * Eligible continuation requires a previously synchronized handle with
+ * compatible native bounds and a file token count matching the new next
+ * position. It installs destination metadata and any fresh sampler, with
+ * independent cached logits initially empty. Ineligible success installs
+ * native-only state. Checked failures before the transfer preserve active
+ * inference. The token list is returned for the caller's use.
+ *
+ * @par Tcl error codes
+ * The command word-count guard uses Tcl_WrongNumArgs and {TCL WRONGARGS}.
+ * Tcl converts the destination ID before slot and file validation. A conversion failure retains
+ * the error code supplied by Tcl, if set. Tcl error codes on these paths include {TCL VALUE
+ * INTEGER} for a noninteger passed to Tcl_GetIntFromObj.
+ * Binding checks that set only a diagnostic message assign no structured error code of their
+ * own.
+ *
+ * @par Processing flow
+ * - P1. Validate destination and path, then clone native state.
+ * - P2. Load full sequence memory and validate count, byte range and token IDs.
+ * - P3. Prepare continuation when the file count and native bounds agree.
+ * - P4. Build the byte and token result, then install the context.
+ */
+static int Llama_State_Seq_Load_File_Cmd(
+    ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     (void)cd;
-    if (objc != 4) { Tcl_WrongNumArgs(interp, 1, objv, "handle destinationSequenceId path"); return TCL_ERROR; }
+    if (objc != 4) {
+        Tcl_WrongNumArgs(interp, 1, objv, "handle destinationSequenceId path");
+        return TCL_ERROR;
+    }
     LlamaState *state = GetLlamaState(interp, objv[1]);
-    if (!state) return TCL_ERROR;
+    if (!state)
+        return TCL_ERROR;
+    // --- P1. Validate destination and path, then clone native state
     int dest;
-    if (Tcl_GetIntFromObj(interp, objv[2], &dest) != TCL_OK) return TCL_ERROR;
-    if (!NativeStateSequenceIdValid(state, dest)) { Tcl_SetObjResult(interp, Tcl_NewStringObj("destination sequence ID is outside this context's n_seq_max", -1)); return TCL_ERROR; }
-    if (state->sequence_fork_pending) { Tcl_SetObjResult(interp, Tcl_NewStringObj("Cannot restore sequence state while a fork copy is pending", -1)); return TCL_ERROR; }
+    if (Tcl_GetIntFromObj(interp, objv[2], &dest) != TCL_OK)
+        return TCL_ERROR;
+    if (!NativeStateSequenceIdValid(state, dest)) {
+        Tcl_SetObjResult(interp,
+            Tcl_NewStringObj("destination sequence ID is outside this context's n_seq_max", -1));
+        return TCL_ERROR;
+    }
+    if (state->sequence_fork_pending) {
+        Tcl_SetObjResult(interp,
+            Tcl_NewStringObj("Cannot restore sequence state while a fork copy is pending", -1));
+        return TCL_ERROR;
+    }
     const char *path;
-    if (CheckNativeStatePath(interp, objv[3], &path) != TCL_OK) return TCL_ERROR;
+    if (CheckNativeStatePath(interp, objv[3], &path) != TCL_OK)
+        return TCL_ERROR;
     LlamaOperation operation(state);
     NativeContextPtr context = CloneNativeContext(state);
-    if (!context) { Tcl_SetObjResult(interp, Tcl_NewStringObj("Failed to clone context for native sequence-file restore", -1)); return TCL_ERROR; }
+    if (!context) {
+        Tcl_SetObjResult(interp,
+            Tcl_NewStringObj("Failed to clone context for native sequence-file restore", -1));
+        return TCL_ERROR;
+    }
     try {
+        // --- P2. Load full sequence memory and validate count, byte range and token IDs
         std::vector<llama_token> tokens((size_t)llama_n_ctx_seq(state->ctx));
         size_t count = 0;
-        const size_t read = llama_state_seq_load_file(context.get(), path, (llama_seq_id)dest,
-            tokens.data(), tokens.size(), &count);
-        if (!read || count > tokens.size()) { Tcl_SetObjResult(interp, Tcl_NewStringObj("llama.cpp failed to load native sequence-state file", -1)); return TCL_ERROR; }
+        const size_t read = llama_state_seq_load_file(
+            context.get(), path, (llama_seq_id)dest, tokens.data(), tokens.size(), &count);
+        if (!read || count > tokens.size()) {
+            Tcl_SetObjResult(interp,
+                Tcl_NewStringObj("llama.cpp failed to load native sequence-state file", -1));
+            return TCL_ERROR;
+        }
         if (read > (size_t)std::numeric_limits<Tcl_WideInt>::max()) {
-            Tcl_SetObjResult(interp, Tcl_NewStringObj("native sequence-state file size exceeds Tcl integer range", -1));
+            Tcl_SetObjResult(interp,
+                Tcl_NewStringObj("native sequence-state file size exceeds Tcl integer range", -1));
             return TCL_ERROR;
         }
         tokens.resize(count);
-        if (!NativeTokensValid(state, tokens)) { Tcl_SetObjResult(interp, Tcl_NewStringObj("native sequence file contains token IDs outside this model vocabulary", -1)); return TCL_ERROR; }
+        if (!NativeTokensValid(state, tokens)) {
+            Tcl_SetObjResult(interp,
+                Tcl_NewStringObj(
+                    "native sequence file contains token IDs outside this model vocabulary", -1));
+            return TCL_ERROR;
+        }
+        // --- P3. Prepare continuation when the file count and native bounds agree
         int next_position = 0;
         llama_sampler *fresh_handle_sampler = NULL;
         std::unique_ptr<SequenceSampling> fresh_sequence_sampler;
-        const int continuation_status = PrepareSequenceContinuation(state, context.get(), dest,
-            LLAMA_STATE_SEQ_FLAGS_NONE, count, true, &next_position,
-            &fresh_handle_sampler, &fresh_sequence_sampler);
+        const int continuation_status = PrepareSequenceContinuation(state,
+            context.get(),
+            dest,
+            LLAMA_STATE_SEQ_FLAGS_NONE,
+            count,
+            true,
+            &next_position,
+            &fresh_handle_sampler,
+            &fresh_sequence_sampler);
         if (continuation_status < 0) {
-            Tcl_SetObjResult(interp, Tcl_NewStringObj("Could not prepare fresh sampler for native sequence-file continuation", -1));
+            Tcl_SetObjResult(interp,
+                Tcl_NewStringObj(
+                    "Could not prepare fresh sampler for native sequence-file continuation", -1));
             return TCL_ERROR;
         }
+        // --- P4. Build the byte and token result, then install the context
         Tcl_Obj *result = Tcl_NewDictObj();
         Tcl_Obj *token_list = Tcl_NewListObj(0, NULL);
-        for (llama_token token : tokens) Tcl_ListObjAppendElement(interp, token_list, Tcl_NewIntObj(token));
-        Tcl_DictObjPut(interp, result, Tcl_NewStringObj("bytes_read", -1), Tcl_NewWideIntObj((Tcl_WideInt)read));
+        for (llama_token token : tokens)
+            Tcl_ListObjAppendElement(interp, token_list, Tcl_NewIntObj(token));
+        Tcl_DictObjPut(interp,
+            result,
+            Tcl_NewStringObj("bytes_read", -1),
+            Tcl_NewWideIntObj((Tcl_WideInt)read));
         Tcl_DictObjPut(interp, result, Tcl_NewStringObj("tokens", -1), token_list);
-        Tcl_DictObjPut(interp, result, Tcl_NewStringObj("token_count", -1), Tcl_NewWideIntObj((Tcl_WideInt)count));
-        ReplaceContextWithNativeSequenceState(state, context.release(), continuation_status == 1, dest,
-            next_position, fresh_handle_sampler, &fresh_sequence_sampler);
+        Tcl_DictObjPut(interp,
+            result,
+            Tcl_NewStringObj("token_count", -1),
+            Tcl_NewWideIntObj((Tcl_WideInt)count));
+        ReplaceContextWithNativeSequenceState(state,
+            context.release(),
+            continuation_status == 1,
+            dest,
+            next_position,
+            fresh_handle_sampler,
+            &fresh_sequence_sampler);
         Tcl_SetObjResult(interp, result);
         return TCL_OK;
     } catch (const std::bad_alloc &) {
@@ -3511,38 +6455,138 @@ static int Llama_State_Seq_Load_File_Cmd(ClientData cd, Tcl_Interp *interp,
     }
 }
 
+// ---------- Initialization options ----------
+
+/**
+ * @brief Hold parsed model and context settings before creating native resources.
+ * The extra context parameters start from the pinned engine defaults.
+ * Explicit switches are tracked separately so omission can preserve native
+ * defaults. Device handles are borrowed from the backend registry. Split
+ * weights and metadata overrides are owned until copied into the model owner.
+ */
 struct InitOptions {
+    /** @brief Context parameter template initialized by the engine. */
     llama_context_params extra = llama_context_default_params();
+    /** @brief Whether flash_attn_type was supplied. */
     bool flash_type_set = false;
+    /** @brief Whether devices was supplied, including an empty list. */
     bool devices_set = false;
+    /** @brief Whether tensor_split was supplied. */
     bool tensor_split_set = false;
+    /** @brief Borrowed backend devices in caller-specified order. */
     std::vector<ggml_backend_dev_t> devices;
+    /** @brief Owned nonnegative relative weights for selected devices. */
     std::vector<float> tensor_split;
+    /** @brief Owned typed metadata overrides before adding the terminator. */
     std::vector<llama_model_kv_override> overrides;
-    int use_extra_bufts, no_host, load_mtp, op_offload, swa_full, kv_unified;
-    int split_mode, load_mode, lazy_mode;
+    int use_extra_bufts, ///< Extra buffer types, or -1 to keep the engine default.
+        no_host, ///< Host buffer policy, or -1 to keep the engine default.
+        load_mtp, ///< Model MTP load switch, or -1 to keep the engine default.
+        op_offload, ///< Operation offload, or -1 to keep the engine default.
+        swa_full, ///< Full SWA cache switch, or -1 to keep the engine default.
+        kv_unified; ///< Unified KV switch, or -1 to keep the engine default.
+    int split_mode, ///< Native split enum, or -1 to keep the engine default.
+        load_mode, ///< Native load enum, with -2 retaining the engine default.
+        lazy_mode; ///< Native lazy load enum, or -1 to keep the engine default.
+    /** @brief Per-sequence sampler enable flag, initially false. */
     int sequence_sampling;
+    /** @brief Requested sequence slots, initially one. */
     int n_seq_max;
+    /** @brief Inference thread count, or zero for the engine default. */
     int n_threads;
+    /** @brief Batch thread count, or zero for the engine default. */
     int n_threads_batch;
+    /** @brief Requested maximum batch tokens, initially 2048. */
     int n_batch;
+    /** @brief Requested microbatch tokens, or zero for the native default capped by batch. */
     int n_ubatch;
+    /** @brief Requested offloaded layers, with -2 retaining the engine default. */
     int n_gpu_layers;
+    /** @brief Device index, or -1 to keep the engine default. */
     int main_gpu;
+    /** @brief Tensor validation switch, or -1 to keep the engine default. */
     int check_tensors;
+    /** @brief KV offload switch, or -1 to keep the engine default. */
     int offload_kqv;
+    /** @brief Boolean shorthand for attention mode, initially unset (-1). */
     int flash_attn;
-    InitOptions() : use_extra_bufts(-1), no_host(-1), load_mtp(-1), op_offload(-1), swa_full(-1), kv_unified(-1), split_mode(-1), load_mode(-2), lazy_mode(-1), sequence_sampling(0), n_seq_max(1), n_threads(0), n_threads_batch(0), n_batch(2048),
-        n_ubatch(0), n_gpu_layers(-2), main_gpu(-1), check_tensors(-1),
-        offload_kqv(-1), flash_attn(-1) {}
+    /**
+     * @brief Initialize native defaults, omission sentinels, and binding limits.
+     * The lists start empty. The requested batch has 2048 token slots, with
+     * one sequence and independent sequence sampling disabled. Thread and
+     * microbatch zero values defer to defaults. Unset flags leave the engine
+     * parameters unchanged until a caller explicitly supplies a value.
+     */
+    InitOptions()
+        : use_extra_bufts(-1), no_host(-1), load_mtp(-1), op_offload(-1), swa_full(-1),
+          kv_unified(-1), split_mode(-1), load_mode(-2), lazy_mode(-1), sequence_sampling(0),
+          n_seq_max(1), n_threads(0), n_threads_batch(0), n_batch(2048), n_ubatch(0),
+          n_gpu_layers(-2), main_gpu(-1), check_tensors(-1), offload_kqv(-1), flash_attn(-1) {
+    }
 };
 
-enum InitOptionScope { INIT_OPTIONS_ALL, INIT_OPTIONS_MODEL, INIT_OPTIONS_CONTEXT };
+/** @brief Select which initialization option family a command may accept. */
+enum InitOptionScope {
+    INIT_OPTIONS_ALL,     ///< Combined model and context options for legacy init.
+    INIT_OPTIONS_MODEL,   ///< Model-loading options only.
+    INIT_OPTIONS_CONTEXT ///< Context creation options only.
+};
 
-static int ParseInitOptions(Tcl_Interp *interp, Tcl_Obj *obj, InitOptions *options,
-                            InitOptionScope scope = INIT_OPTIONS_ALL,
-                            bool embedding_context = false) {
+/**
+ * @brief Parse and validate a Tcl initialization dictionary.
+ * @param[in,out] interp Interpreter used for conversion and diagnostics.
+ * @param[in,out] obj Borrowed Tcl key-value list, which may acquire parsed forms.
+ * @param[in,out] options Writable candidate populated in place.
+ * @param[in] scope Allowed option family. Defaults to combined scope.
+ * @param[in] embedding_context Whether attention and pooling use embedding names.
+ *                              Defaults to false.
+ * @retval TCL_OK The candidate passed validation.
+ * @retval TCL_ERROR Invalid input, duplicate or misplaced option, incompatible
+ *                   settings, or caught standard exception.
+ * @pre Start with freshly defaulted options. Discard the candidate on failure
+ *      because earlier keys may already be applied.
+ *
+ * @par Values and limits
+ * Thread counts are 1 through 256; batch and microbatch are 1 through 2048
+ * tokens. Sequence count is 1 through 64 and cannot exceed the batch.
+ * Independent sampling requires more than one sequence. Explicit output
+ * limits and YaRN original context use a nonnegative converted Tcl int.
+ * The total output limit is zero (automatic) or between sequence count and batch.
+ * Numeric ranges are tested after Tcl conversion. KV storage is f16 or f32.
+ * RoPE scaling accepts -1, 0, 1 and 2. RoPE and YaRN values must fit float32,
+ * without nonzero values rounding to zero. RoPE base is zero or greater
+ * than one and frequency scale is nonnegative. YaRN attention and beta
+ * values must be nonzero. Flash type is -1, 0 or 1,
+ * mutually exclusive with the Boolean shorthand. Generation accepts attention
+ * and pooling values -1 and 0. Embeddings accept named modes, with model and
+ * default both selecting unspecified. Attention can be causal or non_causal.
+ * Pooling names are none, mean, cls, last and rank.
+ *
+ * Model loading accepts GPU layers -1 through 999, split mode 0 through 3,
+ * load mode -1 through 4 and lazy mode 0 through 2. The main device index is
+ * bounded by the native device limit and by the selected list when present.
+ * Devices are distinct registry handles. Split weights are finite nonnegative
+ * float32 values, one per explicitly selected device, with a float32-bounded
+ * total. Split weights are disallowed with split mode zero. Tensor mode
+ * requires a non-CPU device. Metadata overrides have unique
+ * keys of 1 through 127 Tcl string bytes and types int, float, bool or str.
+ * Integers are signed decimal int64; floats must be finite; strings use at
+ * most 127 bytes. Keys and values pass the local containsNul helper, which
+ * borrows a Tcl object and examines its Unicode representation for U+0000.
+ *
+ * @par Processing flow
+ * - P1. Validate key-value pairs, reject duplicates, and apply option scope.
+ * - P2. Parse device, split and typed metadata lists.
+ * - P3. Convert scalar context and model options.
+ * - P4. Validate cross-option and native device constraints.
+ */
+static int ParseInitOptions(Tcl_Interp *interp,
+    Tcl_Obj *obj,
+    InitOptions *options,
+    InitOptionScope scope = INIT_OPTIONS_ALL,
+    bool embedding_context = false) {
     try {
+    // --- P1. Validate key-value pairs, reject duplicates, and apply option scope
     int count;
     Tcl_Obj **items;
     std::vector<std::string> seen;
@@ -3572,6 +6616,7 @@ static int ParseInitOptions(Tcl_Interp *interp, Tcl_Obj *obj, InitOptions *optio
                 key, model_option ? "model" : "context"));
             return TCL_ERROR;
         }
+        // --- P2. Parse device, split and typed metadata lists
         if (!strcmp(key,"devices")) {
             int n; Tcl_Obj **ids;
             if (Tcl_ListObjGetElements(interp,items[i+1],&n,&ids)!=TCL_OK) return TCL_ERROR;
@@ -3608,6 +6653,10 @@ static int ParseInitOptions(Tcl_Interp *interp, Tcl_Obj *obj, InitOptions *optio
                 if(Tcl_ListObjGetElements(interp,records[j],&len,&record)!=TCL_OK)return TCL_ERROR;
                 if(len!=3){Tcl_SetObjResult(interp,Tcl_NewStringObj("each kv_override must be {key int|float|bool|str value}",-1));return TCL_ERROR;}
                 llama_model_kv_override entry={};
+                /* Function: containsNul
+                 * Borrows obj while scanning the Tcl Unicode representation.
+                 * Returns true when a code unit is U+0000. Tcl may cache that representation.
+                 */
                 auto containsNul=[](Tcl_Obj *obj) {
                     int len;const Tcl_UniChar *chars=Tcl_GetUnicodeFromObj(obj,&len);
                     for(int k=0;k<len;++k)if(chars[k]==0)return true;
@@ -3649,7 +6698,7 @@ static int ParseInitOptions(Tcl_Interp *interp, Tcl_Obj *obj, InitOptions *optio
             }
             continue;
         }
-        // Context-only scalar fields: defaults come directly from the pinned engine.
+        // --- P3. Convert scalar context and model options
         uint32_t *unsigned_target=NULL;
         if(!strcmp(key,"n_outputs_max"))unsigned_target=&options->extra.n_outputs_max;
         if(!strcmp(key,"n_outputs_max_per_seq"))unsigned_target=&options->extra.n_outputs_max_per_seq;
@@ -3783,6 +6832,7 @@ static int ParseInitOptions(Tcl_Interp *interp, Tcl_Obj *obj, InitOptions *optio
             *target = value;
         }
     }
+    // --- P4. Validate cross-option and native device constraints
     if (options->n_ubatch && options->n_ubatch > options->n_batch) {
         Tcl_SetObjResult(interp, Tcl_NewStringObj("n_ubatch cannot exceed n_batch", -1));
         return TCL_ERROR;
@@ -3829,12 +6879,43 @@ static int ParseInitOptions(Tcl_Interp *interp, Tcl_Obj *obj, InitOptions *optio
     }
 }
 
-/* Create one independent context handle while retaining its model owner. */
-static int CreateContextHandle(Tcl_Interp *interp, LlamaModelOwner *owner,
-                               int n_ctx, const InitOptions &init_options,
-                               bool embedding_context = false) {
-    // The pinned engine mutates shared model metadata for custom YaRN scales.
-    // Only a training-scale YaRN context is admissible in this binding.
+
+// ---------- Native model and context creation ----------
+
+/**
+ * @brief Create an independently owned context command sharing a model.
+ * @param[in,out] interp Interpreter that registers the new context command.
+ * @param[in,out] owner Borrowed live model owner. The context retains its own reference.
+ * @param[in] n_ctx Requested context size in tokens.
+ * @param[in] init_options Validated context parameters.
+ * @param[in] embedding_context Enable embedding output. Defaults to generation mode.
+ * @retval TCL_OK The result is the new Tcl command name.
+ * @retval TCL_ERROR Incompatible scale, checked construction failure, or
+ *                   command identity or registration failure.
+ * @pre The owner belongs to this interpreter. The caller holds its own reference.
+ * @throws std::exception Allocating the initial DRY breaker strings can throw
+ *                        before the sampler construction guard.
+ * Checked failures release the partial context and retained model reference.
+ * The original caller reference is unchanged. A custom scale unequal to
+ * training scale needs explicit none or linear RoPE, because the pinned YaRN
+ * path may change shared model state. Embedding creation clamps requested
+ * batch to n_ctx and microbatch to batch. Generation creates its sampler and
+ * optional binding sequence tables. Native getters describe effective settings
+ * after the engine applies its own limits or rounding.
+ *
+ * @par Processing flow
+ * - P1. Reject incompatible shared-model RoPE settings.
+ * - P2. Allocate the context state and retain the model owner.
+ * - P3. Resolve native context parameters and create the context.
+ * - P4. Borrow vocabulary and prepare generation state when applicable.
+ * - P5. Reserve a unique command identity and transfer the state to Tcl.
+ */
+static int CreateContextHandle(Tcl_Interp *interp,
+    LlamaModelOwner *owner,
+    int n_ctx,
+    const InitOptions &init_options,
+    bool embedding_context = false) {
+    // --- P1. Reject incompatible shared-model RoPE settings
     const auto &extra=init_options.extra;
     const float training_scale=llama_model_rope_freq_scale_train(owner->model);
     if(extra.rope_freq_scale>0 && extra.rope_freq_scale!=training_scale &&
@@ -3843,6 +6924,7 @@ static int CreateContextHandle(Tcl_Interp *interp, LlamaModelOwner *owner,
         Tcl_SetObjResult(interp,Tcl_NewStringObj("custom scale requires explicit none/linear RoPE; YaRN may mutate the shared model in this pinned engine",-1));
         return TCL_ERROR;
     }
+    // --- P2. Allocate the context state and retain the model owner
     LlamaState *state = (LlamaState *)ckalloc(sizeof(LlamaState));
     memset(state, 0, sizeof(LlamaState));
     state->model_owner = owner;
@@ -3864,28 +6946,37 @@ static int CreateContextHandle(Tcl_Interp *interp, LlamaModelOwner *owner,
     state->n_ctx = n_ctx;
     state->embedding_context = embedding_context;
 
+    // --- P3. Resolve native context parameters and create the context
     llama_context_params cparams = init_options.extra;
     cparams.n_ctx = n_ctx;
     cparams.n_seq_max = init_options.n_seq_max;
-    cparams.n_batch = embedding_context
-        ? (uint32_t)std::min<int>(init_options.n_batch, n_ctx)
-        : (uint32_t)init_options.n_batch;
-    if (init_options.n_ubatch) cparams.n_ubatch = embedding_context
-        ? std::min<uint32_t>(init_options.n_ubatch, cparams.n_batch)
-        : init_options.n_ubatch;
-    else if (cparams.n_ubatch > cparams.n_batch) cparams.n_ubatch = cparams.n_batch;
+    cparams.n_batch = embedding_context ? (uint32_t)std::min<int>(init_options.n_batch, n_ctx)
+                                        : (uint32_t)init_options.n_batch;
+    if (init_options.n_ubatch)
+        cparams.n_ubatch = embedding_context
+                               ? std::min<uint32_t>(init_options.n_ubatch, cparams.n_batch)
+                               : init_options.n_ubatch;
+    else if (cparams.n_ubatch > cparams.n_batch)
+        cparams.n_ubatch = cparams.n_batch;
     if (embedding_context) {
         cparams.embeddings = true;
         cparams.n_seq_max = (uint32_t)init_options.n_seq_max;
     }
-    if (init_options.n_threads) cparams.n_threads = init_options.n_threads;
-    if (init_options.n_threads_batch) cparams.n_threads_batch = init_options.n_threads_batch;
-    if (init_options.offload_kqv >= 0) cparams.offload_kqv = init_options.offload_kqv;
-    if (init_options.flash_attn >= 0) cparams.flash_attn_type = init_options.flash_attn ?
-        LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
-    if(init_options.op_offload>=0)cparams.op_offload=init_options.op_offload;
-    if(init_options.swa_full>=0)cparams.swa_full=init_options.swa_full;
-    if(init_options.kv_unified>=0)cparams.kv_unified=init_options.kv_unified;
+    if (init_options.n_threads)
+        cparams.n_threads = init_options.n_threads;
+    if (init_options.n_threads_batch)
+        cparams.n_threads_batch = init_options.n_threads_batch;
+    if (init_options.offload_kqv >= 0)
+        cparams.offload_kqv = init_options.offload_kqv;
+    if (init_options.flash_attn >= 0)
+        cparams.flash_attn_type = init_options.flash_attn ? LLAMA_FLASH_ATTN_TYPE_ENABLED
+                                                          : LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    if (init_options.op_offload >= 0)
+        cparams.op_offload = init_options.op_offload;
+    if (init_options.swa_full >= 0)
+        cparams.swa_full = init_options.swa_full;
+    if (init_options.kv_unified >= 0)
+        cparams.kv_unified = init_options.kv_unified;
     state->context_params = cparams;
     state->ctx = llama_init_from_model(state->model, cparams);
     if (!state->ctx) {
@@ -3894,10 +6985,14 @@ static int CreateContextHandle(Tcl_Interp *interp, LlamaModelOwner *owner,
         return TCL_ERROR;
     }
 
+    // --- P4. Borrow vocabulary and prepare generation state when applicable
     state->vocab = llama_model_get_vocab(state->model);
     if (!embedding_context && init_options.n_seq_max > 1) {
-        try { state->sequence_positions = new std::vector<int>(init_options.n_seq_max, -1); }
-        catch (const std::exception &) { state->sequence_positions = NULL; }
+        try {
+            state->sequence_positions = new std::vector<int>(init_options.n_seq_max, -1);
+        } catch (const std::exception &) {
+            state->sequence_positions = NULL;
+        }
         if (!state->sequence_positions) {
             LlamaStateFree((char *)state);
             Tcl_SetObjResult(interp, Tcl_NewStringObj("Memory allocation failed", -1));
@@ -3905,8 +7000,10 @@ static int CreateContextHandle(Tcl_Interp *interp, LlamaModelOwner *owner,
         }
         (*state->sequence_positions)[0] = 0;
         if (init_options.sequence_sampling) {
-            try { state->sequence_sampling = new std::vector<SequenceSampling *>(init_options.n_seq_max, NULL); }
-            catch (const std::exception &) {
+            try {
+                state->sequence_sampling =
+                    new std::vector<SequenceSampling *>(init_options.n_seq_max, NULL);
+            } catch (const std::exception &) {
                 LlamaStateFree((char *)state);
                 Tcl_SetObjResult(interp, Tcl_NewStringObj("Memory allocation failed", -1));
                 return TCL_ERROR;
@@ -3933,6 +7030,7 @@ static int CreateContextHandle(Tcl_Interp *interp, LlamaModelOwner *owner,
         }
     }
 
+    // --- P5. Reserve a unique command identity and transfer the state to Tcl
     char handle[64];
     for (;;) {
         unsigned long long id = next_handle_id.load();
@@ -3941,9 +7039,11 @@ static int CreateContextHandle(Tcl_Interp *interp, LlamaModelOwner *owner,
             Tcl_SetObjResult(interp, Tcl_NewStringObj("Handle identity space exhausted", -1));
             return TCL_ERROR;
         }
-        if (!next_handle_id.compare_exchange_weak(id, id + 1)) continue;
+        if (!next_handle_id.compare_exchange_weak(id, id + 1))
+            continue;
         snprintf(handle, sizeof(handle), "::llama%llu", id);
-        if (!Tcl_FindCommand(interp, handle, NULL, TCL_GLOBAL_ONLY)) break;
+        if (!Tcl_FindCommand(interp, handle, NULL, TCL_GLOBAL_ONLY))
+            break;
     }
     state->command = Tcl_CreateObjCommand(interp, handle, LlamaHandleCmd, state, LlamaHandleDelete);
     if (!state->command) {
@@ -3955,9 +7055,28 @@ static int CreateContextHandle(Tcl_Interp *interp, LlamaModelOwner *owner,
     return TCL_OK;
 }
 
-static LlamaModelOwner *LoadModelOwner(Tcl_Interp *interp, const char *model_path,
-                                       const InitOptions &options) {
+/**
+ * @brief Open a native model with option storage owned for its lifetime.
+ * @param[in,out] interp Interpreter receiving the error or associated with the owner.
+ * @param[in] model_path Borrowed nonempty native C string path, valid for this call.
+ * @param[in] options Validated model-loading options.
+ * @return An owned initial model reference, or null with a Tcl diagnostic
+ *         on a native load failure or caught standard exception.
+ * @pre The caller releases the returned reference or transfers it to a Tcl
+ *      command. Contexts retain their own references.
+ * The owner copies the device list and override records with terminators.
+ * Explicit split weights are zero-padded to the native device limit. The
+ * engine receives its defaults for unset fields and borrowed pointers into
+ * the owned vectors for supplied fields.
+ *
+ * @par Processing flow
+ * - P1. Allocate the owner and backing arrays for native options.
+ * - P2. Apply selected native loading parameters and transfer the loaded model.
+ */
+static LlamaModelOwner *LoadModelOwner(
+    Tcl_Interp *interp, const char *model_path, const InitOptions &options) {
     try {
+    // --- P1. Allocate the owner and backing arrays for native options
     std::unique_ptr<LlamaModelOwner> owner(new LlamaModelOwner(interp,NULL));
     owner->load_devices=options.devices;
     owner->load_devices.push_back(NULL);
@@ -3965,6 +7084,7 @@ static LlamaModelOwner *LoadModelOwner(Tcl_Interp *interp, const char *model_pat
     if(options.tensor_split_set)owner->load_tensor_split.resize(llama_max_devices(),0.0f);
     owner->load_overrides=options.overrides;
     owner->load_overrides.push_back(llama_model_kv_override{});
+    // --- P2. Apply selected native loading parameters and transfer the loaded model
     llama_model_params params = llama_model_default_params();
     if(options.devices_set)params.devices=owner->load_devices.data();
     if(options.tensor_split_set)params.tensor_split=owner->load_tensor_split.data();
@@ -3990,14 +7110,42 @@ static LlamaModelOwner *LoadModelOwner(Tcl_Interp *interp, const char *model_pat
     }
 }
 
-static int Llama_ModelLoad_Cmd(ClientData cd, Tcl_Interp *interp,
-                               int objc, Tcl_Obj *const objv[]) {
+/**
+ * @brief Register llama::model_load model_path ?-options modelOptions?.
+ * @param[in] cd Unused Tcl client data.
+ * @param[in,out] interp Interpreter that owns the command and receives the result.
+ * @param[in] objc Two or four command words.
+ * @param[in,out] objv Borrowed Tcl command words. Conversions may cache representations.
+ * @retval TCL_OK A model command name is returned.
+ * @retval TCL_ERROR Invalid arity, path, or options, model load failure, or checked
+ *     registration failure.
+ *
+ * Loads a nonempty native path and accepts model-only options. On success
+ * the Tcl command owns the initial reference. Explicit context creation may
+ * retain it independently. Checked naming or registration failure releases it.
+ *
+ * @par Tcl error codes
+ * The initial word-count rejection sets a usage message directly.
+ * ParseInitOptions propagates Tcl conversion errors for model options. A conversion failure
+ * retains the error code supplied by Tcl, if set. Tcl error codes on these paths include {TCL
+ * VALUE INTEGER} for a noninteger passed to Tcl_GetIntFromObj; {TCL VALUE NUMBER} for some
+ * scalar conversion failures; {TCL VALUE LIST BRACE} for an unmatched opening brace in list
+ * input.
+ * Binding checks that set only a diagnostic message assign no structured error code of their
+ * own.
+ *
+ * @par Processing flow
+ * - P1. Validate the path and model-only options.
+ * - P2. Load the model, then reserve and publish its Tcl command.
+ */
+static int Llama_ModelLoad_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     (void)cd;
     if (objc != 2 && objc != 4) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj(
-            "Usage: llama::model_load model_path ?-options modelOptions?", -1));
+        Tcl_SetObjResult(interp,
+            Tcl_NewStringObj("Usage: llama::model_load model_path ?-options modelOptions?", -1));
         return TCL_ERROR;
     }
+    // --- P1. Validate the path and model-only options
     const char *model_path = Tcl_GetString(objv[1]);
     if (!model_path[0]) {
         Tcl_SetObjResult(interp, Tcl_NewStringObj("model_path must not be empty", -1));
@@ -4009,10 +7157,13 @@ static int Llama_ModelLoad_Cmd(ClientData cd, Tcl_Interp *interp,
             Tcl_SetObjResult(interp, Tcl_NewStringObj("expected -options modelOptions", -1));
             return TCL_ERROR;
         }
-        if (ParseInitOptions(interp, objv[3], &options, INIT_OPTIONS_MODEL) != TCL_OK) return TCL_ERROR;
+        if (ParseInitOptions(interp, objv[3], &options, INIT_OPTIONS_MODEL) != TCL_OK)
+            return TCL_ERROR;
     }
+    // --- P2. Load the model, then reserve and publish its Tcl command
     LlamaModelOwner *owner = LoadModelOwner(interp, model_path, options);
-    if (!owner) return TCL_ERROR;
+    if (!owner)
+        return TCL_ERROR;
     char handle[64];
     for (;;) {
         unsigned long long id = next_handle_id.load();
@@ -4021,12 +7172,14 @@ static int Llama_ModelLoad_Cmd(ClientData cd, Tcl_Interp *interp,
             Tcl_SetObjResult(interp, Tcl_NewStringObj("Handle identity space exhausted", -1));
             return TCL_ERROR;
         }
-        if (!next_handle_id.compare_exchange_weak(id, id + 1)) continue;
+        if (!next_handle_id.compare_exchange_weak(id, id + 1))
+            continue;
         snprintf(handle, sizeof(handle), "::llamaModel%llu", id);
-        if (!Tcl_FindCommand(interp, handle, NULL, TCL_GLOBAL_ONLY)) break;
+        if (!Tcl_FindCommand(interp, handle, NULL, TCL_GLOBAL_ONLY))
+            break;
     }
-    owner->command = Tcl_CreateObjCommand(interp, handle, LlamaModelHandleCmd,
-                                           owner, LlamaModelHandleDelete);
+    owner->command =
+        Tcl_CreateObjCommand(interp, handle, LlamaModelHandleCmd, owner, LlamaModelHandleDelete);
     if (!owner->command) {
         ModelOwnerRelease(owner);
         Tcl_SetObjResult(interp, Tcl_NewStringObj("Failed to create model handle", -1));
@@ -4036,20 +7189,47 @@ static int Llama_ModelLoad_Cmd(ClientData cd, Tcl_Interp *interp,
     return TCL_OK;
 }
 
-static int Llama_ContextCreate_Cmd(ClientData cd, Tcl_Interp *interp,
-                                   int objc, Tcl_Obj *const objv[]) {
+/**
+ * @brief Implement llama::context_create model_handle ?n_ctx? ?-options contextOptions?.
+ * @param[in] cd Unused Tcl client data.
+ * @param[in,out] interp Interpreter that owns the command and receives the result.
+ * @param[in] objc Two through five command words.
+ * @param[in,out] objv Borrowed Tcl command words. Conversions may cache representations.
+ * @retval TCL_OK A generation context command name is returned.
+ * @retval TCL_ERROR Invalid arity, invalid or busy model handle, invalid context size or
+ *     options, or creation failure.
+ *
+ * Defaults to 4096 context tokens and accepts a converted count of 512 through
+ * 32768. Options are context-only. The context retains a shared model reference
+ * and owns separate native memory and sampling state.
+ *
+ * @par Tcl error codes
+ * The initial word-count rejection sets a usage message directly.
+ * Tcl converts n_ctx and ParseInitOptions propagates conversion errors for context options. A
+ * conversion failure retains the error code supplied by Tcl, if set. Tcl error codes on these
+ * paths include {TCL VALUE INTEGER} for a noninteger passed to Tcl_GetIntFromObj; {TCL VALUE
+ * NUMBER} for some scalar conversion failures; {TCL VALUE LIST BRACE} for an unmatched opening
+ * brace in list input.
+ * Binding checks that set only a diagnostic message assign no structured error code of their
+ * own.
+ */
+static int Llama_ContextCreate_Cmd(
+    ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     (void)cd;
     if (objc < 2 || objc > 5) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj(
-            "Usage: llama::context_create model_handle ?n_ctx? ?-options contextOptions?", -1));
+        Tcl_SetObjResult(interp,
+            Tcl_NewStringObj(
+                "Usage: llama::context_create model_handle ?n_ctx? ?-options contextOptions?", -1));
         return TCL_ERROR;
     }
     LlamaModelOwner *owner = GetLlamaModelOwner(interp, objv[1]);
-    if (!owner) return TCL_ERROR;
+    if (!owner)
+        return TCL_ERROR;
     int n_ctx = 4096;
     int next_arg = 2;
     if (next_arg < objc && strcmp(Tcl_GetString(objv[next_arg]), "-options") != 0) {
-        if (Tcl_GetIntFromObj(interp, objv[next_arg], &n_ctx) != TCL_OK) return TCL_ERROR;
+        if (Tcl_GetIntFromObj(interp, objv[next_arg], &n_ctx) != TCL_OK)
+            return TCL_ERROR;
         if (n_ctx < 512 || n_ctx > 32768) {
             Tcl_SetObjResult(interp, Tcl_NewStringObj("n_ctx must be between 512 and 32768", -1));
             return TCL_ERROR;
@@ -4062,73 +7242,125 @@ static int Llama_ContextCreate_Cmd(ClientData cd, Tcl_Interp *interp,
             Tcl_SetObjResult(interp, Tcl_NewStringObj("expected ?-options contextOptions?", -1));
             return TCL_ERROR;
         }
-        if (ParseInitOptions(interp, objv[next_arg + 1], &options,
-                             INIT_OPTIONS_CONTEXT) != TCL_OK) return TCL_ERROR;
+        if (ParseInitOptions(interp, objv[next_arg + 1], &options, INIT_OPTIONS_CONTEXT) != TCL_OK)
+            return TCL_ERROR;
     }
     return CreateContextHandle(interp, owner, n_ctx, options);
 }
 
-/* Create a model-owned context configured for native vector output. Encoder
- * and decoder-only models use different evaluation calls in llama.cpp. */
-static int Llama_EmbeddingContextCreate_Cmd(ClientData cd, Tcl_Interp *interp,
-                                            int objc, Tcl_Obj *const objv[]) {
+/**
+ * @brief Implement llama::embedding_context_create model_handle ?n_ctx? ?-options
+ *     contextOptions?.
+ * @param[in] cd Unused Tcl client data.
+ * @param[in,out] interp Interpreter that owns the command and receives the result.
+ * @param[in] objc Two through five command words.
+ * @param[in,out] objv Borrowed Tcl command words. Conversions may cache representations.
+ * @retval TCL_OK An embedding context command name is returned.
+ * @retval TCL_ERROR Invalid arity, invalid or busy model, invalid context size or options, or
+ *     checked creation failure.
+ *
+ * Requires an encoder-only or decoder-only model with a positive training
+ * context length. The default size is that length. An explicit size ranges
+ * from one token through the training limit. Embedding mode accepts attention
+ * and pooling names. It rejects sequence_sampling and bounds sequence
+ * slots by the smaller of requested context and batch. Pooling compatibility
+ * with vector extraction is checked during evaluation. No generation sampler
+ * or binding sequence registry is created for this mode.
+ *
+ * @par Tcl error codes
+ * The command word-count guard uses Tcl_WrongNumArgs and {TCL WRONGARGS}.
+ * Tcl converts n_ctx and ParseInitOptions propagates conversion errors for embedding context
+ * options. A conversion failure retains the error code supplied by Tcl, if set. Tcl error codes
+ * on these paths include {TCL VALUE INTEGER} for a noninteger passed to Tcl_GetIntFromObj; {TCL
+ * VALUE NUMBER} for some scalar conversion failures; {TCL VALUE LIST BRACE} for an unmatched
+ * opening brace in list input.
+ * Binding checks that set only a diagnostic message assign no structured error code of their
+ * own.
+ *
+ * @par Processing flow
+ * - P1. Validate the model architecture and training context.
+ * - P2. Parse embedding context options and check limits before creation.
+ */
+static int Llama_EmbeddingContextCreate_Cmd(
+    ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     (void)cd;
     if (objc < 2 || objc > 5) {
         Tcl_WrongNumArgs(interp, 1, objv, "model_handle ?n_ctx? ?-options contextOptions?");
         return TCL_ERROR;
     }
     LlamaModelOwner *owner = GetLlamaModelOwner(interp, objv[1]);
-    if (!owner) return TCL_ERROR;
+    if (!owner)
+        return TCL_ERROR;
 
+    // --- P1. Validate the model architecture and training context
     const bool encoder = llama_model_has_encoder(owner->model);
     const bool decoder = llama_model_has_decoder(owner->model);
     if (encoder == decoder) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj(
-            "embedding contexts currently require an encoder-only or decoder-only model", -1));
+        Tcl_SetObjResult(interp,
+            Tcl_NewStringObj(
+                "embedding contexts currently require an encoder-only or decoder-only model", -1));
         return TCL_ERROR;
     }
 
     const int32_t n_ctx_train = llama_model_n_ctx_train(owner->model);
     if (n_ctx_train <= 0) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("model has no usable training context length", -1));
+        Tcl_SetObjResult(
+            interp, Tcl_NewStringObj("model has no usable training context length", -1));
         return TCL_ERROR;
     }
     int n_ctx = n_ctx_train;
     int next_arg = 2;
     if (next_arg < objc && strcmp(Tcl_GetString(objv[next_arg]), "-options") != 0) {
-        if (Tcl_GetIntFromObj(interp, objv[next_arg], &n_ctx) != TCL_OK) return TCL_ERROR;
+        if (Tcl_GetIntFromObj(interp, objv[next_arg], &n_ctx) != TCL_OK)
+            return TCL_ERROR;
         if (n_ctx < 1 || n_ctx > n_ctx_train) {
-            Tcl_SetObjResult(interp, Tcl_ObjPrintf("n_ctx must be between 1 and the model training context (%d)", n_ctx_train));
+            Tcl_SetObjResult(interp,
+                Tcl_ObjPrintf(
+                    "n_ctx must be between 1 and the model training context (%d)", n_ctx_train));
             return TCL_ERROR;
         }
         ++next_arg;
     }
+    // --- P2. Parse embedding context options and check limits before creation
     InitOptions options;
     if (next_arg < objc) {
         if (strcmp(Tcl_GetString(objv[next_arg]), "-options") != 0 || next_arg + 2 != objc) {
             Tcl_SetObjResult(interp, Tcl_NewStringObj("expected -options contextOptions", -1));
             return TCL_ERROR;
         }
-        if (ParseInitOptions(interp, objv[next_arg + 1], &options, INIT_OPTIONS_CONTEXT, true) != TCL_OK)
+        if (ParseInitOptions(interp, objv[next_arg + 1], &options, INIT_OPTIONS_CONTEXT, true) !=
+            TCL_OK)
             return TCL_ERROR;
     }
     if (options.sequence_sampling) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj(
-            "sequence_sampling is not applicable to embedding contexts", -1));
+        Tcl_SetObjResult(interp,
+            Tcl_NewStringObj("sequence_sampling is not applicable to embedding contexts", -1));
         return TCL_ERROR;
     }
     if (options.n_seq_max > std::min(options.n_batch, n_ctx)) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj(
-            "embedding n_seq_max cannot exceed the effective n_batch or n_ctx", -1));
+        Tcl_SetObjResult(interp,
+            Tcl_NewStringObj(
+                "embedding n_seq_max cannot exceed the effective n_batch or n_ctx", -1));
         return TCL_ERROR;
     }
     return CreateContextHandle(interp, owner, n_ctx, options, true);
 }
 
-/* Tokenize and evaluate one text, then copy the native sequence vector into
- * Tcl-owned values. Context memory is cleared both before and after each call. */
-static Tcl_Obj *EmbeddingVectorObjFromData(const float *values, size_t count,
-                                           const char *format) {
+
+// ---------- Embedding representation and resource guards ----------
+
+/**
+ * @brief Copy float components into a Tcl list or binary embedding object.
+ * @param[in] values Borrowed readable float array with count elements.
+ * @param[in] count Vector dimension in float components.
+ * @param[in] format Borrowed output selector validated by the caller.
+ * @return New Tcl object with reference count zero. Tcl owns its copied contents.
+ * @throws std::length_error If the f32le byte length would exceed Tcl int.
+ * @throws std::bad_alloc If allocating the temporary binary buffer fails.
+ * f32le writes four IEEE-754 bytes per component in little-endian order.
+ * The list representation stores each component as a Tcl double.
+ */
+static Tcl_Obj *EmbeddingVectorObjFromData(const float *values, size_t count, const char *format) {
     if (strcmp(format, "f32le") == 0) {
         static_assert(sizeof(float) == sizeof(uint32_t), "Float32 output requires 32-bit float");
         static_assert(std::numeric_limits<float>::is_iec559, "Float32 output requires IEEE-754");
@@ -4153,52 +7385,139 @@ static Tcl_Obj *EmbeddingVectorObjFromData(const float *values, size_t count,
     return list;
 }
 
-static Tcl_Obj *EmbeddingVectorObj(const std::vector<float> &values,
-                                  const char *format) {
+/**
+ * @brief Copy a caller-owned embedding vector into its Tcl representation.
+ * @param[in] values Borrowed float vector.
+ * @param[in] format Validated list or f32le selector.
+ * @return New Tcl object, as in EmbeddingVectorObjFromData.
+ * Length and allocation exceptions from conversion propagate.
+ */
+static Tcl_Obj *EmbeddingVectorObj(const std::vector<float> &values, const char *format) {
     return EmbeddingVectorObjFromData(values.data(), values.size(), format);
 }
 
-/* Estimate a first token buffer without overflowing the Tcl int string length. */
+/**
+ * @brief Estimate a temporary token buffer size from Tcl string length.
+ * @param[in] text_length Nonnegative length in Tcl string bytes.
+ * @param[in] max_tokens Positive token capacity from effective native limits.
+ * @return A count between one and max_tokens, adding up to eight slots to
+ *         the byte length without overflowing the int range.
+ */
 static int EmbeddingInitialTokenCapacity(int text_length, int max_tokens) {
     const int reserve = std::min(8, max_tokens);
-    const int capacity = text_length >= max_tokens - reserve
-        ? max_tokens : text_length + reserve;
+    const int capacity = text_length >= max_tokens - reserve ? max_tokens : text_length + reserve;
     return std::max(1, std::min(max_tokens, capacity));
 }
 
-/* The native embedding buffers are invalidated by the next evaluation or
- * memory clear; this guard clears them on every exit after evaluation starts. */
+/**
+ * @brief Clear native inference memory at entry and exit of an embedding evaluation.
+ * The context stays live for the entire scope. The null memory handle used
+ * by models without KV memory is allowed.
+ */
 struct EmbeddingMemoryGuard {
-    llama_memory_t memory;
+    llama_memory_t memory; ///< Borrowed context memory, or null.
+    /**
+     * @brief Borrow and clear native memory, including cache data when present.
+     * @param[in] ctx Live native context that outlives the guard.
+     */
     explicit EmbeddingMemoryGuard(llama_context *ctx) : memory(llama_get_memory(ctx)) {
-        if (memory) llama_memory_clear(memory, true);
+        if (memory)
+            llama_memory_clear(memory, true);
     }
+    /**
+     * @brief Clear any borrowed native memory before releasing the evaluation scope.
+     */
     ~EmbeddingMemoryGuard() {
-        if (memory) llama_memory_clear(memory, true);
+        if (memory)
+            llama_memory_clear(memory, true);
     }
 };
 
-/* Owns arrays allocated by llama_batch_init, including error exits from Tcl. */
+/**
+ * @brief Own the arrays returned by native token batch allocation.
+ * The caller fills the token, position, sequence and output fields before evaluation.
+ */
 struct EmbeddingBatchGuard {
-    llama_batch batch;
-    explicit EmbeddingBatchGuard(int32_t n_tokens) : batch(llama_batch_init(n_tokens, 0, 1)) {}
-    ~EmbeddingBatchGuard() { llama_batch_free(batch); }
+    llama_batch batch; ///< Owned native token arrays.
+    /**
+     * @brief Request token storage with one sequence ID slot per row.
+     * @param[in] n_tokens Number of rows to allocate, within native int32 capacity.
+     * @note The pinned upstream allocator does not guarantee a recoverable
+     *       partial-allocation result. The caller checks the returned top-level arrays.
+     */
+    explicit EmbeddingBatchGuard(int32_t n_tokens) : batch(llama_batch_init(n_tokens, 0, 1)) {
+    }
+    /**
+     * @brief Release the allocated arrays using llama_batch_free.
+     */
+    ~EmbeddingBatchGuard() {
+        llama_batch_free(batch);
+    }
 };
 
-static int Llama_Embed_Cmd(ClientData cd, Tcl_Interp *interp,
-                           int objc, Tcl_Obj *const objv[]) {
+
+// ---------- Embedding evaluation ----------
+
+/**
+ * @brief Implement llama::embed embedding_handle text with vector output options.
+ * @param[in] cd Unused Tcl client data.
+ * @param[in,out] interp Interpreter that owns the command and receives the result.
+ * @param[in] objc At least three command words.
+ * @param[in,out] objv Borrowed Tcl command words. Conversions may cache representations.
+ * @retval TCL_OK One newly copied vector as a Tcl list or f32le byte array.
+ * @retval TCL_ERROR Invalid arity, handle, options, input, capacity or pooling, or checked
+ *     allocation, evaluation or conversion failure.
+ *
+ * Requires an idle embedding context and nonempty text. Options default to
+ * -normalize none, -format list, -add_special true and -parse_special false.
+ * -normalize l2 uses a double-precision sum of squares and rejects a zero or
+ * nonfinite norm. Nonfinite components are rejected in both normalization modes.
+ * Tokenization uses the Tcl byte length and is bounded by the effective
+ * context, sequence, batch and microbatch limits. Pooling must be native
+ * mean, cls or last. none yields per-token values and rank yields scores,
+ * so neither is accepted for this command.
+ *
+ * A synchronous operation submits sequence zero once, using encode for an
+ * encoder model or noncausal attention, and decode otherwise. It borrows the
+ * native vector until copying n_embd_out components. The memory guard clears
+ * native KV before and after evaluation. This path does not advance the binding
+ * position. Tokenization calls are outside the allocation handlers.
+ *
+ * @note Decoder-only noncausal contexts also take the encode path. Successful
+ *       context creation does not establish that the pinned engine can
+ *       evaluate that configuration.
+ *
+ * @par Tcl error codes
+ * The command word-count guard uses Tcl_WrongNumArgs and {TCL WRONGARGS}.
+ * Tcl converts the option Booleans. A conversion failure retains the error code supplied by Tcl,
+ * if set. Tcl error codes on these paths include {TCL VALUE NUMBER} for some scalar conversion
+ * failures.
+ * Binding checks that set only a diagnostic message assign no structured error code of their
+ * own.
+ *
+ * @par Processing flow
+ * - P1. Validate output and tokenization switches.
+ * - P2. Read text bytes and tokenize within effective limits.
+ * - P3. Check pooling and model output dimension.
+ * - P4. Prepare borrowed batch arrays and evaluate once under scope guards.
+ * - P5. Copy native data, validate and normalize values, and publish a Tcl vector.
+ */
+static int Llama_Embed_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     (void)cd;
     if (objc < 3) {
         Tcl_WrongNumArgs(interp, 1, objv, "embedding_handle text ?-normalize none|l2? ?-format list|f32le? ?-add_special boolean? ?-parse_special boolean?");
         return TCL_ERROR;
     }
     LlamaState *state = GetLlamaState(interp, objv[1], false, true);
-    if (!state) return TCL_ERROR;
+    if (!state)
+        return TCL_ERROR;
     if (!state->embedding_context) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("llama::embed requires an embedding context", -1));
+        Tcl_SetObjResult(
+            interp, Tcl_NewStringObj("llama::embed requires an embedding context", -1));
         return TCL_ERROR;
     }
 
+    // --- P1. Validate output and tokenization switches
     const char *normalization = "none";
     const char *format = "list";
     bool add_special = true, parse_special = false;
@@ -4210,26 +7529,38 @@ static int Llama_Embed_Cmd(ClientData cd, Tcl_Interp *interp,
             return TCL_ERROR;
         }
         if (strcmp(option, "-normalize") == 0) {
-            if (seen_normalize) { Tcl_SetObjResult(interp, Tcl_NewStringObj("duplicate -normalize", -1)); return TCL_ERROR; }
+            if (seen_normalize) {
+                Tcl_SetObjResult(interp, Tcl_NewStringObj("duplicate -normalize", -1));
+                return TCL_ERROR;
+            }
             seen_normalize = true;
             normalization = Tcl_GetString(objv[i++]);
             if (strcmp(normalization, "none") != 0 && strcmp(normalization, "l2") != 0) {
-                Tcl_SetObjResult(interp, Tcl_NewStringObj("-normalize must be none or l2", -1)); return TCL_ERROR;
+                Tcl_SetObjResult(interp, Tcl_NewStringObj("-normalize must be none or l2", -1));
+                return TCL_ERROR;
             }
         } else if (strcmp(option, "-format") == 0) {
-            if (seen_format) { Tcl_SetObjResult(interp, Tcl_NewStringObj("duplicate -format", -1)); return TCL_ERROR; }
+            if (seen_format) {
+                Tcl_SetObjResult(interp, Tcl_NewStringObj("duplicate -format", -1));
+                return TCL_ERROR;
+            }
             seen_format = true;
             format = Tcl_GetString(objv[i++]);
             if (strcmp(format, "list") != 0 && strcmp(format, "f32le") != 0) {
-                Tcl_SetObjResult(interp, Tcl_NewStringObj("-format must be list or f32le", -1)); return TCL_ERROR;
+                Tcl_SetObjResult(interp, Tcl_NewStringObj("-format must be list or f32le", -1));
+                return TCL_ERROR;
             }
         } else if (strcmp(option, "-add_special") == 0 || strcmp(option, "-parse_special") == 0) {
             bool *seen = strcmp(option, "-add_special") == 0 ? &seen_add : &seen_parse;
             bool *target = strcmp(option, "-add_special") == 0 ? &add_special : &parse_special;
-            if (*seen) { Tcl_SetObjResult(interp, Tcl_ObjPrintf("duplicate %s", option)); return TCL_ERROR; }
+            if (*seen) {
+                Tcl_SetObjResult(interp, Tcl_ObjPrintf("duplicate %s", option));
+                return TCL_ERROR;
+            }
             *seen = true;
             int boolean_value;
-            if (Tcl_GetBooleanFromObj(interp, objv[i++], &boolean_value) != TCL_OK) return TCL_ERROR;
+            if (Tcl_GetBooleanFromObj(interp, objv[i++], &boolean_value) != TCL_OK)
+                return TCL_ERROR;
             *target = boolean_value != 0;
         } else {
             Tcl_SetObjResult(interp, Tcl_ObjPrintf("unknown embed option: %s", option));
@@ -4237,6 +7568,7 @@ static int Llama_Embed_Cmd(ClientData cd, Tcl_Interp *interp,
         }
     }
 
+    // --- P2. Read text bytes and tokenize within effective limits
     int text_length = 0;
     const char *text = Tcl_GetStringFromObj(objv[2], &text_length);
     if (text_length <= 0) {
@@ -4247,37 +7579,61 @@ static int Llama_Embed_Cmd(ClientData cd, Tcl_Interp *interp,
     capacity = std::min<uint32_t>(capacity, llama_n_batch(state->ctx));
     capacity = std::min<uint32_t>(capacity, llama_n_ubatch(state->ctx));
     const int max_tokens = capacity > (uint32_t)std::numeric_limits<int>::max()
-        ? std::numeric_limits<int>::max() : (int)capacity;
+                               ? std::numeric_limits<int>::max()
+                               : (int)capacity;
     if (max_tokens <= 0) {
         Tcl_SetObjResult(interp, Tcl_NewStringObj("embedding context has no token capacity", -1));
         return TCL_ERROR;
     }
     const int initial_capacity = EmbeddingInitialTokenCapacity(text_length, max_tokens);
     std::vector<llama_token> tokens;
-    try { tokens.resize((size_t)initial_capacity); }
-    catch (const std::bad_alloc &) { Tcl_SetObjResult(interp, Tcl_NewStringObj("Memory allocation failed", -1)); return TCL_ERROR; }
-    int32_t token_count = llama_tokenize(state->vocab, text, text_length,
-        tokens.data(), (int32_t)tokens.size(), add_special, parse_special);
+    try {
+        tokens.resize((size_t)initial_capacity);
+    } catch (const std::bad_alloc &) {
+        Tcl_SetObjResult(interp, Tcl_NewStringObj("Memory allocation failed", -1));
+        return TCL_ERROR;
+    }
+    int32_t token_count = llama_tokenize(state->vocab,
+        text,
+        text_length,
+        tokens.data(),
+        (int32_t)tokens.size(),
+        add_special,
+        parse_special);
     if (token_count < 0) {
         const int64_t needed = -(int64_t)token_count;
         if (needed <= 0 || needed > max_tokens) {
-            Tcl_SetObjResult(interp, Tcl_NewStringObj("input text exceeds embedding context or batch capacity", -1));
+            Tcl_SetObjResult(interp,
+                Tcl_NewStringObj("input text exceeds embedding context or batch capacity", -1));
             return TCL_ERROR;
         }
-        try { tokens.resize((size_t)needed); }
-        catch (const std::bad_alloc &) { Tcl_SetObjResult(interp, Tcl_NewStringObj("Memory allocation failed", -1)); return TCL_ERROR; }
-        token_count = llama_tokenize(state->vocab, text, text_length,
-            tokens.data(), (int32_t)tokens.size(), add_special, parse_special);
+        try {
+            tokens.resize((size_t)needed);
+        } catch (const std::bad_alloc &) {
+            Tcl_SetObjResult(interp, Tcl_NewStringObj("Memory allocation failed", -1));
+            return TCL_ERROR;
+        }
+        token_count = llama_tokenize(state->vocab,
+            text,
+            text_length,
+            tokens.data(),
+            (int32_t)tokens.size(),
+            add_special,
+            parse_special);
     }
     if (token_count <= 0 || token_count > max_tokens) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("tokenization produced no tokens or exceeded embedding capacity", -1));
+        Tcl_SetObjResult(interp,
+            Tcl_NewStringObj("tokenization produced no tokens or exceeded embedding capacity", -1));
         return TCL_ERROR;
     }
     tokens.resize((size_t)token_count);
 
+    // --- P3. Check pooling and model output dimension
     const enum llama_pooling_type pooling = llama_pooling_type(state->ctx);
     if (pooling == LLAMA_POOLING_TYPE_RANK) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("RANK pooling produces reranking scores, not a text embedding vector", -1));
+        Tcl_SetObjResult(interp,
+            Tcl_NewStringObj(
+                "RANK pooling produces reranking scores, not a text embedding vector", -1));
         return TCL_ERROR;
     }
     if (pooling == LLAMA_POOLING_TYPE_NONE) {
@@ -4286,15 +7642,18 @@ static int Llama_Embed_Cmd(ClientData cd, Tcl_Interp *interp,
     }
     if (pooling != LLAMA_POOLING_TYPE_MEAN && pooling != LLAMA_POOLING_TYPE_CLS &&
         pooling != LLAMA_POOLING_TYPE_LAST) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("embedding context has no supported sequence pooling type", -1));
+        Tcl_SetObjResult(interp,
+            Tcl_NewStringObj("embedding context has no supported sequence pooling type", -1));
         return TCL_ERROR;
     }
     const int dimension = llama_model_n_embd_out(state->model);
     if (dimension <= 0 || (size_t)dimension > std::numeric_limits<size_t>::max() / sizeof(float)) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("model reports an invalid embedding dimension", -1));
+        Tcl_SetObjResult(
+            interp, Tcl_NewStringObj("model reports an invalid embedding dimension", -1));
         return TCL_ERROR;
     }
 
+    // --- P4. Prepare borrowed batch arrays and evaluate once under scope guards
     LlamaOperation operation(state);
     std::vector<llama_pos> positions;
     std::vector<int32_t> sequence_counts;
@@ -4306,7 +7665,8 @@ static int Llama_Embed_Cmd(ClientData cd, Tcl_Interp *interp,
         sequence_ids.resize((size_t)token_count);
         output_flags.assign((size_t)token_count, 0);
     } catch (const std::bad_alloc &) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("Memory allocation failed while preparing embedding batch", -1));
+        Tcl_SetObjResult(interp,
+            Tcl_NewStringObj("Memory allocation failed while preparing embedding batch", -1));
         return TCL_ERROR;
     }
     llama_seq_id sequence_id = 0;
@@ -4322,44 +7682,53 @@ static int Llama_Embed_Cmd(ClientData cd, Tcl_Interp *interp,
     batch.n_seq_id = sequence_counts.data();
     batch.seq_id = sequence_ids.data();
     batch.logits = output_flags.data();
-    const bool use_encoder = llama_model_has_encoder(state->model) ||
-        !llama_get_causal_attn(state->ctx);
+    const bool use_encoder =
+        llama_model_has_encoder(state->model) || !llama_get_causal_attn(state->ctx);
     EmbeddingMemoryGuard memory_guard(state->ctx);
- #ifdef TCLLLAMA_TESTING
+#ifdef TCLLLAMA_TESTING
     ++tclllama_test_embedding_eval_calls;
 #endif
-    int native_status = use_encoder
-        ? llama_encode(state->ctx, batch) : llama_decode(state->ctx, batch);
+    int native_status =
+        use_encoder ? llama_encode(state->ctx, batch) : llama_decode(state->ctx, batch);
 
+    // --- P5. Copy native data, validate and normalize values, and publish a Tcl vector
     std::vector<float> output;
     if (native_status == 0) {
         float *native_vector = llama_get_embeddings_seq(state->ctx, 0);
         if (native_vector) {
-            try { output.assign(native_vector, native_vector + dimension); }
-            catch (const std::bad_alloc &) { native_status = -1000; }
+            try {
+                output.assign(native_vector, native_vector + dimension);
+            } catch (const std::bad_alloc &) {
+                native_status = -1000;
+            }
         } else {
             native_status = -1001;
         }
     }
     if (native_status != 0) {
-        Tcl_SetObjResult(interp, Tcl_ObjPrintf("embedding evaluation or extraction failed (native status %d)", native_status));
+        Tcl_SetObjResult(interp,
+            Tcl_ObjPrintf(
+                "embedding evaluation or extraction failed (native status %d)", native_status));
         return TCL_ERROR;
     }
     double norm_squared = 0.0;
     for (float value : output) {
         if (!std::isfinite(value)) {
-            Tcl_SetObjResult(interp, Tcl_NewStringObj("native embedding contains a non-finite value", -1));
+            Tcl_SetObjResult(
+                interp, Tcl_NewStringObj("native embedding contains a non-finite value", -1));
             return TCL_ERROR;
         }
         norm_squared += (double)value * (double)value;
     }
     if (strcmp(normalization, "l2") == 0) {
         if (!(norm_squared > 0.0) || !std::isfinite(norm_squared)) {
-            Tcl_SetObjResult(interp, Tcl_NewStringObj("cannot L2-normalize a zero or non-finite embedding", -1));
+            Tcl_SetObjResult(
+                interp, Tcl_NewStringObj("cannot L2-normalize a zero or non-finite embedding", -1));
             return TCL_ERROR;
         }
         const double norm = std::sqrt(norm_squared);
-        for (float &value : output) value = (float)((double)value / norm);
+        for (float &value : output)
+            value = (float)((double)value / norm);
     }
     try {
         Tcl_SetObjResult(interp, EmbeddingVectorObj(output, format));
@@ -4370,10 +7739,51 @@ static int Llama_Embed_Cmd(ClientData cd, Tcl_Interp *interp,
     return TCL_OK;
 }
 
-/* Evaluate a collection in one native encode/decode call. Inputs are fully
- * tokenized and capacity-checked before the context's native state is cleared. */
-static int Llama_EmbedBatch_Cmd(ClientData cd, Tcl_Interp *interp,
-                                int objc, Tcl_Obj *const objv[]) {
+/**
+ * @brief Implement llama::embed_batch embedding_handle texts with vector output options.
+ * @param[in] cd Unused Tcl client data.
+ * @param[in,out] interp Interpreter that owns the command and receives the result.
+ * @param[in] objc At least three command words.
+ * @param[in,out] objv Borrowed Tcl command words. Conversions may cache representations.
+ * @retval TCL_OK A Tcl list containing one vector per text in input order.
+ * @retval TCL_ERROR Invalid arity, handle, options, inputs, effective limits, or checked
+ *     allocation, evaluation or conversion failure.
+ *
+ * Uses the same switch defaults and vector representations as llama::embed.
+ * The text list may be empty and then returns an empty list without evaluation.
+ * A nonempty list must fit effective n_seq_max and contain nonempty texts.
+ * A single sequence is bounded by effective context, per-sequence context,
+ * batch and microbatch. The aggregate token count must fit context, batch,
+ * microbatch and int32. The command does not split the batch automatically.
+ * It accepts effective mean, cls and last pooling and uses n_embd_out floats
+ * per text. All tokenization and capacity checks precede native memory clear.
+ *
+ * Each text has its own sequence ID and positions starting at zero. Only the
+ * final row of each sequence requests output. One synchronous encode or decode
+ * evaluates the batch using the same dispatch as llama::embed. Native vectors
+ * are copied before leaving the guarded scope. Components must be finite.
+ * L2 normalization is per vector with a double-precision sum and a positive
+ * finite norm. Guards clear native memory and free the batch arrays. The
+ * binding's logical position is unchanged.
+ *
+ * @par Tcl error codes
+ * The command word-count guard uses Tcl_WrongNumArgs and {TCL WRONGARGS}.
+ * Tcl parses the input list and converts option Booleans. A conversion failure retains the error
+ * code supplied by Tcl, if set. Tcl error codes on these paths include {TCL VALUE NUMBER} for
+ * some scalar conversion failures; {TCL VALUE LIST BRACE} for an unmatched opening brace in list
+ * input.
+ * Binding checks that set only a diagnostic message assign no structured error code of their
+ * own.
+ *
+ * @par Processing flow
+ * - P1. Validate output and tokenization switches.
+ * - P2. Check list, pooling, dimensions and effective capacities.
+ * - P3. Tokenize the entire batch and reserve output storage before evaluation.
+ * - P4. Populate native rows and evaluate once under scope guards.
+ * - P5. Copy ordered vectors, validate and normalize values, and build the Tcl result.
+ */
+static int Llama_EmbedBatch_Cmd(
+    ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     (void)cd;
     if (objc < 3) {
         Tcl_WrongNumArgs(interp, 1, objv,
@@ -4381,12 +7791,15 @@ static int Llama_EmbedBatch_Cmd(ClientData cd, Tcl_Interp *interp,
         return TCL_ERROR;
     }
     LlamaState *state = GetLlamaState(interp, objv[1], false, true);
-    if (!state) return TCL_ERROR;
+    if (!state)
+        return TCL_ERROR;
     if (!state->embedding_context) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("llama::embed_batch requires an embedding context", -1));
+        Tcl_SetObjResult(
+            interp, Tcl_NewStringObj("llama::embed_batch requires an embedding context", -1));
         return TCL_ERROR;
     }
 
+    // --- P1. Validate output and tokenization switches
     const char *normalization = "none";
     const char *format = "list";
     bool add_special = true, parse_special = false;
@@ -4398,26 +7811,38 @@ static int Llama_EmbedBatch_Cmd(ClientData cd, Tcl_Interp *interp,
             return TCL_ERROR;
         }
         if (strcmp(option, "-normalize") == 0) {
-            if (seen_normalize) { Tcl_SetObjResult(interp, Tcl_NewStringObj("duplicate -normalize", -1)); return TCL_ERROR; }
+            if (seen_normalize) {
+                Tcl_SetObjResult(interp, Tcl_NewStringObj("duplicate -normalize", -1));
+                return TCL_ERROR;
+            }
             seen_normalize = true;
             normalization = Tcl_GetString(objv[i++]);
             if (strcmp(normalization, "none") != 0 && strcmp(normalization, "l2") != 0) {
-                Tcl_SetObjResult(interp, Tcl_NewStringObj("-normalize must be none or l2", -1)); return TCL_ERROR;
+                Tcl_SetObjResult(interp, Tcl_NewStringObj("-normalize must be none or l2", -1));
+                return TCL_ERROR;
             }
         } else if (strcmp(option, "-format") == 0) {
-            if (seen_format) { Tcl_SetObjResult(interp, Tcl_NewStringObj("duplicate -format", -1)); return TCL_ERROR; }
+            if (seen_format) {
+                Tcl_SetObjResult(interp, Tcl_NewStringObj("duplicate -format", -1));
+                return TCL_ERROR;
+            }
             seen_format = true;
             format = Tcl_GetString(objv[i++]);
             if (strcmp(format, "list") != 0 && strcmp(format, "f32le") != 0) {
-                Tcl_SetObjResult(interp, Tcl_NewStringObj("-format must be list or f32le", -1)); return TCL_ERROR;
+                Tcl_SetObjResult(interp, Tcl_NewStringObj("-format must be list or f32le", -1));
+                return TCL_ERROR;
             }
         } else if (strcmp(option, "-add_special") == 0 || strcmp(option, "-parse_special") == 0) {
             bool *seen = strcmp(option, "-add_special") == 0 ? &seen_add : &seen_parse;
             bool *target = strcmp(option, "-add_special") == 0 ? &add_special : &parse_special;
-            if (*seen) { Tcl_SetObjResult(interp, Tcl_ObjPrintf("duplicate %s", option)); return TCL_ERROR; }
+            if (*seen) {
+                Tcl_SetObjResult(interp, Tcl_ObjPrintf("duplicate %s", option));
+                return TCL_ERROR;
+            }
             *seen = true;
             int boolean_value;
-            if (Tcl_GetBooleanFromObj(interp, objv[i++], &boolean_value) != TCL_OK) return TCL_ERROR;
+            if (Tcl_GetBooleanFromObj(interp, objv[i++], &boolean_value) != TCL_OK)
+                return TCL_ERROR;
             *target = boolean_value != 0;
         } else {
             Tcl_SetObjResult(interp, Tcl_ObjPrintf("unknown embed_batch option: %s", option));
@@ -4425,21 +7850,26 @@ static int Llama_EmbedBatch_Cmd(ClientData cd, Tcl_Interp *interp,
         }
     }
 
+    // --- P2. Check list, pooling, dimensions and effective capacities
     int n_texts = 0;
     Tcl_Obj **text_objects = NULL;
-    if (Tcl_ListObjGetElements(interp, objv[2], &n_texts, &text_objects) != TCL_OK) return TCL_ERROR;
+    if (Tcl_ListObjGetElements(interp, objv[2], &n_texts, &text_objects) != TCL_OK)
+        return TCL_ERROR;
     if (n_texts == 0) {
         Tcl_SetObjResult(interp, Tcl_NewListObj(0, NULL));
         return TCL_OK;
     }
     const uint32_t n_seq_max = llama_n_seq_max(state->ctx);
     if (n_texts > (int)n_seq_max) {
-        Tcl_SetObjResult(interp, Tcl_ObjPrintf("batch has %d texts but context n_seq_max is %u", n_texts, n_seq_max));
+        Tcl_SetObjResult(interp,
+            Tcl_ObjPrintf("batch has %d texts but context n_seq_max is %u", n_texts, n_seq_max));
         return TCL_ERROR;
     }
     const enum llama_pooling_type pooling = llama_pooling_type(state->ctx);
     if (pooling == LLAMA_POOLING_TYPE_RANK) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("RANK pooling produces reranking scores, not text embedding vectors", -1));
+        Tcl_SetObjResult(interp,
+            Tcl_NewStringObj(
+                "RANK pooling produces reranking scores, not text embedding vectors", -1));
         return TCL_ERROR;
     }
     if (pooling == LLAMA_POOLING_TYPE_NONE) {
@@ -4448,25 +7878,30 @@ static int Llama_EmbedBatch_Cmd(ClientData cd, Tcl_Interp *interp,
     }
     if (pooling != LLAMA_POOLING_TYPE_MEAN && pooling != LLAMA_POOLING_TYPE_CLS &&
         pooling != LLAMA_POOLING_TYPE_LAST) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("embedding context has no supported sequence pooling type", -1));
+        Tcl_SetObjResult(interp,
+            Tcl_NewStringObj("embedding context has no supported sequence pooling type", -1));
         return TCL_ERROR;
     }
     const int dimension = llama_model_n_embd_out(state->model);
     if (dimension <= 0 || (size_t)dimension > std::numeric_limits<size_t>::max() / sizeof(float)) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("model reports an invalid embedding dimension", -1));
+        Tcl_SetObjResult(
+            interp, Tcl_NewStringObj("model reports an invalid embedding dimension", -1));
         return TCL_ERROR;
     }
 
-    uint32_t per_sequence_capacity = std::min<uint32_t>(llama_n_ctx(state->ctx), llama_n_ctx_seq(state->ctx));
+    uint32_t per_sequence_capacity =
+        std::min<uint32_t>(llama_n_ctx(state->ctx), llama_n_ctx_seq(state->ctx));
     per_sequence_capacity = std::min<uint32_t>(per_sequence_capacity, llama_n_batch(state->ctx));
     per_sequence_capacity = std::min<uint32_t>(per_sequence_capacity, llama_n_ubatch(state->ctx));
-    uint32_t total_capacity = std::min<uint32_t>(llama_n_ctx(state->ctx), llama_n_batch(state->ctx));
+    uint32_t total_capacity =
+        std::min<uint32_t>(llama_n_ctx(state->ctx), llama_n_batch(state->ctx));
     total_capacity = std::min<uint32_t>(total_capacity, llama_n_ubatch(state->ctx));
     if (per_sequence_capacity == 0 || total_capacity == 0) {
         Tcl_SetObjResult(interp, Tcl_NewStringObj("embedding context has no batch capacity", -1));
         return TCL_ERROR;
     }
 
+    // --- P3. Tokenize the entire batch and reserve output storage before evaluation
     std::vector<std::vector<llama_token> > token_lists;
     std::vector<llama_seq_id> sequence_storage;
     std::vector<float> outputs;
@@ -4474,12 +7909,14 @@ static int Llama_EmbedBatch_Cmd(ClientData cd, Tcl_Interp *interp,
         token_lists.resize((size_t)n_texts);
         sequence_storage.resize((size_t)n_texts);
         if ((size_t)n_texts > std::numeric_limits<size_t>::max() / (size_t)dimension) {
-            Tcl_SetObjResult(interp, Tcl_NewStringObj("embedding result size overflows size_t", -1));
+            Tcl_SetObjResult(
+                interp, Tcl_NewStringObj("embedding result size overflows size_t", -1));
             return TCL_ERROR;
         }
         outputs.resize((size_t)n_texts * (size_t)dimension);
     } catch (const std::bad_alloc &) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("Memory allocation failed while preparing embedding batch", -1));
+        Tcl_SetObjResult(interp,
+            Tcl_NewStringObj("Memory allocation failed while preparing embedding batch", -1));
         return TCL_ERROR;
     }
     size_t total_tokens = 0;
@@ -4487,29 +7924,55 @@ static int Llama_EmbedBatch_Cmd(ClientData cd, Tcl_Interp *interp,
         int text_length = 0;
         const char *text = Tcl_GetStringFromObj(text_objects[i], &text_length);
         if (text_length <= 0) {
-            Tcl_SetObjResult(interp, Tcl_ObjPrintf("embedding text at index %d must not be empty", i));
+            Tcl_SetObjResult(
+                interp, Tcl_ObjPrintf("embedding text at index %d must not be empty", i));
             return TCL_ERROR;
         }
         int max_tokens = per_sequence_capacity > (uint32_t)std::numeric_limits<int>::max()
-            ? std::numeric_limits<int>::max() : (int)per_sequence_capacity;
+                             ? std::numeric_limits<int>::max()
+                             : (int)per_sequence_capacity;
         int initial_capacity = EmbeddingInitialTokenCapacity(text_length, max_tokens);
-        try { token_lists[(size_t)i].resize((size_t)initial_capacity); }
-        catch (const std::bad_alloc &) { Tcl_SetObjResult(interp, Tcl_NewStringObj("Memory allocation failed while tokenizing embedding batch", -1)); return TCL_ERROR; }
-        int32_t count = llama_tokenize(state->vocab, text, text_length,
-            token_lists[(size_t)i].data(), (int32_t)token_lists[(size_t)i].size(), add_special, parse_special);
+        try {
+            token_lists[(size_t)i].resize((size_t)initial_capacity);
+        } catch (const std::bad_alloc &) {
+            Tcl_SetObjResult(interp,
+                Tcl_NewStringObj("Memory allocation failed while tokenizing embedding batch", -1));
+            return TCL_ERROR;
+        }
+        int32_t count = llama_tokenize(state->vocab,
+            text,
+            text_length,
+            token_lists[(size_t)i].data(),
+            (int32_t)token_lists[(size_t)i].size(),
+            add_special,
+            parse_special);
         if (count < 0) {
             int64_t needed = -(int64_t)count;
             if (needed <= 0 || needed > max_tokens) {
-                Tcl_SetObjResult(interp, Tcl_ObjPrintf("text at index %d exceeds per-sequence embedding capacity", i));
+                Tcl_SetObjResult(interp,
+                    Tcl_ObjPrintf("text at index %d exceeds per-sequence embedding capacity", i));
                 return TCL_ERROR;
             }
-            try { token_lists[(size_t)i].resize((size_t)needed); }
-            catch (const std::bad_alloc &) { Tcl_SetObjResult(interp, Tcl_NewStringObj("Memory allocation failed while tokenizing embedding batch", -1)); return TCL_ERROR; }
-            count = llama_tokenize(state->vocab, text, text_length,
-                token_lists[(size_t)i].data(), (int32_t)token_lists[(size_t)i].size(), add_special, parse_special);
+            try {
+                token_lists[(size_t)i].resize((size_t)needed);
+            } catch (const std::bad_alloc &) {
+                Tcl_SetObjResult(interp,
+                    Tcl_NewStringObj(
+                        "Memory allocation failed while tokenizing embedding batch", -1));
+                return TCL_ERROR;
+            }
+            count = llama_tokenize(state->vocab,
+                text,
+                text_length,
+                token_lists[(size_t)i].data(),
+                (int32_t)token_lists[(size_t)i].size(),
+                add_special,
+                parse_special);
         }
         if (count <= 0 || count > max_tokens) {
-            Tcl_SetObjResult(interp, Tcl_ObjPrintf("tokenization at index %d failed or exceeded per-sequence capacity", i));
+            Tcl_SetObjResult(interp,
+                Tcl_ObjPrintf(
+                    "tokenization at index %d failed or exceeded per-sequence capacity", i));
             return TCL_ERROR;
         }
         token_lists[(size_t)i].resize((size_t)count);
@@ -4523,15 +7986,18 @@ static int Llama_EmbedBatch_Cmd(ClientData cd, Tcl_Interp *interp,
         sequence_storage[(size_t)i] = (llama_seq_id)i;
     }
     if (total_tokens > (size_t)std::numeric_limits<int32_t>::max()) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("embedding batch exceeds native int32 token capacity", -1));
+        Tcl_SetObjResult(
+            interp, Tcl_NewStringObj("embedding batch exceeds native int32 token capacity", -1));
         return TCL_ERROR;
     }
 
+    // --- P4. Populate native rows and evaluate once under scope guards
     LlamaOperation operation(state);
     EmbeddingBatchGuard batch_guard((int32_t)total_tokens);
     llama_batch &batch = batch_guard.batch;
     if (!batch.token || !batch.pos || !batch.n_seq_id || !batch.seq_id || !batch.logits) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("llama_batch_init failed to allocate native batch arrays", -1));
+        Tcl_SetObjResult(interp,
+            Tcl_NewStringObj("llama_batch_init failed to allocate native batch arrays", -1));
         return TCL_ERROR;
     }
     int32_t row = 0;
@@ -4546,52 +8012,61 @@ static int Llama_EmbedBatch_Cmd(ClientData cd, Tcl_Interp *interp,
         }
     }
     batch.n_tokens = row;
-    const bool use_encoder = llama_model_has_encoder(state->model) ||
-        !llama_get_causal_attn(state->ctx);
+    const bool use_encoder =
+        llama_model_has_encoder(state->model) || !llama_get_causal_attn(state->ctx);
     EmbeddingMemoryGuard memory_guard(state->ctx);
- #ifdef TCLLLAMA_TESTING
+#ifdef TCLLLAMA_TESTING
     ++tclllama_test_embedding_eval_calls;
 #endif
-    const int native_status = use_encoder
-        ? llama_encode(state->ctx, batch) : llama_decode(state->ctx, batch);
+    const int native_status =
+        use_encoder ? llama_encode(state->ctx, batch) : llama_decode(state->ctx, batch);
     if (native_status != 0) {
-        Tcl_SetObjResult(interp, Tcl_ObjPrintf("native embedding batch evaluation failed (status %d)", native_status));
+        Tcl_SetObjResult(interp,
+            Tcl_ObjPrintf("native embedding batch evaluation failed (status %d)", native_status));
         return TCL_ERROR;
     }
+    // --- P5. Copy ordered vectors, validate and normalize values, and build the Tcl result
     for (int i = 0; i < n_texts; ++i) {
         float *native_vector = llama_get_embeddings_seq(state->ctx, (llama_seq_id)i);
         if (!native_vector) {
-            Tcl_SetObjResult(interp, Tcl_ObjPrintf("native embedding output is missing for batch sequence %d", i));
+            Tcl_SetObjResult(interp,
+                Tcl_ObjPrintf("native embedding output is missing for batch sequence %d", i));
             return TCL_ERROR;
         }
-        std::copy(native_vector, native_vector + dimension,
-                  outputs.begin() + (size_t)i * (size_t)dimension);
+        std::copy(native_vector,
+            native_vector + dimension,
+            outputs.begin() + (size_t)i * (size_t)dimension);
     }
     for (int i = 0; i < n_texts; ++i) {
         float *begin = outputs.data() + (size_t)i * (size_t)dimension;
         double norm_squared = 0.0;
         for (int j = 0; j < dimension; ++j) {
             if (!std::isfinite(begin[j])) {
-                Tcl_SetObjResult(interp, Tcl_ObjPrintf("native embedding for batch sequence %d contains a non-finite value", i));
+                Tcl_SetObjResult(interp,
+                    Tcl_ObjPrintf(
+                        "native embedding for batch sequence %d contains a non-finite value", i));
                 return TCL_ERROR;
             }
             norm_squared += (double)begin[j] * (double)begin[j];
         }
         if (strcmp(normalization, "l2") == 0) {
             if (!(norm_squared > 0.0) || !std::isfinite(norm_squared)) {
-                Tcl_SetObjResult(interp, Tcl_ObjPrintf("cannot L2-normalize zero or non-finite batch embedding %d", i));
+                Tcl_SetObjResult(interp,
+                    Tcl_ObjPrintf("cannot L2-normalize zero or non-finite batch embedding %d", i));
                 return TCL_ERROR;
             }
             const double norm = std::sqrt(norm_squared);
-            for (int j = 0; j < dimension; ++j) begin[j] = (float)((double)begin[j] / norm);
+            for (int j = 0; j < dimension; ++j)
+                begin[j] = (float)((double)begin[j] / norm);
         }
     }
     Tcl_Obj *result = Tcl_NewListObj(0, NULL);
     try {
         for (int i = 0; i < n_texts; ++i) {
-            Tcl_ListObjAppendElement(interp, result, EmbeddingVectorObjFromData(
-                outputs.data() + (size_t)i * (size_t)dimension,
-                (size_t)dimension, format));
+            Tcl_ListObjAppendElement(interp,
+                result,
+                EmbeddingVectorObjFromData(
+                    outputs.data() + (size_t)i * (size_t)dimension, (size_t)dimension, format));
         }
     } catch (const std::exception &error) {
         Tcl_SetObjResult(interp, Tcl_NewStringObj(error.what(), -1));
@@ -4601,12 +8076,47 @@ static int Llama_EmbedBatch_Cmd(ClientData cd, Tcl_Interp *interp,
     return TCL_OK;
 }
 
+
+// ---------- Legacy initialization and handle release ----------
+
+/**
+ * @brief Implement legacy llama::init model_path ?n_ctx? ?-options dict?.
+ * @param[in] cd Unused Tcl client data.
+ * @param[in,out] interp Interpreter that owns the command and receives the result.
+ * @param[in] objc Two through five command words.
+ * @param[in,out] objv Borrowed Tcl command words. Conversions may cache representations.
+ * @retval TCL_OK A generation context command name is returned.
+ * @retval TCL_ERROR Invalid arity, path, context size, or options, or model or context creation
+ *     failure.
+ *
+ * Defaults to 4096 tokens, with explicit values between 512 and 32768.
+ * Accepts both model and context options. Loads a model and creates its first
+ * context without publishing a standalone model command. On normal return
+ * from context creation, releases the temporary model reference. A successful
+ * context retains its own model reference.
+ *
+ * @par Tcl error codes
+ * The initial word-count rejection sets a usage message directly.
+ * Tcl converts n_ctx and ParseInitOptions propagates conversion errors for model and context
+ * options. A conversion failure retains the error code supplied by Tcl, if set. Tcl error codes
+ * on these paths include {TCL VALUE INTEGER} for a noninteger passed to Tcl_GetIntFromObj; {TCL
+ * VALUE NUMBER} for some scalar conversion failures; {TCL VALUE LIST BRACE} for an unmatched
+ * opening brace in list input.
+ * Binding checks that set only a diagnostic message assign no structured error code of their
+ * own.
+ *
+ * @par Processing flow
+ * - P1. Validate the path, context size and combined options.
+ * - P2. Create the model and context, then release the temporary reference.
+ */
 static int Llama_Init_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     (void)cd;
     if (objc < 2 || objc > 5) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("Usage: llama::init model_path ?n_ctx? ?-options dict?", -1));
+        Tcl_SetObjResult(
+            interp, Tcl_NewStringObj("Usage: llama::init model_path ?n_ctx? ?-options dict?", -1));
         return TCL_ERROR;
     }
+    // --- P1. Validate the path, context size and combined options
     const char *model_path = Tcl_GetString(objv[1]);
     if (!model_path[0]) {
         Tcl_SetObjResult(interp, Tcl_NewStringObj("model_path must not be empty", -1));
@@ -4615,7 +8125,8 @@ static int Llama_Init_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *
     int n_ctx = 4096;
     int next_arg = 2;
     if (next_arg < objc && strcmp(Tcl_GetString(objv[next_arg]), "-options") != 0) {
-        if (Tcl_GetIntFromObj(interp, objv[next_arg], &n_ctx) != TCL_OK) return TCL_ERROR;
+        if (Tcl_GetIntFromObj(interp, objv[next_arg], &n_ctx) != TCL_OK)
+            return TCL_ERROR;
         if (n_ctx < 512 || n_ctx > 32768) {
             Tcl_SetObjResult(interp, Tcl_NewStringObj("n_ctx must be between 512 and 32768", -1));
             return TCL_ERROR;
@@ -4628,44 +8139,126 @@ static int Llama_Init_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *
             Tcl_SetObjResult(interp, Tcl_NewStringObj("expected ?-options dict? after n_ctx", -1));
             return TCL_ERROR;
         }
-        if (ParseInitOptions(interp, objv[next_arg + 1], &options) != TCL_OK) return TCL_ERROR;
+        if (ParseInitOptions(interp, objv[next_arg + 1], &options) != TCL_OK)
+            return TCL_ERROR;
     }
+    // --- P2. Create the model and context, then release the temporary reference
     LlamaModelOwner *owner = LoadModelOwner(interp, model_path, options);
-    if (!owner) return TCL_ERROR;
+    if (!owner)
+        return TCL_ERROR;
     int result = CreateContextHandle(interp, owner, n_ctx, options);
-    ModelOwnerRelease(owner);  /* Drop the temporary reference used by init. */
+    ModelOwnerRelease(owner); /* Drop the temporary reference used by init. */
     return result;
 }
 
+/**
+ * @brief Release a context command through llama::free handle.
+ * @param[in] cd Unused Tcl client data.
+ * @param[in,out] interp Interpreter that owns the command and receives the result.
+ * @param[in] objc Exactly two command words.
+ * @param[in,out] objv Borrowed Tcl command words. Conversions may cache representations.
+ * @retval TCL_OK Handle validation passed and token deletion was requested.
+ * @retval TCL_ERROR The word count or context validation failed before deletion.
+ *
+ * @par Tcl result
+ * A valid invocation leaves an empty Tcl result.
+ *
+ * @par Errors
+ * An incorrect word count sets "Usage: llama::free handle" directly.
+ * The usage branch assigns the message without setting a structured error code.
+ * Validation reports "Invalid handle" or "Model is busy in another context".
+ * Generation and embedding handles are accepted, including the busy handle
+ * of the active operation.
+ *
+ * @par Side effects
+ * Requests deletion by command token and discards Tcl_DeleteCommandFromToken's
+ * status. TCL_OK therefore reports the request, without confirming deletion.
+ * On actual deletion, Tcl invalidates the command and its deletion callback
+ * clears the stored token, marks the context closing, and schedules native
+ * cleanup. Outstanding preserves can defer cleanup. Destruction releases the
+ * context's model reference.
+ */
 static int Llama_Free_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     if (objc != 2) {
         Tcl_SetObjResult(interp, Tcl_NewStringObj("Usage: llama::free handle", -1));
         return TCL_ERROR;
     }
-    
+
     LlamaState *state = GetLlamaState(interp, objv[1], true, true);
-    if (!state) return TCL_ERROR;
+    if (!state)
+        return TCL_ERROR;
     Tcl_DeleteCommandFromToken(interp, state->command);
     return TCL_OK;
 }
 
-static int Llama_ContextFree_Cmd(ClientData cd, Tcl_Interp *interp,
-                                 int objc, Tcl_Obj *const objv[]) {
+/**
+ * @brief Release one context through llama::context_free contextHandle.
+ * @param[in] cd Unused Tcl client data.
+ * @param[in,out] interp Interpreter that owns the command and receives the result.
+ * @param[in] objc Exactly two command words.
+ * @param[in,out] objv Borrowed Tcl command words. Conversions may cache representations.
+ * @retval TCL_OK The delegated release validated the handle and requested deletion.
+ * @retval TCL_ERROR The delegated word-count or context validation failed before deletion.
+ *
+ * @par Tcl result
+ * A valid invocation leaves an empty Tcl result.
+ *
+ * @par Errors
+ * Arity errors use the delegated usage message "Usage: llama::free handle".
+ * The usage branch assigns the message without setting a structured error code.
+ * Validation reports "Invalid handle" or "Model is busy in another context",
+ * with the same generation, embedding, and busy-handle rules as Llama_Free_Cmd.
+ *
+ * @par Side effects
+ * Delegates token deletion to Llama_Free_Cmd, which discards the deletion status.
+ * TCL_OK leaves the effective deletion status unreported. If Tcl deletes the
+ * command, it invalidates the handle and schedules context destruction, which
+ * can be deferred by an active preserve and releases the context's model reference.
+ */
+static int Llama_ContextFree_Cmd(
+    ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     return Llama_Free_Cmd(cd, interp, objc, objv);
 }
 
-static int Llama_ModelFree_Cmd(ClientData cd, Tcl_Interp *interp,
-                               int objc, Tcl_Obj *const objv[]) {
+/**
+ * @brief Release the model command through llama::model_free model_handle.
+ * @param[in] cd Unused Tcl client data.
+ * @param[in,out] interp Interpreter that owns the command and receives the result.
+ * @param[in] objc Exactly two command words.
+ * @param[in,out] objv Borrowed Tcl command words. Conversions may cache representations.
+ * @retval TCL_OK Model and ownership checks passed and token deletion was requested.
+ * @retval TCL_ERROR The word count, model, or ownership validation failed before deletion.
+ *
+ * @par Tcl result
+ * A valid invocation leaves an empty Tcl result.
+ *
+ * @par Errors
+ * An incorrect word count uses Tcl_WrongNumArgs with "model_handle"
+ * and sets the Tcl error code {TCL WRONGARGS}. Validation reports an invalid
+ * or busy model handle, or rejects an owner with a nonzero context count or
+ * a reference count other than one. The ownership diagnostic reports that
+ * contexts or adapters still reference the model.
+ *
+ * @par Side effects
+ * Requests deletion by command token and discards Tcl_DeleteCommandFromToken's
+ * status. TCL_OK therefore reports the request, without confirming deletion.
+ * On actual deletion, the callback clears the token, marks the owner closing,
+ * and releases the command's model reference. Releasing the last reference
+ * destroys the native model and its owned load options.
+ */
+static int Llama_ModelFree_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     (void)cd;
     if (objc != 2) {
         Tcl_WrongNumArgs(interp, 1, objv, "model_handle");
         return TCL_ERROR;
     }
     LlamaModelOwner *owner = GetLlamaModelOwner(interp, objv[1]);
-    if (!owner) return TCL_ERROR;
+    if (!owner)
+        return TCL_ERROR;
     if (owner->context_count != 0 || owner->references != 1) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj(
-            "Cannot free model while contexts or adapters still reference it", -1));
+        Tcl_SetObjResult(interp,
+            Tcl_NewStringObj(
+                "Cannot free model while contexts or adapters still reference it", -1));
         return TCL_ERROR;
     }
     Tcl_DeleteCommandFromToken(interp, owner->command);
@@ -4673,35 +8266,123 @@ static int Llama_ModelFree_Cmd(ClientData cd, Tcl_Interp *interp,
 }
 
 /* Temporary Tcl values must also be released if a C++ allocation throws. */
+// ---------- Tcl values and LoRA ownership ----------
+
+/**
+ * @brief Hold one Tcl object reference for the lifetime of a local scope.
+ * Callers can publish the object to Tcl while the guard retains its own
+ * reference. The guard also releases it when C++ stack unwinding occurs.
+ */
 struct ScopedTclValue {
-    Tcl_Obj *obj;
-    explicit ScopedTclValue(Tcl_Obj *value) : obj(value) { Tcl_IncrRefCount(obj); }
-    ~ScopedTclValue() { Tcl_DecrRefCount(obj); }
+    Tcl_Obj *obj; ///< Object held by the guard reference.
+    /**
+     * @brief Acquire one reference to an existing Tcl object.
+     * @param[in,out] value Live non-null Tcl object.
+     */
+    explicit ScopedTclValue(Tcl_Obj *value) : obj(value) {
+        Tcl_IncrRefCount(obj);
+    }
+    /**
+     * @brief Release the guard reference and let Tcl destroy an unreferenced object.
+     */
+    ~ScopedTclValue() {
+        Tcl_DecrRefCount(obj);
+    }
 };
 
-/* LoRA ownership is interpreter-local; context attachments survive command deletion. */
-static LoraOwner *GetLora(Tcl_Interp *interp,Tcl_Obj *obj) {
+/**
+ * @brief Borrow LoRA client data from a command in the given interpreter.
+ * @param[in,out] interp Interpreter used for lookup and the invalid-handle diagnostic.
+ * @param[in] obj Borrowed Tcl object naming the command.
+ * @return Borrowed owner when lookup succeeds and objProc is LoraHandleCmd,
+ *         or null on failed lookup or callback mismatch.
+ * This checks the object callback only. Callers perform attachment and
+ * model checks separately. The borrowed owner is not retained by lookup.
+ */
+static LoraOwner *GetLora(Tcl_Interp *interp, Tcl_Obj *obj) {
     Tcl_CmdInfo info;
-    if (Tcl_GetCommandInfo(interp,Tcl_GetString(obj),&info) && info.objProc==LoraHandleCmd) return (LoraOwner *)info.objClientData;
-    Tcl_SetObjResult(interp,Tcl_NewStringObj("invalid LoRA handle",-1)); return NULL;
+    if (Tcl_GetCommandInfo(interp, Tcl_GetString(obj), &info) && info.objProc == LoraHandleCmd)
+        return (LoraOwner *)info.objClientData;
+    Tcl_SetObjResult(interp, Tcl_NewStringObj("invalid LoRA handle", -1));
+    return NULL;
 }
-static int Llama_Lora_Cmd(ClientData,Tcl_Interp *interp,int objc,Tcl_Obj *const objv[]) {
-    if(objc<3){Tcl_WrongNumArgs(interp,1,objv,"load|free|info|apply handle ?args?");return TCL_ERROR;}
-    const char *op=Tcl_GetString(objv[1]);
+/**
+ * @brief Load, query, attach, or release adapters through llama::lora.
+ * @details Tclllama_Init supplies NULL as the unnamed ClientData. This callback ignores it.
+ * @param[in,out] interp Interpreter used for lookup, conversion, and results.
+ * @param[in] objc Three or four command words, depending on the operation.
+ * @param[in,out] objv Borrowed Tcl arguments. Conversion may cache representations.
+ * @retval TCL_OK Load returns the generated command name, info a dictionary, and apply
+ *     and free an empty Tcl result.
+ * @retval TCL_ERROR Invalid arity, operation, handle, or options, incompatible state, checked
+ *     native failure, or caught standard exception.
+ *
+ * load takes a model handle and a native GGUF adapter path. The adapter owner
+ * retains the model, and the new command is intended to own the initial adapter
+ * reference. The current load path does not check the command registration result.
+ * Name allocation uses a process-wide sequence with no synchronization.
+ *
+ * apply takes a generation context and a list of {adapterHandle scale} pairs.
+ * The context must be idle and synchronized, with all native sequences empty
+ * and no snapshot or pending KV edit. Adapters must belong to that model and
+ * may appear once. Scales must be finite and within float32 magnitude.
+ * An empty list removes all attachments. The replacement context is made
+ * with current controls. Each new attachment retains a reference. After the
+ * context is replaced, the old native context is freed before detaching old
+ * adapter references. The pinned native setter returns zero on normal return.
+ *
+ * info and free reject a busy model. info copies borrowed aLoRA invocation
+ * token IDs and string metadata, omitting entries whose native sizing fails.
+ * free requires the sole command reference. It requests deletion by name and
+ * ignores the deletion return status. Direct command deletion releases the
+ * command reference while existing context attachments retain the adapter.
+ *
+ * @par Tcl error codes
+ * The initial word-count guard uses Tcl_WrongNumArgs and {TCL WRONGARGS}. Later operation or
+ * operand-count checks may produce a binding diagnostic instead.
+ * The apply list, each adapter pair, and each scale are converted by Tcl. A conversion failure
+ * retains the error code supplied by Tcl, if set. Tcl error codes on these paths include {TCL
+ * VALUE NUMBER} for some scalar conversion failures; {TCL VALUE LIST BRACE} for an unmatched
+ * opening brace in list input.
+ * Binding checks that set only a diagnostic message assign no structured error code of their
+ * own.
+ *
+ * @par Processing flow
+ * - P1. Load native adapter data and publish the handle.
+ * - P2. Check context state and collect validated adapter and scale pairs.
+ * - P3. Prepare a replacement and transfer the new attachment references.
+ * - P4. Release an unattached command or copy adapter metadata.
+ */
+static int Llama_Lora_Cmd(ClientData, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
+    if (objc < 3) {
+        Tcl_WrongNumArgs(interp, 1, objv, "load|free|info|apply handle ?args?");
+        return TCL_ERROR;
+    }
+    const char *op = Tcl_GetString(objv[1]);
     try {
-        if(!strcmp(op,"load") && objc==4){
-            LlamaModelOwner *m=GetLlamaModelOwner(interp,objv[2]);if(!m)return TCL_ERROR;
-            std::unique_ptr<LoraOwner> a(new LoraOwner{m,NULL,1});
-            a->adapter=llama_adapter_lora_init(m->model,Tcl_GetString(objv[3]));
-            if(!a->adapter){Tcl_SetObjResult(interp,Tcl_NewStringObj("native LoRA load failed",-1));return TCL_ERROR;}
-            std::unique_ptr<llama_adapter_lora,NativeLoraDeleter> guard(a->adapter);
-            static uint64_t serial=0;std::string name;
-            do { name="::llama::lora_"+std::to_string(++serial); } while(Tcl_FindCommand(interp,name.c_str(),NULL,0));
+        // --- P1. Load native adapter data and publish the handle
+        if (!strcmp(op, "load") && objc == 4) {
+            LlamaModelOwner *m = GetLlamaModelOwner(interp, objv[2]);
+            if (!m)
+                return TCL_ERROR;
+            std::unique_ptr<LoraOwner> a(new LoraOwner{m, NULL, 1});
+            a->adapter = llama_adapter_lora_init(m->model, Tcl_GetString(objv[3]));
+            if (!a->adapter) {
+                Tcl_SetObjResult(interp, Tcl_NewStringObj("native LoRA load failed", -1));
+                return TCL_ERROR;
+            }
+            std::unique_ptr<llama_adapter_lora, NativeLoraDeleter> guard(a->adapter);
+            static uint64_t serial = 0;
+            std::string name;
+            do {
+                name = "::llama::lora_" + std::to_string(++serial);
+            } while (Tcl_FindCommand(interp, name.c_str(), NULL, 0));
             guard.release();
             ++m->references;
             Tcl_CreateObjCommand(interp,name.c_str(),LoraHandleCmd,a.release(),DeleteLora);
             Tcl_SetObjResult(interp,Tcl_NewStringObj(name.c_str(),-1));return TCL_OK;
         }
+        // --- P2. Check context state and collect validated adapter and scale pairs
         if(!strcmp(op,"apply") && objc==4){
             LlamaState *state=GetLlamaState(interp,objv[2]);if(!state)return TCL_ERROR;
             if(state->snapshot || state->native_state_only || state->sequence_fork_pending){Tcl_SetObjResult(interp,Tcl_NewStringObj("adapter changes require synchronized empty context without snapshot or pending fork",-1));return TCL_ERROR;}
@@ -4719,6 +8400,7 @@ static int Llama_Lora_Cmd(ClientData,Tcl_Interp *interp,int objc,Tcl_Obj *const 
                 for(auto &old:*next)if(old.first==a){Tcl_SetObjResult(interp,Tcl_NewStringObj("duplicate adapter",-1));return TCL_ERROR;}
                 next->push_back({a,(float)scale});native.push_back(a->adapter);scales.push_back((float)scale);
             }
+            // --- P3. Prepare a replacement and transfer the new attachment references
             std::unique_ptr<llama_context,decltype(&llama_free)> replacement(CreateConfiguredContext(state),llama_free);
             if(!replacement) {Tcl_SetObjResult(interp,Tcl_NewStringObj("could not prepare replacement context",-1));return TCL_ERROR;}
             if(llama_set_adapters_lora(replacement.get(),native.data(),native.size(),scales.data())!=0){Tcl_SetObjResult(interp,Tcl_NewStringObj("native adapter application failed",-1));return TCL_ERROR;}
@@ -4728,6 +8410,7 @@ static int Llama_Lora_Cmd(ClientData,Tcl_Interp *interp,int objc,Tcl_Obj *const 
             state->adapters=next.release();
             return TCL_OK;
         }
+        // --- P4. Release an unattached command or copy adapter metadata
         LoraOwner *a=GetLora(interp,objv[2]);if(!a)return TCL_ERROR;
         if(a->model->busy){Tcl_SetObjResult(interp,Tcl_NewStringObj("model is busy",-1));return TCL_ERROR;}
         if(!strcmp(op,"free") && objc==3){
@@ -4739,55 +8422,130 @@ static int Llama_Lora_Cmd(ClientData,Tcl_Interp *interp,int objc,Tcl_Obj *const 
             const llama_token *ids=llama_adapter_get_alora_invocation_tokens(a->adapter);
             if(count>(uint64_t)std::numeric_limits<int>::max()){Tcl_SetObjResult(interp,Tcl_NewStringObj("invocation tokens exceed Tcl limits",-1));return TCL_ERROR;}
             ScopedTclValue result(Tcl_NewDictObj());
-            Tcl_Obj *d=result.obj,*tokens=Tcl_NewListObj(0,NULL);
-            for(uint64_t i=0;i<count;++i)Tcl_ListObjAppendElement(interp,tokens,Tcl_NewIntObj(ids[i]));
-            Tcl_DictObjPut(interp,d,Tcl_NewStringObj("invocation_tokens",-1),tokens);
-            Tcl_Obj *meta=Tcl_NewDictObj();
-            Tcl_DictObjPut(interp,d,Tcl_NewStringObj("metadata",-1),meta);
-            for(int i=0;i<llama_adapter_meta_count(a->adapter);++i){
-                int k=llama_adapter_meta_key_by_index(a->adapter,i,NULL,0),v=llama_adapter_meta_val_str_by_index(a->adapter,i,NULL,0);
-                if(k<0||v<0)continue;
-                std::vector<char>kb(k+1),vb(v+1);
-                llama_adapter_meta_key_by_index(a->adapter,i,kb.data(),kb.size());llama_adapter_meta_val_str_by_index(a->adapter,i,vb.data(),vb.size());
-                Tcl_DictObjPut(interp,meta,Tcl_NewStringObj(kb.data(),k),Tcl_NewStringObj(vb.data(),v));
+            Tcl_Obj *d = result.obj, *tokens = Tcl_NewListObj(0, NULL);
+            for (uint64_t i = 0; i < count; ++i)
+                Tcl_ListObjAppendElement(interp, tokens, Tcl_NewIntObj(ids[i]));
+            Tcl_DictObjPut(interp, d, Tcl_NewStringObj("invocation_tokens", -1), tokens);
+            Tcl_Obj *meta = Tcl_NewDictObj();
+            Tcl_DictObjPut(interp, d, Tcl_NewStringObj("metadata", -1), meta);
+            for (int i = 0; i < llama_adapter_meta_count(a->adapter); ++i) {
+                int k = llama_adapter_meta_key_by_index(a->adapter, i, NULL, 0),
+                    v = llama_adapter_meta_val_str_by_index(a->adapter, i, NULL, 0);
+                if (k < 0 || v < 0)
+                    continue;
+                std::vector<char> kb(k + 1), vb(v + 1);
+                llama_adapter_meta_key_by_index(a->adapter, i, kb.data(), kb.size());
+                llama_adapter_meta_val_str_by_index(a->adapter, i, vb.data(), vb.size());
+                Tcl_DictObjPut(
+                    interp, meta, Tcl_NewStringObj(kb.data(), k), Tcl_NewStringObj(vb.data(), v));
             }
-            Tcl_DictObjPut(interp,d,Tcl_NewStringObj("metadata",-1),meta);Tcl_SetObjResult(interp,d);return TCL_OK;
+            Tcl_DictObjPut(interp, d, Tcl_NewStringObj("metadata", -1), meta);
+            Tcl_SetObjResult(interp, d);
+            return TCL_OK;
         }
-    }catch(const std::exception &e){Tcl_SetObjResult(interp,Tcl_NewStringObj(e.what(),-1));return TCL_ERROR;}
-    Tcl_SetObjResult(interp,Tcl_NewStringObj("invalid lora operation or arguments",-1));return TCL_ERROR;
+    } catch (const std::exception &e) {
+        Tcl_SetObjResult(interp, Tcl_NewStringObj(e.what(), -1));
+        return TCL_ERROR;
+    }
+    Tcl_SetObjResult(interp, Tcl_NewStringObj("invalid lora operation or arguments", -1));
+    return TCL_ERROR;
 }
 
-/* Context controls use the existing busy/model guard and retain no Tcl objects. */
-static int Llama_ContextControl_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
+
+// ---------- Context controls and loaded model metadata ----------
+
+/**
+ * @brief Query or change a generation context through llama::context_control handle operation.
+ * @param[in] cd Unused Tcl client data.
+ * @param[in,out] interp Interpreter used for lookup, conversion, and results.
+ * @param[in] objc At least three words, with operation-specific arity.
+ * @param[in,out] objv Borrowed Tcl arguments. Conversion may cache representations.
+ * @retval TCL_OK A Boolean for causal_attn, a pair for threads, or empty for synchronize and
+ *     control_vector.
+ * @retval TCL_ERROR Invalid arity, operation, context, mode, ranges, or state, or checked
+ *     native or allocation failure.
+ *
+ * causal_attn reads the effective native flag. synchronize waits for queued work.
+ * threads optionally changes inference and batch thread counts (each 1 through
+ * 256) and updates the saved configuration used by replacement contexts.
+ * It returns effective native counts in inference, batch order.
+ *
+ * control_vector takes a Tcl list and optional inclusive first and last layers.
+ * An active vector requires n_embd * (n_layer - 1) finite float32 components,
+ * one block per nonzero layer, even for a restricted interval. Layer bounds
+ * default to 1 and n_layer - 1 and require 1 <= first <= last < n_layer.
+ * An empty list removes the vector, subject to the same layer bounds.
+ * This operation requires synchronized empty native memory with no snapshot or
+ * pending KV edit. It prepares a new configured context before applying the
+ * change and transferring the context and owned data. Tcl input is borrowed
+ * only for the call. Checked failures before transfer preserve the old state.
+ *
+ * @par Tcl error codes
+ * The initial word-count guard uses Tcl_WrongNumArgs and {TCL WRONGARGS}. Later operation or
+ * operand-count checks may produce a binding diagnostic instead.
+ * Tcl converts thread counts, the control-vector list, optional layer bounds, and float
+ * coefficients. A conversion failure retains the error code supplied by Tcl, if set. Tcl error
+ * codes on these paths include {TCL VALUE INTEGER} for a noninteger passed to Tcl_GetIntFromObj;
+ * {TCL VALUE NUMBER} for some scalar conversion failures; {TCL VALUE LIST BRACE} for an
+ * unmatched opening brace in list input.
+ * Binding checks that set only a diagnostic message assign no structured error code of their
+ * own.
+ *
+ * @par Processing flow
+ * - P1. Handle effective attention, synchronization and thread queries or updates.
+ * - P2. Check empty memory, layer interval and coefficient count.
+ * - P3. Convert coefficients and apply to a temporary context before installation.
+ */
+static int Llama_ContextControl_Cmd(
+    ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     (void)cd;
-    if (objc < 3) { Tcl_WrongNumArgs(interp, 1, objv, "handle threads|synchronize|causal_attn|control_vector ?args?"); return TCL_ERROR; }
+    if (objc < 3) {
+        Tcl_WrongNumArgs(
+            interp, 1, objv, "handle threads|synchronize|causal_attn|control_vector ?args?");
+        return TCL_ERROR;
+    }
     LlamaState *state = GetLlamaState(interp, objv[1]);
-    if (!state) return TCL_ERROR;
+    if (!state)
+        return TCL_ERROR;
+    // --- P1. Handle effective attention, synchronization and thread queries or updates
     const char *op = Tcl_GetString(objv[2]);
     if (strcmp(op, "causal_attn") == 0 && objc == 3) {
-        Tcl_SetObjResult(interp,Tcl_NewBooleanObj(llama_get_causal_attn(state->ctx)));return TCL_OK;
+        Tcl_SetObjResult(interp, Tcl_NewBooleanObj(llama_get_causal_attn(state->ctx)));
+        return TCL_OK;
     }
     if (strcmp(op, "synchronize") == 0 && objc == 3) {
-        llama_synchronize(state->ctx); return TCL_OK;
+        llama_synchronize(state->ctx);
+        return TCL_OK;
     }
     if (strcmp(op, "threads") == 0 && (objc == 3 || objc == 5)) {
         if (objc == 5) {
             int a, b;
-            if (Tcl_GetIntFromObj(interp,objv[3],&a) != TCL_OK || Tcl_GetIntFromObj(interp,objv[4],&b) != TCL_OK) return TCL_ERROR;
-            if (a < 1 || a > 256 || b < 1 || b > 256) { Tcl_SetObjResult(interp,Tcl_NewStringObj("threads must be between 1 and 256",-1)); return TCL_ERROR; }
-            llama_set_n_threads(state->ctx,a,b);
-            state->context_params.n_threads=a; state->context_params.n_threads_batch=b;
+            if (Tcl_GetIntFromObj(interp, objv[3], &a) != TCL_OK ||
+                Tcl_GetIntFromObj(interp, objv[4], &b) != TCL_OK)
+                return TCL_ERROR;
+            if (a < 1 || a > 256 || b < 1 || b > 256) {
+                Tcl_SetObjResult(interp, Tcl_NewStringObj("threads must be between 1 and 256", -1));
+                return TCL_ERROR;
+            }
+            llama_set_n_threads(state->ctx, a, b);
+            state->context_params.n_threads = a;
+            state->context_params.n_threads_batch = b;
         }
-        Tcl_Obj *items[] = {Tcl_NewIntObj(llama_n_threads(state->ctx)), Tcl_NewIntObj(llama_n_threads_batch(state->ctx))};
-        Tcl_SetObjResult(interp,Tcl_NewListObj(2,items)); return TCL_OK;
+        Tcl_Obj *items[] = {Tcl_NewIntObj(llama_n_threads(state->ctx)),
+            Tcl_NewIntObj(llama_n_threads_batch(state->ctx))};
+        Tcl_SetObjResult(interp, Tcl_NewListObj(2, items));
+        return TCL_OK;
     }
-    if (strcmp(op,"control_vector") == 0 && (objc == 4 || objc == 6)) {
+    // --- P2. Check empty memory, layer interval and coefficient count
+    if (strcmp(op, "control_vector") == 0 && (objc == 4 || objc == 6)) {
         if (state->native_state_only || state->sequence_fork_pending || state->snapshot) {
             Tcl_SetObjResult(interp,Tcl_NewStringObj("control vector changes require synchronized memory and no snapshot or pending fork",-1)); return TCL_ERROR;
         }
-        for (uint32_t i=0;i<llama_n_seq_max(state->ctx);++i) {
-            if (llama_memory_seq_pos_max(llama_get_memory(state->ctx),i) >= 0) {
-                Tcl_SetObjResult(interp,Tcl_NewStringObj("clear_cache before changing control vectors",-1)); return TCL_ERROR;
+        for (uint32_t i = 0; i < llama_n_seq_max(state->ctx); ++i) {
+            if (llama_memory_seq_pos_max(llama_get_memory(state->ctx), i) >= 0) {
+                Tcl_SetObjResult(
+                    interp, Tcl_NewStringObj("clear_cache before changing control vectors", -1));
+                return TCL_ERROR;
             }
         }
         int count; Tcl_Obj **items;
@@ -4798,13 +8556,19 @@ static int Llama_ContextControl_Cmd(ClientData cd, Tcl_Interp *interp, int objc,
         if ((count && (size_t)count != (size_t)dim*(layers-1)) || first < 1 || last < first || last >= layers) {
             Tcl_SetObjResult(interp,Tcl_NewStringObj("expected n_embd * (n_layer - 1) floats and layers 1 <= first <= last < n_layer",-1)); return TCL_ERROR;
         }
+        // --- P3. Convert coefficients and apply to a temporary context before installation
         try {
             std::unique_ptr<std::vector<float> > data(new std::vector<float>(count));
             for (int i=0;i<count;++i) {
                 double value;
-                if (Tcl_GetDoubleFromObj(interp,items[i],&value) != TCL_OK) return TCL_ERROR;
-                if (!std::isfinite(value) || fabs(value)>std::numeric_limits<float>::max()) { Tcl_SetObjResult(interp,Tcl_NewStringObj("control values must be finite float32 numbers",-1)); return TCL_ERROR; }
-                (*data)[i]=(float)value;
+                if (Tcl_GetDoubleFromObj(interp, items[i], &value) != TCL_OK)
+                    return TCL_ERROR;
+                if (!std::isfinite(value) || fabs(value) > std::numeric_limits<float>::max()) {
+                    Tcl_SetObjResult(interp,
+                        Tcl_NewStringObj("control values must be finite float32 numbers", -1));
+                    return TCL_ERROR;
+                }
+                (*data)[i] = (float)value;
             }
             std::unique_ptr<llama_context,decltype(&llama_free)> replacement(CreateConfiguredContext(state),llama_free);
             if(!replacement) {Tcl_SetObjResult(interp,Tcl_NewStringObj("could not prepare replacement context",-1));return TCL_ERROR;}
@@ -4815,63 +8579,179 @@ static int Llama_ContextControl_Cmd(ClientData cd, Tcl_Interp *interp, int objc,
             state->control_start=first; state->control_end=last;
             llama_context *old=state->ctx; state->ctx=replacement.release(); llama_free(old);
             return TCL_OK;
-        } catch (const std::exception &e) { Tcl_SetObjResult(interp,Tcl_NewStringObj(e.what(),-1)); return TCL_ERROR; }
+        } catch (const std::exception &e) {
+            Tcl_SetObjResult(interp, Tcl_NewStringObj(e.what(), -1));
+            return TCL_ERROR;
+        }
     }
-    Tcl_SetObjResult(interp,Tcl_NewStringObj("invalid context_control operation or arguments",-1)); return TCL_ERROR;
+    Tcl_SetObjResult(
+        interp, Tcl_NewStringObj("invalid context_control operation or arguments", -1));
+    return TCL_ERROR;
 }
 
-/* Scalar metadata API: dynamic buffers preserve complete native strings. */
-static int Llama_ModelMeta_Cmd(ClientData cd,Tcl_Interp *interp,int objc,Tcl_Obj *const objv[]) {
+/**
+ * @brief Read scalar model metadata through llama::model_meta model_handle operation.
+ * @param[in] cd Unused Tcl client data.
+ * @param[in,out] interp Interpreter used for lookup, conversion, and results.
+ * @param[in] objc Three words for count or keys, or four for get or index.
+ * @param[in,out] objv Borrowed Tcl arguments. Conversion may cache representations.
+ * @retval TCL_OK An integer for count, a list for keys, a string for get, or a
+ *     two-element key/value list for index.
+ * @retval TCL_ERROR Invalid arity, invalid or busy model, unsupported operation, index or key
+ *     error, or caught standard exception.
+ *
+ * count and keys use the native loaded-model metadata index. index takes a
+ * zero-based index below count and returns key and string value. get selects
+ * a scalar by key. The local value lambda queries the required byte length
+ * by index, copies the native C string through a local buffer, and returns an
+ * empty Tcl string if the initial query fails. Tcl owns the result copies.
+ * This path exposes the model's scalar string view and has no typed array
+ * representation. Bytes after a native C-string terminator are unavailable.
+ * The query modifies neither model nor inference state.
+ *
+ * @par Tcl error codes
+ * The initial word-count guard uses Tcl_WrongNumArgs and {TCL WRONGARGS}. Later operation or
+ * operand-count checks may produce a binding diagnostic instead.
+ * The index operation propagates Tcl integer conversion errors, including {TCL VALUE INTEGER}
+ * for a noninteger index. A converted index outside the metadata range is a separate validation
+ * error.
+ * Binding checks that set only a diagnostic message assign no structured error code of their
+ * own.
+ *
+ * @par Processing flow
+ * - P1. Resolve the loaded-model metadata count.
+ * - P2. Copy native metadata strings for key and indexed queries.
+ * - P3. Resolve a scalar by key and copy its string representation.
+ */
+static int Llama_ModelMeta_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     (void)cd;
-    if (objc != 3 && objc != 4) { Tcl_WrongNumArgs(interp,1,objv,"model_handle count|keys|get|index ?keyOrIndex?"); return TCL_ERROR; }
-    LlamaModelOwner *owner=GetLlamaModelOwner(interp,objv[1]); if (!owner) return TCL_ERROR;
-    const char *op=Tcl_GetString(objv[2]); int count=llama_model_meta_count(owner->model);
-    if (!strcmp(op,"count") && objc==3) { Tcl_SetObjResult(interp,Tcl_NewIntObj(count)); return TCL_OK; }
+    if (objc != 3 && objc != 4) {
+        Tcl_WrongNumArgs(interp, 1, objv, "model_handle count|keys|get|index ?keyOrIndex?");
+        return TCL_ERROR;
+    }
+    LlamaModelOwner *owner = GetLlamaModelOwner(interp, objv[1]);
+    if (!owner)
+        return TCL_ERROR;
+    // --- P1. Resolve the loaded-model metadata count
+    const char *op = Tcl_GetString(objv[2]);
+    int count = llama_model_meta_count(owner->model);
+    if (!strcmp(op, "count") && objc == 3) {
+        Tcl_SetObjResult(interp, Tcl_NewIntObj(count));
+        return TCL_OK;
+    }
     try {
-        auto value=[&](int index,bool key) -> Tcl_Obj * {
-            int n= key ? llama_model_meta_key_by_index(owner->model,index,NULL,0) : llama_model_meta_val_str_by_index(owner->model,index,NULL,0);
-            if(n<0) return Tcl_NewStringObj("",0);
-            std::vector<char> b((size_t)n+1);
-            if(key) llama_model_meta_key_by_index(owner->model,index,b.data(),b.size()); else llama_model_meta_val_str_by_index(owner->model,index,b.data(),b.size());
-            return Tcl_NewStringObj(b.data(),n);
+        // --- P2. Copy native metadata strings for key and indexed queries
+        /* Function: value
+         * Borrows the captured model owner and the zero-based index for this call.
+         * key selects the name rather than the value. Returns a new Tcl string.
+         * A failed size query yields an empty string. Allocation may throw.
+         */
+        auto value = [&](int index, bool key) -> Tcl_Obj * {
+            int n = key ? llama_model_meta_key_by_index(owner->model, index, NULL, 0)
+                        : llama_model_meta_val_str_by_index(owner->model, index, NULL, 0);
+            if (n < 0)
+                return Tcl_NewStringObj("", 0);
+            std::vector<char> b((size_t)n + 1);
+            if (key)
+                llama_model_meta_key_by_index(owner->model, index, b.data(), b.size());
+            else
+                llama_model_meta_val_str_by_index(owner->model, index, b.data(), b.size());
+            return Tcl_NewStringObj(b.data(), n);
         };
-        if (!strcmp(op,"keys") && objc==3) {
-            ScopedTclValue result(Tcl_NewListObj(0,NULL)); Tcl_Obj *list=result.obj; for(int i=0;i<count;++i) Tcl_ListObjAppendElement(interp,list,value(i,true)); Tcl_SetObjResult(interp,list); return TCL_OK;
+        if (!strcmp(op, "keys") && objc == 3) {
+            ScopedTclValue result(Tcl_NewListObj(0, NULL));
+            Tcl_Obj *list = result.obj;
+            for (int i = 0; i < count; ++i)
+                Tcl_ListObjAppendElement(interp, list, value(i, true));
+            Tcl_SetObjResult(interp, list);
+            return TCL_OK;
         }
-        if (!strcmp(op,"index") && objc==4) {
-            int i; if(Tcl_GetIntFromObj(interp,objv[3],&i)!=TCL_OK)return TCL_ERROR;
-            if(i<0||i>=count){Tcl_SetObjResult(interp,Tcl_NewStringObj("metadata index out of range",-1));return TCL_ERROR;}
-            Tcl_Obj *pair[]={value(i,true),value(i,false)};Tcl_SetObjResult(interp,Tcl_NewListObj(2,pair));return TCL_OK;
+        if (!strcmp(op, "index") && objc == 4) {
+            int i;
+            if (Tcl_GetIntFromObj(interp, objv[3], &i) != TCL_OK)
+                return TCL_ERROR;
+            if (i < 0 || i >= count) {
+                Tcl_SetObjResult(interp, Tcl_NewStringObj("metadata index out of range", -1));
+                return TCL_ERROR;
+            }
+            Tcl_Obj *pair[] = {value(i, true), value(i, false)};
+            Tcl_SetObjResult(interp, Tcl_NewListObj(2, pair));
+            return TCL_OK;
         }
-        if (!strcmp(op,"get") && objc==4) {
-            const char *key=Tcl_GetString(objv[3]);int n=llama_model_meta_val_str(owner->model,key,NULL,0);
-            if(n<0){Tcl_SetObjResult(interp,Tcl_NewStringObj("metadata key absent or not scalar",-1));return TCL_ERROR;}
-            std::vector<char>b((size_t)n+1);llama_model_meta_val_str(owner->model,key,b.data(),b.size());Tcl_SetObjResult(interp,Tcl_NewStringObj(b.data(),n));return TCL_OK;
+        // --- P3. Resolve a scalar by key and copy its string representation
+        if (!strcmp(op, "get") && objc == 4) {
+            const char *key = Tcl_GetString(objv[3]);
+            int n = llama_model_meta_val_str(owner->model, key, NULL, 0);
+            if (n < 0) {
+                Tcl_SetObjResult(interp, Tcl_NewStringObj("metadata key absent or not scalar", -1));
+                return TCL_ERROR;
+            }
+            std::vector<char> b((size_t)n + 1);
+            llama_model_meta_val_str(owner->model, key, b.data(), b.size());
+            Tcl_SetObjResult(interp, Tcl_NewStringObj(b.data(), n));
+            return TCL_OK;
         }
-    } catch(const std::exception &e){Tcl_SetObjResult(interp,Tcl_NewStringObj(e.what(),-1));return TCL_ERROR;}
-    Tcl_SetObjResult(interp,Tcl_NewStringObj("invalid model_meta operation or arguments",-1));return TCL_ERROR;
+    } catch (const std::exception &e) {
+        Tcl_SetObjResult(interp, Tcl_NewStringObj(e.what(), -1));
+        return TCL_ERROR;
+    }
+    Tcl_SetObjResult(interp, Tcl_NewStringObj("invalid model_meta operation or arguments", -1));
+    return TCL_ERROR;
 }
 
-/* GGUF handles are interpreter-local commands and own parsed metadata only. */
+
+// ---------- GGUF handle lifecycle and typed conversions ----------
+
+/**
+ * @brief Process-wide atomic number source for metadata command names.
+ * Starts at one. The open path consumes an ID with fetch_add and rejects
+ * the maximum value after the increment. The unsigned counter can wrap.
+ */
 static std::atomic<unsigned long long> next_gguf_handle_id(1);
 
+/**
+ * @brief Reject direct calls to a registered GGUF metadata handle command.
+ * @param[in,out] interp Interpreter receiving the diagnostic.
+ * @retval TCL_ERROR The handle is not directly callable.
+ * The unnamed ClientData carries the GGUF owner. This callback ignores it,
+ * the word count, and the command words. GgufHandleDelete receives the owner on deletion.
+ *
+ * @par Execution cycle
+ * Tcl invokes the command synchronously on direct calls to the handle.
+ */
 static int GgufHandleCmd(ClientData, Tcl_Interp *interp, int, Tcl_Obj *const[]) {
     Tcl_SetObjResult(interp, Tcl_NewStringObj("GGUF handle is not directly callable", -1));
     return TCL_ERROR;
 }
 
+/**
+ * @brief Release the metadata owner when Tcl deletes its command.
+ * @param[in] data Owned GgufOwner passed as Tcl deletion data.
+ * Deletion releases parsed metadata.
+ *
+ * @par Execution cycle
+ * Explicit closure, command deletion and interpreter teardown use this
+ * synchronous delete callback.
+ */
 static void GgufHandleDelete(ClientData data) {
     GgufOwner *owner = (GgufOwner *)data;
     delete owner;
 }
 
+/**
+ * @brief Borrow metadata from a live GGUF handle in the current interpreter.
+ * @param[in,out] interp Interpreter used for lookup and error reporting.
+ * @param[in,out] name Borrowed Tcl command name or cached command object.
+ * @return Borrowed owner on success, or null with an invalid-handle diagnostic.
+ * Requires matching native callbacks, client data, interpreter and command
+ * token, plus a live GGUF context. No ownership transfers to the caller.
+ */
 static GgufOwner *GetGgufOwner(Tcl_Interp *interp, Tcl_Obj *name) {
     Tcl_Command command = Tcl_GetCommandFromObj(interp, name);
     Tcl_CmdInfo info;
-    if (command && Tcl_GetCommandInfoFromToken(command, &info) &&
-        info.isNativeObjectProc && info.objProc == GgufHandleCmd &&
-        info.deleteProc == GgufHandleDelete && info.objClientData &&
-        info.deleteData == info.objClientData) {
+    if (command && Tcl_GetCommandInfoFromToken(command, &info) && info.isNativeObjectProc &&
+        info.objProc == GgufHandleCmd && info.deleteProc == GgufHandleDelete &&
+        info.objClientData && info.deleteData == info.objClientData) {
         GgufOwner *owner = (GgufOwner *)info.objClientData;
         if (owner->interp == interp && owner->command == command && owner->gguf) {
             return owner;
@@ -4881,102 +8761,248 @@ static GgufOwner *GetGgufOwner(Tcl_Interp *interp, Tcl_Obj *name) {
     return NULL;
 }
 
+/**
+ * @brief Map a native metadata type to its Tcl type name.
+ * @param[in] type Native GGUF type code.
+ * @return A borrowed static C string, or null for an unsupported code.
+ */
 static const char *GgufTypeName(enum gguf_type type) {
     switch (type) {
-        case GGUF_TYPE_UINT8: return "uint8";
-        case GGUF_TYPE_INT8: return "int8";
-        case GGUF_TYPE_UINT16: return "uint16";
-        case GGUF_TYPE_INT16: return "int16";
-        case GGUF_TYPE_UINT32: return "uint32";
-        case GGUF_TYPE_INT32: return "int32";
-        case GGUF_TYPE_FLOAT32: return "float32";
-        case GGUF_TYPE_BOOL: return "bool";
-        case GGUF_TYPE_STRING: return "string";
-        case GGUF_TYPE_ARRAY: return "array";
-        case GGUF_TYPE_UINT64: return "uint64";
-        case GGUF_TYPE_INT64: return "int64";
-        case GGUF_TYPE_FLOAT64: return "float64";
-        default: return NULL;
+    case GGUF_TYPE_UINT8:
+        return "uint8";
+    case GGUF_TYPE_INT8:
+        return "int8";
+    case GGUF_TYPE_UINT16:
+        return "uint16";
+    case GGUF_TYPE_INT16:
+        return "int16";
+    case GGUF_TYPE_UINT32:
+        return "uint32";
+    case GGUF_TYPE_INT32:
+        return "int32";
+    case GGUF_TYPE_FLOAT32:
+        return "float32";
+    case GGUF_TYPE_BOOL:
+        return "bool";
+    case GGUF_TYPE_STRING:
+        return "string";
+    case GGUF_TYPE_ARRAY:
+        return "array";
+    case GGUF_TYPE_UINT64:
+        return "uint64";
+    case GGUF_TYPE_INT64:
+        return "int64";
+    case GGUF_TYPE_FLOAT64:
+        return "float64";
+    default:
+        return NULL;
     }
 }
 
+/**
+ * @brief Detect U+0000 in a Tcl argument before passing it to a native string API.
+ * @param[in,out] obj Borrowed Tcl value that may acquire a Unicode representation.
+ * @return True if any Tcl Unicode code unit is zero.
+ */
 static bool GgufTclObjectHasNul(Tcl_Obj *obj) {
     int length = 0;
     const Tcl_UniChar *characters = Tcl_GetUnicodeFromObj(obj, &length);
     for (int i = 0; i < length; ++i) {
-        if (characters[i] == 0) return true;
+        if (characters[i] == 0)
+            return true;
     }
     return false;
 }
 
+/**
+ * @brief Represent an unsigned 64-bit number as exact decimal text.
+ * @param[in] value Unsigned value, including values above the signed wide range.
+ * @return New Tcl string with zero reference count and its own copied bytes.
+ * Allocation failures from decimal conversion propagate.
+ */
 static Tcl_Obj *GgufUInt64Obj(uint64_t value) {
     const std::string decimal = std::to_string(value);
     return Tcl_NewStringObj(decimal.data(), (int)decimal.size());
 }
 
+/**
+ * @brief Convert a native size or offset to the metadata decimal representation.
+ * @param[in] value Size or offset in its caller-defined units.
+ * @return New Tcl string with the decimal uint64 representation of the size.
+ * Allocation failures from decimal conversion propagate.
+ */
 static Tcl_Obj *GgufSizeObj(size_t value) {
     return GgufUInt64Obj((uint64_t)value);
 }
 
+/**
+ * @brief Copy one native array element without assuming pointer alignment.
+ * @param[in] data Borrowed readable native array storage.
+ * @param[in] index Zero-based element index.
+ * @param[in] size Element size in bytes.
+ * @param[out] value Writable object with at least size bytes.
+ * @pre Index, extent, and index-times-size address arithmetic are validated
+ *      by the caller. The source and destination regions do not overlap.
+ */
 static void GgufReadArrayElement(const void *data, size_t index, size_t size, void *value) {
     memcpy(value, (const unsigned char *)data + index * size, size);
 }
 
-static Tcl_Obj *GgufScalarValue(const struct gguf_context *gguf, int64_t key_id,
-                               enum gguf_type type) {
+/**
+ * @brief Copy one typed scalar metadata value to a Tcl object.
+ * @param[in] gguf Borrowed live metadata context.
+ * @param[in] key_id Valid zero-based metadata index.
+ * @param[in] type Native type of that entry, prevalidated by the caller.
+ * @return A new Tcl object, or null for an unsupported type or absent string.
+ * Small integers use Tcl int, uint32 and int64 use wide int, and uint64 is
+ * decimal text. Floats use Tcl double and bool uses Tcl Boolean. String
+ * data is copied from the borrowed C string up to its first terminator.
+ */
+static Tcl_Obj *GgufScalarValue(
+    const struct gguf_context *gguf, int64_t key_id, enum gguf_type type) {
     switch (type) {
-        case GGUF_TYPE_UINT8: return Tcl_NewIntObj(gguf_get_val_u8(gguf, key_id));
-        case GGUF_TYPE_INT8: return Tcl_NewIntObj(gguf_get_val_i8(gguf, key_id));
-        case GGUF_TYPE_UINT16: return Tcl_NewIntObj(gguf_get_val_u16(gguf, key_id));
-        case GGUF_TYPE_INT16: return Tcl_NewIntObj(gguf_get_val_i16(gguf, key_id));
-        case GGUF_TYPE_UINT32: return Tcl_NewWideIntObj((Tcl_WideInt)gguf_get_val_u32(gguf, key_id));
-        case GGUF_TYPE_INT32: return Tcl_NewIntObj(gguf_get_val_i32(gguf, key_id));
-        case GGUF_TYPE_FLOAT32: return Tcl_NewDoubleObj((double)gguf_get_val_f32(gguf, key_id));
-        case GGUF_TYPE_BOOL: return Tcl_NewBooleanObj(gguf_get_val_bool(gguf, key_id));
-        case GGUF_TYPE_STRING: {
-            const char *value = gguf_get_val_str(gguf, key_id);
-            return value ? Tcl_NewStringObj(value, -1) : NULL;
-        }
-        case GGUF_TYPE_UINT64: return GgufUInt64Obj(gguf_get_val_u64(gguf, key_id));
-        case GGUF_TYPE_INT64: return Tcl_NewWideIntObj((Tcl_WideInt)gguf_get_val_i64(gguf, key_id));
-        case GGUF_TYPE_FLOAT64: return Tcl_NewDoubleObj(gguf_get_val_f64(gguf, key_id));
-        default: return NULL;
+    case GGUF_TYPE_UINT8:
+        return Tcl_NewIntObj(gguf_get_val_u8(gguf, key_id));
+    case GGUF_TYPE_INT8:
+        return Tcl_NewIntObj(gguf_get_val_i8(gguf, key_id));
+    case GGUF_TYPE_UINT16:
+        return Tcl_NewIntObj(gguf_get_val_u16(gguf, key_id));
+    case GGUF_TYPE_INT16:
+        return Tcl_NewIntObj(gguf_get_val_i16(gguf, key_id));
+    case GGUF_TYPE_UINT32:
+        return Tcl_NewWideIntObj((Tcl_WideInt)gguf_get_val_u32(gguf, key_id));
+    case GGUF_TYPE_INT32:
+        return Tcl_NewIntObj(gguf_get_val_i32(gguf, key_id));
+    case GGUF_TYPE_FLOAT32:
+        return Tcl_NewDoubleObj((double)gguf_get_val_f32(gguf, key_id));
+    case GGUF_TYPE_BOOL:
+        return Tcl_NewBooleanObj(gguf_get_val_bool(gguf, key_id));
+    case GGUF_TYPE_STRING: {
+        const char *value = gguf_get_val_str(gguf, key_id);
+        return value ? Tcl_NewStringObj(value, -1) : NULL;
+    }
+    case GGUF_TYPE_UINT64:
+        return GgufUInt64Obj(gguf_get_val_u64(gguf, key_id));
+    case GGUF_TYPE_INT64:
+        return Tcl_NewWideIntObj((Tcl_WideInt)gguf_get_val_i64(gguf, key_id));
+    case GGUF_TYPE_FLOAT64:
+        return Tcl_NewDoubleObj(gguf_get_val_f64(gguf, key_id));
+    default:
+        return NULL;
     }
 }
 
+/**
+ * @brief Copy one numeric or Boolean element from native GGUF array storage.
+ * @param[in] data Borrowed native array storage in the selected element type.
+ * @param[in] type Primitive numeric or Boolean GGUF type.
+ * @param[in] index Zero-based element index, already checked by the caller.
+ * @return A new Tcl object, or null for unsupported element types.
+ * Integer widths, floating conversion, and Boolean representation match
+ * the scalar conversion. Strings require the separate native string getter.
+ */
 static Tcl_Obj *GgufArrayElement(const void *data, enum gguf_type type, size_t index) {
     switch (type) {
-        case GGUF_TYPE_UINT8: { uint8_t v; GgufReadArrayElement(data,index,sizeof(v),&v); return Tcl_NewIntObj(v); }
-        case GGUF_TYPE_INT8: { int8_t v; GgufReadArrayElement(data,index,sizeof(v),&v); return Tcl_NewIntObj(v); }
-        case GGUF_TYPE_UINT16: { uint16_t v; GgufReadArrayElement(data,index,sizeof(v),&v); return Tcl_NewIntObj(v); }
-        case GGUF_TYPE_INT16: { int16_t v; GgufReadArrayElement(data,index,sizeof(v),&v); return Tcl_NewIntObj(v); }
-        case GGUF_TYPE_UINT32: { uint32_t v; GgufReadArrayElement(data,index,sizeof(v),&v); return Tcl_NewWideIntObj((Tcl_WideInt)v); }
-        case GGUF_TYPE_INT32: { int32_t v; GgufReadArrayElement(data,index,sizeof(v),&v); return Tcl_NewIntObj(v); }
-        case GGUF_TYPE_FLOAT32: { float v; GgufReadArrayElement(data,index,sizeof(v),&v); return Tcl_NewDoubleObj((double)v); }
-        case GGUF_TYPE_BOOL: { int8_t v; GgufReadArrayElement(data,index,sizeof(v),&v); return Tcl_NewBooleanObj(v != 0); }
-        case GGUF_TYPE_UINT64: { uint64_t v; GgufReadArrayElement(data,index,sizeof(v),&v); return GgufUInt64Obj(v); }
-        case GGUF_TYPE_INT64: { int64_t v; GgufReadArrayElement(data,index,sizeof(v),&v); return Tcl_NewWideIntObj((Tcl_WideInt)v); }
-        case GGUF_TYPE_FLOAT64: { double v; GgufReadArrayElement(data,index,sizeof(v),&v); return Tcl_NewDoubleObj(v); }
-        default: return NULL;
+    case GGUF_TYPE_UINT8: {
+        uint8_t v;
+        GgufReadArrayElement(data, index, sizeof(v), &v);
+        return Tcl_NewIntObj(v);
+    }
+    case GGUF_TYPE_INT8: {
+        int8_t v;
+        GgufReadArrayElement(data, index, sizeof(v), &v);
+        return Tcl_NewIntObj(v);
+    }
+    case GGUF_TYPE_UINT16: {
+        uint16_t v;
+        GgufReadArrayElement(data, index, sizeof(v), &v);
+        return Tcl_NewIntObj(v);
+    }
+    case GGUF_TYPE_INT16: {
+        int16_t v;
+        GgufReadArrayElement(data, index, sizeof(v), &v);
+        return Tcl_NewIntObj(v);
+    }
+    case GGUF_TYPE_UINT32: {
+        uint32_t v;
+        GgufReadArrayElement(data, index, sizeof(v), &v);
+        return Tcl_NewWideIntObj((Tcl_WideInt)v);
+    }
+    case GGUF_TYPE_INT32: {
+        int32_t v;
+        GgufReadArrayElement(data, index, sizeof(v), &v);
+        return Tcl_NewIntObj(v);
+    }
+    case GGUF_TYPE_FLOAT32: {
+        float v;
+        GgufReadArrayElement(data, index, sizeof(v), &v);
+        return Tcl_NewDoubleObj((double)v);
+    }
+    case GGUF_TYPE_BOOL: {
+        int8_t v;
+        GgufReadArrayElement(data, index, sizeof(v), &v);
+        return Tcl_NewBooleanObj(v != 0);
+    }
+    case GGUF_TYPE_UINT64: {
+        uint64_t v;
+        GgufReadArrayElement(data, index, sizeof(v), &v);
+        return GgufUInt64Obj(v);
+    }
+    case GGUF_TYPE_INT64: {
+        int64_t v;
+        GgufReadArrayElement(data, index, sizeof(v), &v);
+        return Tcl_NewWideIntObj((Tcl_WideInt)v);
+    }
+    case GGUF_TYPE_FLOAT64: {
+        double v;
+        GgufReadArrayElement(data, index, sizeof(v), &v);
+        return Tcl_NewDoubleObj(v);
+    }
+    default:
+        return NULL;
     }
 }
 
-static int GgufParseRange(Tcl_Interp *interp, int objc, Tcl_Obj *const objv[],
-                          int first_option, Tcl_WideInt *offset, Tcl_WideInt *limit,
-                          bool *range_specified) {
+/**
+ * @brief Parse the optional metadata key-list or array slice arguments.
+ * @param[in,out] interp Interpreter used for range errors and Tcl conversion.
+ * @param[in] objc Number of Tcl command words.
+ * @param[in,out] objv Borrowed Tcl argument vector.
+ * @param[in] first_option Index at which option-value pairs begin.
+ * @param[out] offset Start index after conversion, default zero.
+ * @param[out] limit Maximum values requested, default 100.
+ * @param[out] range_specified Whether an explicit range was supplied.
+ * @retval TCL_OK Unique recognized option pairs with nonnegative converted
+ *                wide values and limit at most 10000.
+ * @retval TCL_ERROR Invalid pairs, range, duplicate or unrecognized option.
+ *                   Outputs may have been partly written.
+ * The caller uses the collection size to validate the start and bound the
+ * result. Offsets and limits count entries, not bytes. Tcl 8.6 can map
+ * a value outside the signed wide range to a different signed value.
+ * The checks here apply to the converted value.
+ */
+static int GgufParseRange(Tcl_Interp *interp,
+    int objc,
+    Tcl_Obj *const objv[],
+    int first_option,
+    Tcl_WideInt *offset,
+    Tcl_WideInt *limit,
+    bool *range_specified) {
     bool saw_offset = false;
     bool saw_limit = false;
     *offset = 0;
     *limit = 100;
     *range_specified = false;
     if ((objc - first_option) % 2 != 0) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("options must be -offset value and/or -limit value", -1));
+        Tcl_SetObjResult(
+            interp, Tcl_NewStringObj("options must be -offset value and/or -limit value", -1));
         return TCL_ERROR;
     }
     for (int i = first_option; i < objc; i += 2) {
         const char *option = Tcl_GetString(objv[i]);
         Tcl_WideInt value;
-        if (Tcl_GetWideIntFromObj(interp, objv[i + 1], &value) != TCL_OK) return TCL_ERROR;
+        if (Tcl_GetWideIntFromObj(interp, objv[i + 1], &value) != TCL_OK)
+            return TCL_ERROR;
         if (value < 0) {
             Tcl_SetObjResult(interp, Tcl_NewStringObj("offset and limit must be nonnegative", -1));
             return TCL_ERROR;
@@ -5002,30 +9028,63 @@ static int GgufParseRange(Tcl_Interp *interp, int objc, Tcl_Obj *const objv[],
     }
     *range_specified = saw_offset || saw_limit;
     if (*limit > 10000) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("limit cannot exceed 10000 values per query", -1));
+        Tcl_SetObjResult(
+            interp, Tcl_NewStringObj("limit cannot exceed 10000 values per query", -1));
         return TCL_ERROR;
     }
     return TCL_OK;
 }
 
-/* Open one GGUF metadata index without loading model tensor storage. */
-static int Llama_GgufOpen_Cmd(ClientData, Tcl_Interp *interp, int objc,
-                              Tcl_Obj *const objv[]) {
+
+// ---------- Read-only GGUF commands ----------
+
+/**
+ * @brief Open read-only GGUF metadata through llama::gguf_open path.
+ * @details Tclllama_Init supplies NULL as the unnamed ClientData. This callback ignores it.
+ * @param[in,out] interp Interpreter used for lookup, conversion, and results.
+ * @param[in] objc Exactly two command words.
+ * @param[in,out] objv Borrowed Tcl arguments. Conversion may cache representations.
+ * @retval TCL_OK The Tcl metadata handle command name.
+ * @retval TCL_ERROR Invalid arity or path, failed native parse, allocation, identity, or
+ *     registration failure.
+ *
+ * Rejects U+0000 and requires a Tcl path that can yield a native path pointer.
+ * The borrowed pointer is valid through the native open. The pinned parser
+ * loads metadata and tensor descriptors with no tensor data allocation.
+ * A scoped owner holds the parsed metadata until command registration transfers
+ * ownership. Operations on the resulting command are local to the interpreter.
+ * @throws std::exception If command name allocation throws. The scoped owner
+ *                        releases parsed metadata during unwinding.
+ *
+ * @par Tcl error codes
+ * The command word-count guard uses Tcl_WrongNumArgs and {TCL WRONGARGS}.
+ * Binding checks that set only a diagnostic message assign no structured error code of their
+ * own.
+ *
+ * @par Processing flow
+ * - P1. Validate and borrow a native path.
+ * - P2. Parse the metadata and acquire its scoped owner.
+ * - P3. Reserve a command name and transfer the metadata to Tcl.
+ */
+static int Llama_GgufOpen_Cmd(ClientData, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     if (objc != 2) {
         Tcl_WrongNumArgs(interp, 1, objv, "path");
         return TCL_ERROR;
     }
+    // --- P1. Validate and borrow a native path
     if (GgufTclObjectHasNul(objv[1])) {
         Tcl_SetObjResult(interp, Tcl_NewStringObj("GGUF path cannot contain NUL", -1));
         return TCL_ERROR;
     }
-    if (Tcl_FSConvertToPathType(interp, objv[1]) != TCL_OK) return TCL_ERROR;
+    if (Tcl_FSConvertToPathType(interp, objv[1]) != TCL_OK)
+        return TCL_ERROR;
     const char *native_path = (const char *)Tcl_FSGetNativePath(objv[1]);
     if (!native_path) {
         Tcl_SetObjResult(interp, Tcl_NewStringObj("could not convert GGUF path", -1));
         return TCL_ERROR;
     }
-    struct gguf_init_params params = { true, NULL };
+    // --- P2. Parse the metadata and acquire its scoped owner
+    struct gguf_init_params params = {true, NULL};
     struct gguf_context *gguf = gguf_init_from_file(native_path, params);
     if (!gguf) {
         Tcl_SetObjResult(interp, Tcl_NewStringObj("failed to open or parse GGUF metadata", -1));
@@ -5037,6 +9096,7 @@ static int Llama_GgufOpen_Cmd(ClientData, Tcl_Interp *interp, int objc,
         Tcl_SetObjResult(interp, Tcl_NewStringObj("memory allocation failed", -1));
         return TCL_ERROR;
     }
+    // --- P3. Reserve a command name and transfer the metadata to Tcl
     std::string handle;
     for (;;) {
         const unsigned long long id = next_gguf_handle_id.fetch_add(1);
@@ -5045,10 +9105,11 @@ static int Llama_GgufOpen_Cmd(ClientData, Tcl_Interp *interp, int objc,
             return TCL_ERROR;
         }
         handle = "::llama::gguf" + std::to_string(id);
-        if (!Tcl_FindCommand(interp, handle.c_str(), NULL, TCL_GLOBAL_ONLY)) break;
+        if (!Tcl_FindCommand(interp, handle.c_str(), NULL, TCL_GLOBAL_ONLY))
+            break;
     }
-    owner->command = Tcl_CreateObjCommand(interp, handle.c_str(), GgufHandleCmd,
-                                           owner.get(), GgufHandleDelete);
+    owner->command =
+        Tcl_CreateObjCommand(interp, handle.c_str(), GgufHandleCmd, owner.get(), GgufHandleDelete);
     if (!owner->command) {
         Tcl_SetObjResult(interp, Tcl_NewStringObj("failed to create GGUF handle", -1));
         return TCL_ERROR;
@@ -5058,50 +9119,125 @@ static int Llama_GgufOpen_Cmd(ClientData, Tcl_Interp *interp, int objc,
     return TCL_OK;
 }
 
-/* Release a metadata handle; interpreter teardown invokes the same delete proc. */
-static int Llama_GgufClose_Cmd(ClientData, Tcl_Interp *interp, int objc,
-                               Tcl_Obj *const objv[]) {
+/**
+ * @brief Release a read-only metadata handle through llama::gguf_close gguf_handle.
+ * @details Tclllama_Init supplies NULL as the unnamed ClientData. This callback ignores it.
+ * @param[in,out] interp Interpreter used for lookup, conversion, and results.
+ * @param[in] objc Exactly two command words.
+ * @param[in,out] objv Borrowed Tcl arguments. Conversion may cache representations.
+ * @retval TCL_OK Handle validation passed and token deletion was requested.
+ * @retval TCL_ERROR The word count or metadata handle validation failed before deletion.
+ *
+ * @par Tcl result
+ * A valid invocation leaves an empty Tcl result.
+ *
+ * @par Errors
+ * An incorrect word count uses Tcl_WrongNumArgs with "gguf_handle"
+ * and sets the Tcl error code {TCL WRONGARGS}. Handle validation reports
+ * "Invalid GGUF handle". A renamed live handle is accepted by its current name.
+ *
+ * @par Side effects
+ * Requests deletion by command token and discards Tcl_DeleteCommandFromToken's
+ * status. TCL_OK therefore reports the request, without confirming deletion.
+ * On actual deletion, Tcl invalidates the command and its deletion callback
+ * frees the parsed metadata.
+ */
+static int Llama_GgufClose_Cmd(ClientData, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     if (objc != 2) {
         Tcl_WrongNumArgs(interp, 1, objv, "gguf_handle");
         return TCL_ERROR;
     }
     GgufOwner *owner = GetGgufOwner(interp, objv[1]);
-    if (!owner) return TCL_ERROR;
+    if (!owner)
+        return TCL_ERROR;
     Tcl_DeleteCommandFromToken(interp, owner->command);
     return TCL_OK;
 }
 
-/* Read immutable file metadata with native types and bounded array slices. */
-static int Llama_Gguf_Cmd(ClientData, Tcl_Interp *interp, int objc,
-                          Tcl_Obj *const objv[]) {
+/**
+ * @brief Read typed GGUF metadata through llama::gguf gguf_handle operation.
+ * @details Tclllama_Init supplies NULL as the unnamed ClientData. This callback ignores it.
+ * @param[in,out] interp Interpreter used for lookup, conversion, and results.
+ * @param[in] objc At least three command words, with operation-specific arity.
+ * @param[in,out] objv Borrowed Tcl arguments. Conversion may cache representations.
+ * @retval TCL_OK A Tcl dictionary for info or get, or a list for keys.
+ * @retval TCL_ERROR Invalid arity, handle, operation, key, range options, offset, or native
+ *     type, or caught standard exception.
+ *
+ * info reports version, alignment in bytes, key and tensor counts, and data
+ * offset in bytes. keys reads names in native order. get rejects U+0000 in
+ * the lookup key and returns type/value for scalars. Arrays return type,
+ * element_type, count, offset and values. Values are copied into Tcl.
+ * The metadata remains read-only. Scalar get rejects explicit range options.
+ *
+ * Keys and arrays use zero-based offsets up to and including the collection
+ * count. A slice ends at the smaller of the requested limit and entries
+ * remaining. Default offset and limit are zero and 100, with a limit cap of
+ * 10000. A terminal offset or zero limit yields an empty list. Numeric array
+ * sizes are checked before reading storage; nested arrays are rejected.
+ * Native string getters report C strings without a byte length. Embedded NUL
+ * bytes and any suffix after them cannot be preserved by this interface.
+ *
+ * @par Tcl error codes
+ * The initial word-count guard uses Tcl_WrongNumArgs and {TCL WRONGARGS}. Later operation or
+ * operand-count checks may produce a binding diagnostic instead.
+ * GgufParseRange propagates Tcl wide-integer conversion errors for range options. Missing
+ * values, invalid options, and out-of-range converted values have binding diagnostics. A
+ * conversion failure retains the error code supplied by Tcl, if set. Tcl error codes on these
+ * paths include {TCL VALUE NUMBER} for some scalar conversion failures.
+ * Binding checks that set only a diagnostic message assign no structured error code of their
+ * own.
+ *
+ * @par Processing flow
+ * - P1. Read handle-level counts for the info branch.
+ * - P2. Bound the requested slice of key names.
+ * - P3. Resolve the metadata key and dispatch by its native type.
+ * - P4. Validate array type, extent and storage, then copy the selected segment.
+ */
+static int Llama_Gguf_Cmd(ClientData, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     if (objc < 3) {
-        Tcl_WrongNumArgs(interp, 1, objv, "gguf_handle info|keys|get ?key? ?-offset value? ?-limit value?");
+        Tcl_WrongNumArgs(
+            interp, 1, objv, "gguf_handle info|keys|get ?key? ?-offset value? ?-limit value?");
         return TCL_ERROR;
     }
     GgufOwner *owner = GetGgufOwner(interp, objv[1]);
-    if (!owner) return TCL_ERROR;
+    if (!owner)
+        return TCL_ERROR;
+    // --- P1. Read handle-level counts for the info branch
     const char *operation = Tcl_GetString(objv[2]);
     const int64_t key_count = gguf_get_n_kv(owner->gguf);
     try {
         if (!strcmp(operation, "info") && objc == 3) {
             Tcl_Obj *result = Tcl_NewDictObj();
-            Tcl_DictObjPut(interp, result, Tcl_NewStringObj("version", -1),
-                           Tcl_NewWideIntObj((Tcl_WideInt)gguf_get_version(owner->gguf)));
-            Tcl_DictObjPut(interp, result, Tcl_NewStringObj("alignment", -1),
-                           GgufSizeObj(gguf_get_alignment(owner->gguf)));
-            Tcl_DictObjPut(interp, result, Tcl_NewStringObj("key_count", -1),
-                           Tcl_NewWideIntObj((Tcl_WideInt)key_count));
-            Tcl_DictObjPut(interp, result, Tcl_NewStringObj("tensor_count", -1),
-                           Tcl_NewWideIntObj((Tcl_WideInt)gguf_get_n_tensors(owner->gguf)));
-            Tcl_DictObjPut(interp, result, Tcl_NewStringObj("data_offset", -1),
-                           GgufSizeObj(gguf_get_data_offset(owner->gguf)));
+            Tcl_DictObjPut(interp,
+                result,
+                Tcl_NewStringObj("version", -1),
+                Tcl_NewWideIntObj((Tcl_WideInt)gguf_get_version(owner->gguf)));
+            Tcl_DictObjPut(interp,
+                result,
+                Tcl_NewStringObj("alignment", -1),
+                GgufSizeObj(gguf_get_alignment(owner->gguf)));
+            Tcl_DictObjPut(interp,
+                result,
+                Tcl_NewStringObj("key_count", -1),
+                Tcl_NewWideIntObj((Tcl_WideInt)key_count));
+            Tcl_DictObjPut(interp,
+                result,
+                Tcl_NewStringObj("tensor_count", -1),
+                Tcl_NewWideIntObj((Tcl_WideInt)gguf_get_n_tensors(owner->gguf)));
+            Tcl_DictObjPut(interp,
+                result,
+                Tcl_NewStringObj("data_offset", -1),
+                GgufSizeObj(gguf_get_data_offset(owner->gguf)));
             Tcl_SetObjResult(interp, result);
             return TCL_OK;
         }
+        // --- P2. Bound the requested slice of key names
         if (!strcmp(operation, "keys")) {
             Tcl_WideInt offset, limit;
             bool range_specified;
-            if (GgufParseRange(interp, objc, objv, 3, &offset, &limit, &range_specified) != TCL_OK) return TCL_ERROR;
+            if (GgufParseRange(interp, objc, objv, 3, &offset, &limit, &range_specified) != TCL_OK)
+                return TCL_ERROR;
             (void)range_specified;
             if ((uint64_t)offset > (uint64_t)key_count) {
                 Tcl_SetObjResult(interp, Tcl_NewStringObj("key offset is out of range", -1));
@@ -5112,12 +9248,14 @@ static int Llama_Gguf_Cmd(ClientData, Tcl_Interp *interp, int objc,
             Tcl_Obj *list = Tcl_NewListObj(0, NULL);
             for (size_t i = 0; i < amount; ++i) {
                 const char *key = gguf_get_key(owner->gguf, (int64_t)((uint64_t)offset + i));
-                if (!key) throw std::runtime_error("GGUF returned a null metadata key");
+                if (!key)
+                    throw std::runtime_error("GGUF returned a null metadata key");
                 Tcl_ListObjAppendElement(interp, list, Tcl_NewStringObj(key, -1));
             }
             Tcl_SetObjResult(interp, list);
             return TCL_OK;
         }
+        // --- P3. Resolve the metadata key and dispatch by its native type
         if (!strcmp(operation, "get") && objc >= 4) {
             if (GgufTclObjectHasNul(objv[3])) {
                 Tcl_SetObjResult(interp, Tcl_NewStringObj("GGUF keys cannot contain NUL", -1));
@@ -5126,7 +9264,8 @@ static int Llama_Gguf_Cmd(ClientData, Tcl_Interp *interp, int objc,
             const char *key = Tcl_GetString(objv[3]);
             Tcl_WideInt offset, limit;
             bool range_specified;
-            if (GgufParseRange(interp, objc, objv, 4, &offset, &limit, &range_specified) != TCL_OK) return TCL_ERROR;
+            if (GgufParseRange(interp, objc, objv, 4, &offset, &limit, &range_specified) != TCL_OK)
+                return TCL_ERROR;
             const int64_t key_id = gguf_find_key(owner->gguf, key);
             if (key_id < 0 || key_id >= key_count) {
                 Tcl_SetObjResult(interp, Tcl_ObjPrintf("GGUF key not found: %s", key));
@@ -5134,21 +9273,26 @@ static int Llama_Gguf_Cmd(ClientData, Tcl_Interp *interp, int objc,
             }
             const enum gguf_type type = gguf_get_kv_type(owner->gguf, key_id);
             const char *type_name = GgufTypeName(type);
-            if (!type_name) throw std::runtime_error("GGUF contains an unsupported metadata type");
+            if (!type_name)
+                throw std::runtime_error("GGUF contains an unsupported metadata type");
             if (type != GGUF_TYPE_ARRAY) {
                 if (range_specified) {
-                    Tcl_SetObjResult(interp, Tcl_NewStringObj("-offset and -limit apply only to arrays", -1));
+                    Tcl_SetObjResult(
+                        interp, Tcl_NewStringObj("-offset and -limit apply only to arrays", -1));
                     return TCL_ERROR;
                 }
                 Tcl_Obj *value = GgufScalarValue(owner->gguf, key_id, type);
-                if (!value) throw std::runtime_error("GGUF scalar type has no safe Tcl representation");
+                if (!value)
+                    throw std::runtime_error("GGUF scalar type has no safe Tcl representation");
                 Tcl_Obj *result = Tcl_NewDictObj();
-                Tcl_DictObjPut(interp, result, Tcl_NewStringObj("type", -1), Tcl_NewStringObj(type_name, -1));
+                Tcl_DictObjPut(
+                    interp, result, Tcl_NewStringObj("type", -1), Tcl_NewStringObj(type_name, -1));
                 Tcl_DictObjPut(interp, result, Tcl_NewStringObj("value", -1), value);
                 Tcl_SetObjResult(interp, result);
                 return TCL_OK;
             }
 
+            // --- P4. Validate array type, extent and storage, then copy the selected segment
             const enum gguf_type element_type = gguf_get_arr_type(owner->gguf, key_id);
             const char *element_name = GgufTypeName(element_type);
             if (!element_name || element_type == GGUF_TYPE_ARRAY) {
@@ -5166,32 +9310,56 @@ static int Llama_Gguf_Cmd(ClientData, Tcl_Interp *interp, int objc,
             if (element_type == GGUF_TYPE_STRING) {
                 for (size_t i = 0; i < amount; ++i) {
                     const char *value = gguf_get_arr_str(owner->gguf, key_id, start + i);
-                    if (!value) throw std::runtime_error("GGUF returned a null array string");
+                    if (!value)
+                        throw std::runtime_error("GGUF returned a null array string");
                     Tcl_ListObjAppendElement(interp, values, Tcl_NewStringObj(value, -1));
                 }
             } else {
                 size_t element_size = 0;
                 switch (element_type) {
-                    case GGUF_TYPE_UINT8: case GGUF_TYPE_INT8: case GGUF_TYPE_BOOL: element_size = 1; break;
-                    case GGUF_TYPE_UINT16: case GGUF_TYPE_INT16: element_size = 2; break;
-                    case GGUF_TYPE_UINT32: case GGUF_TYPE_INT32: case GGUF_TYPE_FLOAT32: element_size = 4; break;
-                    case GGUF_TYPE_UINT64: case GGUF_TYPE_INT64: case GGUF_TYPE_FLOAT64: element_size = 8; break;
-                    default: break;
+                case GGUF_TYPE_UINT8:
+                case GGUF_TYPE_INT8:
+                case GGUF_TYPE_BOOL:
+                    element_size = 1;
+                    break;
+                case GGUF_TYPE_UINT16:
+                case GGUF_TYPE_INT16:
+                    element_size = 2;
+                    break;
+                case GGUF_TYPE_UINT32:
+                case GGUF_TYPE_INT32:
+                case GGUF_TYPE_FLOAT32:
+                    element_size = 4;
+                    break;
+                case GGUF_TYPE_UINT64:
+                case GGUF_TYPE_INT64:
+                case GGUF_TYPE_FLOAT64:
+                    element_size = 8;
+                    break;
+                default:
+                    break;
                 }
                 if (!element_size || count > std::numeric_limits<size_t>::max() / element_size) {
-                    throw std::runtime_error("GGUF array size is invalid or overflows addressable memory");
+                    throw std::runtime_error(
+                        "GGUF array size is invalid or overflows addressable memory");
                 }
                 const void *data = gguf_get_arr_data(owner->gguf, key_id);
-                if (count && !data) throw std::runtime_error("GGUF returned null array data");
+                if (count && !data)
+                    throw std::runtime_error("GGUF returned null array data");
                 for (size_t i = 0; i < amount; ++i) {
                     Tcl_Obj *value = GgufArrayElement(data, element_type, start + i);
-                    if (!value) throw std::runtime_error("GGUF array type has no safe Tcl representation");
+                    if (!value)
+                        throw std::runtime_error("GGUF array type has no safe Tcl representation");
                     Tcl_ListObjAppendElement(interp, values, value);
                 }
             }
             Tcl_Obj *result = Tcl_NewDictObj();
-            Tcl_DictObjPut(interp, result, Tcl_NewStringObj("type", -1), Tcl_NewStringObj("array", -1));
-            Tcl_DictObjPut(interp, result, Tcl_NewStringObj("element_type", -1), Tcl_NewStringObj(element_name, -1));
+            Tcl_DictObjPut(
+                interp, result, Tcl_NewStringObj("type", -1), Tcl_NewStringObj("array", -1));
+            Tcl_DictObjPut(interp,
+                result,
+                Tcl_NewStringObj("element_type", -1),
+                Tcl_NewStringObj(element_name, -1));
             Tcl_DictObjPut(interp, result, Tcl_NewStringObj("count", -1), GgufSizeObj(count));
             Tcl_DictObjPut(interp, result, Tcl_NewStringObj("offset", -1), GgufSizeObj(start));
             Tcl_DictObjPut(interp, result, Tcl_NewStringObj("values", -1), values);
@@ -5206,35 +9374,89 @@ static int Llama_Gguf_Cmd(ClientData, Tcl_Interp *interp, int objc,
     return TCL_ERROR;
 }
 
-/* Report registered devices without loading a model or initializing a device. */
+
+// ---------- Device and backend introspection ----------
+
+/**
+ * @def DEVICE_PUT(obj, key, val)
+ * @brief Insert one device-property value into a local Tcl dictionary.
+ * @param[in,out] obj Writable Tcl destination dictionary.
+ * @param[in] key Borrowed NUL-terminated property name copied into a Tcl key.
+ * @param[in] val Tcl value retained by the dictionary on success.
+ * @return Tcl_DictObjPut status. The caller discards it.
+ * Uses interp in Llama_Devices_Cmd and writes one entry per invocation.
+ */
+
+/**
+ * @brief Enumerate registered devices through llama::devices.
+ * @param[in] cd Unused Tcl client data.
+ * @param[in,out] interp Interpreter used for lookup, conversion, and results.
+ * @param[in] objc Exactly one command word.
+ * @param[in,out] objv Borrowed Tcl arguments. Conversion may cache representations.
+ * @retval TCL_OK A Tcl list with a dictionary per available registry entry.
+ * @retval TCL_ERROR Extra arguments were supplied.
+ *
+ * Skips null native handles and retains each device's registry index.
+ * Dicts copy the native type, optional name, description, device ID, backend,
+ * memory counts in bytes when representable as Tcl wide integers, and capability
+ * flags. Registry handles and strings are borrowed only during this call.
+ * Enumeration describes the current registry and does not evaluate a model
+ * or establish actual acceleration or tensor placement.
+ *
+ * @par Tcl error codes
+ * The command word-count guard uses Tcl_WrongNumArgs and {TCL WRONGARGS}.
+ * Binding checks that set only a diagnostic message assign no structured error code of their
+ * own.
+ */
 static int Llama_Devices_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     (void)cd;
-    if (objc != 1) { Tcl_WrongNumArgs(interp, 1, objv, ""); return TCL_ERROR; }
+    if (objc != 1) {
+        Tcl_WrongNumArgs(interp, 1, objv, "");
+        return TCL_ERROR;
+    }
     Tcl_Obj *devices = Tcl_NewListObj(0, NULL);
     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
         ggml_backend_dev_t device = ggml_backend_dev_get(i);
-        if (!device) continue;
+        if (!device)
+            continue;
         struct ggml_backend_dev_props p = {};
         ggml_backend_dev_get_props(device, &p);
         const char *type = "unknown";
         switch (p.type) {
-            case GGML_BACKEND_DEVICE_TYPE_CPU: type = "cpu"; break;
-            case GGML_BACKEND_DEVICE_TYPE_GPU: type = "gpu"; break;
-            case GGML_BACKEND_DEVICE_TYPE_IGPU: type = "igpu"; break;
-            case GGML_BACKEND_DEVICE_TYPE_ACCEL: type = "accelerator"; break;
-            case GGML_BACKEND_DEVICE_TYPE_META: type = "meta"; break;
+        case GGML_BACKEND_DEVICE_TYPE_CPU:
+            type = "cpu";
+            break;
+        case GGML_BACKEND_DEVICE_TYPE_GPU:
+            type = "gpu";
+            break;
+        case GGML_BACKEND_DEVICE_TYPE_IGPU:
+            type = "igpu";
+            break;
+        case GGML_BACKEND_DEVICE_TYPE_ACCEL:
+            type = "accelerator";
+            break;
+        case GGML_BACKEND_DEVICE_TYPE_META:
+            type = "meta";
+            break;
         }
         Tcl_Obj *entry = Tcl_NewDictObj();
         Tcl_Obj *caps = Tcl_NewDictObj();
+        /* DEVICE_PUT copies key and inserts val into obj using interp.
+         * The dictionary retains val on success. The put status is unchecked.
+         */
 #define DEVICE_PUT(obj, key, val) Tcl_DictObjPut(interp, obj, Tcl_NewStringObj(key, -1), val)
         DEVICE_PUT(entry, "index", Tcl_NewWideIntObj((Tcl_WideInt)i));
         DEVICE_PUT(entry, "type", Tcl_NewStringObj(type, -1));
-        if (p.name) DEVICE_PUT(entry, "name", Tcl_NewStringObj(p.name, -1));
-        if (p.description) DEVICE_PUT(entry, "description", Tcl_NewStringObj(p.description, -1));
-        if (p.device_id) DEVICE_PUT(entry, "device_id", Tcl_NewStringObj(p.device_id, -1));
+        if (p.name)
+            DEVICE_PUT(entry, "name", Tcl_NewStringObj(p.name, -1));
+        if (p.description)
+            DEVICE_PUT(entry, "description", Tcl_NewStringObj(p.description, -1));
+        if (p.device_id)
+            DEVICE_PUT(entry, "device_id", Tcl_NewStringObj(p.device_id, -1));
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(device);
         const char *backend = reg ? ggml_backend_reg_name(reg) : NULL;
-        if (backend) DEVICE_PUT(entry, "backend", Tcl_NewStringObj(backend, -1));
+        if (backend)
+            DEVICE_PUT(entry, "backend", Tcl_NewStringObj(backend, -1));
         if (p.memory_free <= (size_t)std::numeric_limits<Tcl_WideInt>::max())
             DEVICE_PUT(entry, "memory_free", Tcl_NewWideIntObj((Tcl_WideInt)p.memory_free));
         if (p.memory_total <= (size_t)std::numeric_limits<Tcl_WideInt>::max())
@@ -5252,64 +9474,196 @@ static int Llama_Devices_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_Ob
     return TCL_OK;
 }
 
-/* Expose upstream registry names, advertised feature strings and support queries. */
-static int Llama_BackendInfo_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
+/**
+ * @brief Report backend registry information through llama::backend_info.
+ * @param[in] cd Unused Tcl client data.
+ * @param[in,out] interp Interpreter used for lookup, conversion, and results.
+ * @param[in] objc Exactly one command word.
+ * @param[in,out] objv Borrowed Tcl arguments. Conversion may cache representations.
+ * @retval TCL_OK A dictionary containing backends, mmap, mlock, gpu_offload and rpc.
+ * @retval TCL_ERROR Extra arguments were supplied.
+ *
+ * Each backend entry copies an optional name and a feature dictionary from the
+ * native feature hook when exposed. Missing feature values become empty strings.
+ * mmap and mlock describe native platform support. The pinned gpu_offload
+ * predicate tests for a registered GPU or iGPU device or RPC backend. rpc
+ * tests for a registered RPC backend. The predicates may load registry plugins
+ * when the registry is empty. These booleans do not measure usable memory,
+ * establish a remote connection, or report placement for a model or context.
+ *
+ * @par Tcl error codes
+ * The command word-count guard uses Tcl_WrongNumArgs and {TCL WRONGARGS}.
+ * Binding checks that set only a diagnostic message assign no structured error code of their
+ * own.
+ */
+static int Llama_BackendInfo_Cmd(
+    ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     (void)cd;
-    if (objc != 1) { Tcl_WrongNumArgs(interp, 1, objv, ""); return TCL_ERROR; }
+    if (objc != 1) {
+        Tcl_WrongNumArgs(interp, 1, objv, "");
+        return TCL_ERROR;
+    }
     Tcl_Obj *result = Tcl_NewDictObj();
     Tcl_Obj *backends = Tcl_NewListObj(0, NULL);
     for (size_t i = 0; i < ggml_backend_reg_count(); ++i) {
         ggml_backend_reg_t reg = ggml_backend_reg_get(i);
-        if (!reg) continue;
+        if (!reg)
+            continue;
         Tcl_Obj *entry = Tcl_NewDictObj();
         const char *name = ggml_backend_reg_name(reg);
-        if (name) Tcl_DictObjPut(interp, entry, Tcl_NewStringObj("name", -1), Tcl_NewStringObj(name, -1));
+        if (name)
+            Tcl_DictObjPut(interp, entry, Tcl_NewStringObj("name", -1), Tcl_NewStringObj(name, -1));
         Tcl_Obj *features = Tcl_NewDictObj();
-        ggml_backend_get_features_t get_features = (ggml_backend_get_features_t)ggml_backend_reg_get_proc_address(reg, "ggml_backend_get_features");
+        ggml_backend_get_features_t get_features =
+            (ggml_backend_get_features_t)ggml_backend_reg_get_proc_address(
+                reg, "ggml_backend_get_features");
         if (get_features) {
             struct ggml_backend_feature *list = get_features(reg);
-            if (list) for (struct ggml_backend_feature *f = list; f->name; ++f) {
-                Tcl_DictObjPut(interp, features, Tcl_NewStringObj(f->name, -1), Tcl_NewStringObj(f->value ? f->value : "", -1));
-            }
+            if (list)
+                for (struct ggml_backend_feature *f = list; f->name; ++f) {
+                    Tcl_DictObjPut(interp,
+                        features,
+                        Tcl_NewStringObj(f->name, -1),
+                        Tcl_NewStringObj(f->value ? f->value : "", -1));
+                }
         }
         Tcl_DictObjPut(interp, entry, Tcl_NewStringObj("features", -1), features);
         Tcl_ListObjAppendElement(interp, backends, entry);
     }
     Tcl_DictObjPut(interp, result, Tcl_NewStringObj("backends", -1), backends);
-    Tcl_DictObjPut(interp, result, Tcl_NewStringObj("mmap", -1), Tcl_NewBooleanObj(llama_supports_mmap()));
-    Tcl_DictObjPut(interp, result, Tcl_NewStringObj("mlock", -1), Tcl_NewBooleanObj(llama_supports_mlock()));
-    Tcl_DictObjPut(interp, result, Tcl_NewStringObj("gpu_offload", -1), Tcl_NewBooleanObj(llama_supports_gpu_offload()));
-    Tcl_DictObjPut(interp, result, Tcl_NewStringObj("rpc", -1), Tcl_NewBooleanObj(llama_supports_rpc()));
+    Tcl_DictObjPut(
+        interp, result, Tcl_NewStringObj("mmap", -1), Tcl_NewBooleanObj(llama_supports_mmap()));
+    Tcl_DictObjPut(
+        interp, result, Tcl_NewStringObj("mlock", -1), Tcl_NewBooleanObj(llama_supports_mlock()));
+    Tcl_DictObjPut(interp,
+        result,
+        Tcl_NewStringObj("gpu_offload", -1),
+        Tcl_NewBooleanObj(llama_supports_gpu_offload()));
+    Tcl_DictObjPut(
+        interp, result, Tcl_NewStringObj("rpc", -1), Tcl_NewBooleanObj(llama_supports_rpc()));
     Tcl_SetObjResult(interp, result);
     return TCL_OK;
 }
 
 /* Create a sequence-local configuration from immutable handle defaults, never another sequence. */
+// ---------- Independent sequence sampling and generation ----------
+
+/**
+ * @brief Get or create the independent sampling state for one sequence.
+ * @param[in,out] state Live handle with an allocated sequence sampling table.
+ * @param[in] id Registered sequence ID within the table bounds.
+ * @return Borrowed state owned by the handle until reset, replacement, or deletion.
+ * A previously empty slot receives a copy of the handle defaults. The object
+ * starts without a sampler or logits. Allocation and option copying may throw.
+ */
 static SequenceSampling *SequenceSamplingState(LlamaState *state, int id) {
     SequenceSampling *&sampling = (*state->sequence_sampling)[id];
-    if (!sampling) sampling = new SequenceSampling(SamplingOptionsFromState(state));
+    if (!sampling)
+        sampling = new SequenceSampling(SamplingOptionsFromState(state));
     return sampling;
 }
 
+/**
+ * @brief Own the Tcl dynamic string used to collect a sequence response.
+ * Keep this guard at its original address and use the buffer only within its lifetime.
+ */
 struct SequenceResponseBuffer {
-    Tcl_DString value;
-    SequenceResponseBuffer() { Tcl_DStringInit(&value); }
-    ~SequenceResponseBuffer() { Tcl_DStringFree(&value); }
-};
-
-struct TclObjectReference {
-    Tcl_Obj *value;
-    explicit TclObjectReference(Tcl_Obj *obj) : value(obj) { Tcl_IncrRefCount(value); }
-    ~TclObjectReference() { Tcl_DecrRefCount(value); }
-};
-
-/* Generate independently, returning raw IDs or buffered text for one sequence. */
-static int GenerateSequence(Tcl_Interp *interp, LlamaState *state, int id,
-                            int objc, Tcl_Obj *const objv[], bool text_output) {
-    if (!state->sequence_generation) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("Requires sequence_sampling true at initialization", -1)); return TCL_ERROR;
+    Tcl_DString value; ///< Owned, initialized dynamic string.
+    /**
+     * @brief Initialize an empty response buffer.
+     */
+    SequenceResponseBuffer() {
+        Tcl_DStringInit(&value);
     }
-    if ((objc - 4) % 2) { Tcl_SetObjResult(interp, Tcl_NewStringObj("Expected option-value pairs", -1)); return TCL_ERROR; }
+    /**
+     * @brief Free the dynamic string and its allocated storage.
+     */
+    ~SequenceResponseBuffer() {
+        Tcl_DStringFree(&value);
+    }
+};
+
+/**
+ * @brief Hold one reference to a non-null Tcl object for a local scope.
+ * Use one guard per acquired reference. Copying the guard would not acquire another reference.
+ */
+struct TclObjectReference {
+    Tcl_Obj *value; ///< Tcl object kept alive by the reference.
+    /**
+     * @brief Acquire one Tcl reference to the supplied object.
+     * @param[in] obj Non-null object. Its previous reference holders retain ownership of their references.
+     */
+    explicit TclObjectReference(Tcl_Obj *obj) : value(obj) {
+        Tcl_IncrRefCount(value);
+    }
+    /**
+     * @brief Release the reference. Tcl may destroy the object.
+     */
+    ~TclObjectReference() {
+        Tcl_DecrRefCount(value);
+    }
+};
+
+/**
+ * @brief Generate raw token IDs or text with independent sequence sampling.
+ * @param[in,out] interp Interpreter for input conversion, callbacks, and results.
+ * @param[in,out] state Live, synchronized, idle generation handle with sequence sampling enabled.
+ * @param[in] id Registered sequence ID. Its prefill must have saved logits.
+ * @param[in] objc Number of Tcl words. Options start at index four.
+ * @param[in] objv Borrowed Tcl argument vector, valid throughout this call.
+ * @param[in] text_output True for text, with optional callback and stop token IDs.
+ * @retval TCL_OK Sets the output or the detail dictionary from SetGenerationResult().
+ * @retval TCL_ERROR Invalid arguments, sampler or logits, Tcl control or delivery error,
+ *                   failed token conversion, or failed decode. Standard exceptions may
+ *                   reach the Tcl dispatcher.
+ * Options are unique pairs: -control, -details, -options and -max_tokens along
+ * with -callback and -stop_ids in text mode. The explicit maximum is 1–4096
+ * tokens. The default is positive num_predict or one. An override that changes
+ * num_predict conflicts with an explicit maximum. Sampling options can change
+ * before sampling starts. The new chain transfers to the sequence after construction.
+ * Each accepted ordinary token that decodes advances the position and replaces its
+ * logits. Sequence zero also advances the handle position. Sampling accepts terminal
+ * and text stop tokens before the stop check. EOG and control tokens mark the
+ * sequence finished, while a text stop ID or marker leaves that flag unset.
+ * Successful stop reasons are already_finished, token_limit, cancelled, eog,
+ * control_token, stop_id, text_marker, and context_limit. Cancellation and
+ * capacity exhaustion preserve committed positions. Sampling,
+ * callback, conversion and decode failures in the loop reset all sequences.
+ * An exception reaching the dispatcher can leave changes from earlier iterations.
+ *
+ * @par Processing flow
+ * - P1. Validate options and prepare or replace the sequence sampler.
+ * - P2. Run control and sampling while the handle is busy.
+ * - P3. Convert and deliver text before decoding the token.
+ * - P4. Decode an ordinary token and commit logits and positions.
+ * - P5. Flush buffered text and publish the result and termination reason.
+ *
+ * @par Execution cycle
+ * Poll the Tcl control prefix before each sample with the count of already decoded
+ * ordinary tokens. Stream nonempty text synchronously before the current decode and
+ * flush pending text at exit when the buffer did not stop. Text can reach the
+ * callback and result before its token is decoded. The operation guard retains
+ * resources and marks the handle and model busy. Usual handle lookup rejects
+ * reentry on this handle or another context of the same model.
+ * Callback handling checks whether Tcl deleted the handle. Raw mode returns only
+ * decoded token IDs and does not invoke a delivery callback.
+ */
+static int GenerateSequence(Tcl_Interp *interp,
+    LlamaState *state,
+    int id,
+    int objc,
+    Tcl_Obj *const objv[],
+    bool text_output) {
+    // --- P1. Validate options and prepare the sequence sampler
+    if (!state->sequence_generation) {
+        Tcl_SetObjResult(
+            interp, Tcl_NewStringObj("Requires sequence_sampling true at initialization", -1));
+        return TCL_ERROR;
+    }
+    if ((objc - 4) % 2) {
+        Tcl_SetObjResult(interp, Tcl_NewStringObj("Expected option-value pairs", -1));
+        return TCL_ERROR;
+    }
     SequenceSampling *s = SequenceSamplingState(state, id);
     SamplingOptions options = s->options;
     bool configure = false, saw_max = false;
@@ -5328,42 +9682,59 @@ static int GenerateSequence(Tcl_Interp *interp, LlamaState *state, int id,
         }
         seen.push_back(key);
         if (!strcmp(key, "-control") || !strcmp(key, "-details")) {
-            if (ParseGenerationControl(interp, key, objv[i+1], &control) != TCL_OK) return TCL_ERROR;
+            if (ParseGenerationControl(interp, key, objv[i + 1], &control) != TCL_OK)
+                return TCL_ERROR;
         } else if (strcmp(key, "-options") == 0 && !configure) {
             if (s->started) { Tcl_SetObjResult(interp, Tcl_NewStringObj("Sampling options are frozen after generation starts; clear_cache or recreate sequence", -1)); return TCL_ERROR; }
             if (ParseSamplingDict(interp, objv[i+1], llama_vocab_n_tokens(state->vocab), &options) != TCL_OK) return TCL_ERROR;
             configure = true;
         } else if (strcmp(key, "-max_tokens") == 0 && !saw_max) {
-            if (ParseOptionInt(interp, key, objv[i+1], &maximum, 1, 4096) != TCL_OK) return TCL_ERROR;
+            if (ParseOptionInt(interp, key, objv[i + 1], &maximum, 1, 4096) != TCL_OK)
+                return TCL_ERROR;
             saw_max = true;
         } else if (strcmp(key, "-callback") == 0 && text_output) {
-            callback = Tcl_GetString(objv[i+1]);
+            callback = Tcl_GetString(objv[i + 1]);
             if (!callback[0]) {
-                Tcl_SetObjResult(interp, Tcl_NewStringObj("option \"-callback\" must not be empty", -1));
+                Tcl_SetObjResult(
+                    interp, Tcl_NewStringObj("option \"-callback\" must not be empty", -1));
                 return TCL_ERROR;
             }
         } else if (strcmp(key, "-stop_ids") == 0 && text_output) {
             int count;
             Tcl_Obj **items;
-            if (Tcl_ListObjGetElements(interp, objv[i+1], &count, &items) != TCL_OK) return TCL_ERROR;
+            if (Tcl_ListObjGetElements(interp, objv[i + 1], &count, &items) != TCL_OK)
+                return TCL_ERROR;
             const int vocabulary = llama_vocab_n_tokens(state->vocab);
             for (int j = 0; j < count; ++j) {
                 int token;
-                if (Tcl_GetIntFromObj(interp, items[j], &token) != TCL_OK) return TCL_ERROR;
+                if (Tcl_GetIntFromObj(interp, items[j], &token) != TCL_OK)
+                    return TCL_ERROR;
                 if (token < 0 || token >= vocabulary) {
-                    Tcl_SetObjResult(interp, Tcl_ObjPrintf(
-                        "stop token ID must be between 0 and %d", vocabulary - 1));
+                    Tcl_SetObjResult(interp,
+                        Tcl_ObjPrintf("stop token ID must be between 0 and %d", vocabulary - 1));
                     return TCL_ERROR;
                 }
                 stop_ids.push_back((llama_token)token);
             }
-        } else { Tcl_SetObjResult(interp, Tcl_NewStringObj("Unknown or duplicate sequence generation option", -1)); return TCL_ERROR; }
+        } else {
+            Tcl_SetObjResult(
+                interp, Tcl_NewStringObj("Unknown or duplicate sequence generation option", -1));
+            return TCL_ERROR;
+        }
     }
     if (configure && options.n_predict != s->options.n_predict) {
-        if (saw_max) { Tcl_SetObjResult(interp, Tcl_NewStringObj("num_predict and -max_tokens cannot be combined", -1)); return TCL_ERROR; }
+        if (saw_max) {
+            Tcl_SetObjResult(
+                interp, Tcl_NewStringObj("num_predict and -max_tokens cannot be combined", -1));
+            return TCL_ERROR;
+        }
         maximum = options.n_predict > 0 ? options.n_predict : 1;
     }
-    if (s->logits.empty()) { Tcl_SetObjResult(interp, Tcl_NewStringObj("Sequence requires prefill before generation", -1)); return TCL_ERROR; }
+    if (s->logits.empty()) {
+        Tcl_SetObjResult(
+            interp, Tcl_NewStringObj("Sequence requires prefill before generation", -1));
+        return TCL_ERROR;
+    }
     if (configure || !s->sampler) {
         llama_sampler *sampler = NULL;
         try {
@@ -5375,47 +9746,64 @@ static int GenerateSequence(Tcl_Interp *interp, LlamaState *state, int id,
             Tcl_SetObjResult(interp, Tcl_NewStringObj("Could not construct sequence sampler", -1));
             return TCL_ERROR;
         }
-        if (!sampler) { Tcl_SetObjResult(interp, Tcl_NewStringObj("Invalid sequence sampler or grammar", -1)); return TCL_ERROR; }
-        if (s->sampler) llama_sampler_free(s->sampler);
-        s->sampler = sampler; std::swap(s->options, options);
+        if (!sampler) {
+            Tcl_SetObjResult(interp, Tcl_NewStringObj("Invalid sequence sampler or grammar", -1));
+            return TCL_ERROR;
+        }
+        if (s->sampler)
+            llama_sampler_free(s->sampler);
+        s->sampler = sampler;
+        std::swap(s->options, options);
     }
+    // --- P2. Run control and sampling under the operation guard
     LlamaOperation operation(state);
     TclObjectReference token_result(Tcl_NewListObj(0, NULL));
     SequenceResponseBuffer response;
-    TextBuffer text_buffer(text_output && s->options.grammar.empty() &&
-                           s->options.json_schema.empty());
+    TextBuffer text_buffer(
+        text_output && s->options.grammar.empty() && s->options.json_schema.empty());
     int &position = (*state->sequence_positions)[id];
     int vocabulary = llama_vocab_n_tokens(state->vocab);
     int generated = 0;
     const char *reason = s->finished ? "already_finished" : "token_limit";
-    for (int i = 0; i < maximum && !s->finished && position < (int)llama_n_ctx_seq(state->ctx); ++i) {
+    for (int i = 0; i < maximum && !s->finished && position < (int)llama_n_ctx_seq(state->ctx);
+        ++i) {
         bool cancelled;
         if (PollGenerationControl(interp, state, control, generated, &cancelled) != TCL_OK) {
-            ResetInferenceState(state); return TCL_ERROR;
+            ResetInferenceState(state);
+            return TCL_ERROR;
         }
-        if (cancelled) { reason = "cancelled"; break; }
+        if (cancelled) {
+            reason = "cancelled";
+            break;
+        }
         llama_token token;
         s->started = true;
         if (SampleFromLogits(interp, s->sampler, vocabulary, s->logits.data(), &token) != TCL_OK) {
-            ResetInferenceState(state); return GenerationError(interp, "sampling_error");
+            ResetInferenceState(state);
+            return GenerationError(interp, "sampling_error");
         }
         if (llama_vocab_is_eog(state->vocab, token) ||
             (llama_vocab_get_attr(state->vocab, token) & LLAMA_TOKEN_ATTR_CONTROL)) {
             reason = llama_vocab_is_eog(state->vocab, token) ? "eog" : "control_token";
-            s->finished = true; break;
+            s->finished = true;
+            break;
         }
+        // --- P3. Convert and deliver text before decoding
         if (text_output) {
-            if (std::find(stop_ids.begin(), stop_ids.end(), token) != stop_ids.end()) { reason = "stop_id"; break; }
+            if (std::find(stop_ids.begin(), stop_ids.end(), token) != stop_ids.end()) {
+                reason = "stop_id";
+                break;
+            }
 
             char small_piece[512];
-            int piece_size = llama_token_to_piece(state->vocab, token, small_piece,
-                                                   sizeof(small_piece), 0, false);
+            int piece_size = llama_token_to_piece(
+                state->vocab, token, small_piece, sizeof(small_piece), 0, false);
             std::vector<char> large_piece;
             const char *piece = small_piece;
             if (piece_size < 0) {
                 large_piece.resize((size_t)-piece_size);
-                piece_size = llama_token_to_piece(state->vocab, token, large_piece.data(),
-                                                   large_piece.size(), 0, false);
+                piece_size = llama_token_to_piece(
+                    state->vocab, token, large_piece.data(), large_piece.size(), 0, false);
                 piece = large_piece.data();
             }
             if (piece_size < 0) {
@@ -5423,10 +9811,18 @@ static int GenerateSequence(Tcl_Interp *interp, LlamaState *state, int id,
                 Tcl_SetObjResult(interp, Tcl_NewStringObj("Token conversion failed", -1));
                 return GenerationError(interp, "conversion_error");
             }
-            if (piece_size > 0 && DeliverText(interp, state, callback, &response.value,
-                    text_buffer.push(piece, (size_t)piece_size)) != TCL_OK) return TCL_ERROR;
-            if (text_buffer.stopped()) { reason = "text_marker"; break; }
+            if (piece_size > 0 && DeliverText(interp,
+                                      state,
+                                      callback,
+                                      &response.value,
+                                      text_buffer.push(piece, (size_t)piece_size)) != TCL_OK)
+                return TCL_ERROR;
+            if (text_buffer.stopped()) {
+                reason = "text_marker";
+                break;
+            }
         }
+        // --- P4. Decode an ordinary token and commit progress
         struct llama_batch batch = llama_batch_init(1, 0, 1);
         fill_batch(batch, token, position, true);
         batch.seq_id[0][0] = id;
@@ -5437,41 +9833,102 @@ static int GenerateSequence(Tcl_Interp *interp, LlamaState *state, int id,
         status = llama_decode(state->ctx, batch);
 #endif
         llama_batch_free(batch);
-        if (status == 0) state->sequence_fork_pending = false;
+        if (status == 0)
+            state->sequence_fork_pending = false;
         const float *logits = status == 0 ? llama_get_logits_ith(state->ctx, -1) : NULL;
         if (!logits) {
             ResetInferenceState(state);
-            Tcl_SetObjResult(interp, Tcl_NewStringObj("Decode failed; all sequences reset", -1)); return GenerationError(interp, "decode_error");
+            Tcl_SetObjResult(interp, Tcl_NewStringObj("Decode failed; all sequences reset", -1));
+            return GenerationError(interp, "decode_error");
         }
         s->logits.assign(logits, logits + vocabulary);
         ++position;
         ++generated;
-        if (id == 0) state->n_past = position;
+        if (id == 0)
+            state->n_past = position;
         if (text_output) {
             /* Text was delivered before decode, matching legacy streaming. */
         } else {
             Tcl_ListObjAppendElement(interp, token_result.value, Tcl_NewIntObj(token));
         }
     }
+    // --- P5. Flush buffered text and publish the result
     if (!s->finished && !strcmp(reason, "token_limit") && generated < maximum &&
-        position >= (int)llama_n_ctx_seq(state->ctx)) reason = "context_limit";
+        position >= (int)llama_n_ctx_seq(state->ctx))
+        reason = "context_limit";
     if (text_output && !text_buffer.stopped() &&
         DeliverText(interp, state, callback, &response.value, text_buffer.finish()) != TCL_OK) {
         return TCL_ERROR;
     }
     if (text_output) {
-        SetGenerationResult(interp, Tcl_NewStringObj(Tcl_DStringValue(&response.value),
-                                                  Tcl_DStringLength(&response.value)), control, reason, generated);
+        SetGenerationResult(interp,
+            Tcl_NewStringObj(Tcl_DStringValue(&response.value), Tcl_DStringLength(&response.value)),
+            control,
+            reason,
+            generated);
     } else {
         SetGenerationResult(interp, token_result.value, control, reason, generated);
     }
     return TCL_OK;
 }
 
-/* Native KV editing is deliberately distinct from sequence fork/sampling.
- * All edits prepare a compatible context; only validated metadata is committed. */
+// ---------- Sequence memory and dispatch ----------
+
+/**
+ * @brief Query native sequence positions or edit KV memory on a temporary context.
+ * @param[in,out] interp Interpreter for Tcl conversion, diagnostics, and results.
+ * @param[in,out] state Idle generation handle with native inference memory.
+ * @param[in] objc Number of Tcl words in the sequence memory call.
+ * @param[in] objv Borrowed arguments: command, handle, memory, operation, ID, and operands.
+ * @retval TCL_OK Returns operation, synchronized, pending, and a sequences list
+ *                with sequence, pos_min, pos_max, and next_position. Successful
+ *                rm also sets native_return to true. info lists only the requested ID.
+ * @retval TCL_ERROR Invalid request, unsupported memory, pending edit, or failed preparation
+ *                   or position verification. Standard exceptions reach the sequence dispatcher.
+ *
+ * Operations are info id, rm id p0 p1, cp src dst p0 p1, keep id,
+ * add id p0 p1 delta, and div id p0 p1 divisor. A removal ID of -1 selects
+ * every registered sequence. Ranges are in token positions, half open, with
+ * -1 resolving to zero for p0 and to the sequence limit for p1. Empty memory
+ * reports -1 bounds and next position zero. A monosequence handle registers ID zero.
+ * info permits native-only and pending state. Edits require synchronized conventional
+ * llama or qwen3 decoder memory, with no recurrent, hybrid or sliding-window
+ * state and no pending edit. Copies require an empty registered destination and
+ * a zero-based prefix. With kv_unified disabled, cross-stream copies require p0 to be
+ * -1 or 0 and p1 to be the literal -1. An explicit upper bound is rejected even if
+ * it covers all source positions.
+ * Transforms require shifting support, a whole sequence, and at most one
+ * populated sequence. add permits a delta in [-capacity, 0] and div a divisor above one.
+ * keep clears other streams while preserving their registered IDs.
+ * The binding checks observable endpoints only. Interior removal or prefix removal
+ * that leaves a nonzero minimum enters native-only mode. A nonempty copy or
+ * applicable transform can require a successful decode before subsequent edits.
+ * A committed edit replaces and frees the active context and clears handle timing and
+ * token counters. With independent sequence sampling, it replaces the sampling state
+ * of affected sequences with fresh samplers and empty cached logits. For an affected
+ * single sequence without a registry, it replaces the main sampler. A multisequence
+ * handle without independent sampling keeps its main sampler.
+ *
+ * @par Tcl error codes
+ * Below five command words this helper uses Tcl_WrongNumArgs and {TCL WRONGARGS}. An
+ * unrecognized operation or a wrong operand count after that check produces a binding
+ * diagnostic. Integer conversions propagate their Tcl error code, if set. Explicit range,
+ * registration, mode, preparation and native failures set a binding diagnostic.
+ *
+ * @par Processing flow
+ * - P1. Validate the operation and build the read-only result on demand.
+ * - P2. Reconcile current endpoints and predict the effect of the edit.
+ * - P3. Prepare replacement samplers, clone the context, and edit the clone.
+ * - P4. Check observable positions and publish the replacement context and metadata.
+ *
+ * @par Local callables
+ * registered borrows the handle and sequence limit to test range and registration.
+ * result borrows the same state and builds the Tcl result against the active
+ * context at the time it is invoked. Both callables expire on return.
+ */
 static int Llama_SequenceMemory(Tcl_Interp *interp, LlamaState *state,
                               int objc, Tcl_Obj *const objv[]) {
+    // --- P1. Validate operation and provide the query result
     if (objc < 5) { Tcl_WrongNumArgs(interp, 3, objv, "info|rm|cp|keep|add|div sequenceId ?args?"); return TCL_ERROR; }
     const std::string op=Tcl_GetString(objv[3]);
     const bool query=op=="info", remove=op=="rm", copy=op=="cp", keep=op=="keep", add=op=="add", divide=op=="div";
@@ -5481,14 +9938,19 @@ static int Llama_SequenceMemory(Tcl_Interp *interp, LlamaState *state,
         Tcl_SetObjResult(interp,Tcl_NewStringObj("expected memory info id, rm id p0 p1, cp src dst p0 p1, keep id, add id p0 p1 delta, or div id p0 p1 divisor",-1)); return TCL_ERROR;
     }
     const int count=(int)llama_n_seq_max(state->ctx);
+    /* Function: registered checks the current handle registration for an ID. */
     auto registered=[&](int id) {return id>=0 && id<count && (!state->sequence_positions ? id==0 : (*state->sequence_positions)[id]>=0);};
     int id;
-    if(Tcl_GetIntFromObj(interp,objv[4],&id)!=TCL_OK)return TCL_ERROR;
-    if(!(remove&&id==-1) && !registered(id)) {
-        Tcl_SetObjResult(interp,Tcl_NewStringObj("sequence ID is out of range or unregistered",-1));return TCL_ERROR;
+    if (Tcl_GetIntFromObj(interp, objv[4], &id) != TCL_OK)
+        return TCL_ERROR;
+    if (!(remove && id == -1) && !registered(id)) {
+        Tcl_SetObjResult(
+            interp, Tcl_NewStringObj("sequence ID is out of range or unregistered", -1));
+        return TCL_ERROR;
     }
     llama_memory_t active=llama_get_memory(state->ctx);
     if(!active){Tcl_SetObjResult(interp,Tcl_NewStringObj("model has no inference memory",-1));return TCL_ERROR;}
+    /* Function: result publishes current native bounds and binding flags to Tcl. */
     auto result=[&]() {
         Tcl_Obj *d=Tcl_NewDictObj(),*list=Tcl_NewListObj(0,NULL);
         Tcl_DictObjPut(interp,d,Tcl_NewStringObj("synchronized",-1),Tcl_NewBooleanObj(!state->native_state_only));
@@ -5509,6 +9971,7 @@ static int Llama_SequenceMemory(Tcl_Interp *interp, LlamaState *state,
         Tcl_SetObjResult(interp,d);
     };
     if(query){result();return TCL_OK;}
+    // --- P2. Reconcile current positions and predict the edit
     if(RequireSynchronizedBindingState(interp,state)!=TCL_OK)return TCL_ERROR;
     if(state->sequence_fork_pending){Tcl_SetObjResult(interp,Tcl_NewStringObj("pending native KV update; decode new tokens before editing memory",-1));return TCL_ERROR;}
     if(!SupportsMultiSequenceSnapshot(state->model)){
@@ -5574,6 +10037,7 @@ static int Llama_SequenceMemory(Tcl_Interp *interp, LlamaState *state,
         after[id]=add?std::max(0,before[id]+value):(before[id]?((before[id]-1)/value)+1:0);
         pending=after[id]>0 && (divide||value!=0);
     }
+    // --- P3. Prepare replacement samplers and edit a cloned context
     // Prepare fresh samplers before the native mutation; unrelated sequences retain theirs.
     std::vector<std::unique_ptr<SequenceSampling>> fresh(count);
     std::unique_ptr<llama_sampler,SnapshotSamplerDeleter> fresh_handle;
@@ -5597,9 +10061,14 @@ static int Llama_SequenceMemory(Tcl_Interp *interp, LlamaState *state,
     else if(keep){
         llama_memory_seq_keep(memory,id);
         // Native keep touches the selected stream; explicitly clear the other streams.
-        for(int s=0;s<count;++s)if(s!=id && !llama_memory_seq_rm(memory,s,-1,-1))throw std::runtime_error("native sequence cleanup rejected");
-    }else if(add)llama_memory_seq_add(memory,id,p0,p1,value);
-    else llama_memory_seq_div(memory,id,p0,p1,value);
+        for (int s = 0; s < count; ++s)
+            if (s != id && !llama_memory_seq_rm(memory, s, -1, -1))
+                throw std::runtime_error("native sequence cleanup rejected");
+    } else if (add)
+        llama_memory_seq_add(memory, id, p0, p1, value);
+    else
+        llama_memory_seq_div(memory, id, p0, p1, value);
+    // --- P4. Verify observable positions and publish changes
     // Void native operations have no success code; only observable position postconditions are checked.
     for(int s=0;s<count;++s)if(registered(s)){
         int lo=llama_memory_seq_pos_min(memory,s),hi=llama_memory_seq_pos_max(memory,s);
@@ -5619,9 +10088,93 @@ static int Llama_SequenceMemory(Tcl_Interp *interp, LlamaState *state,
     result();return TCL_OK;
 }
 
-/* Dispatch sequence operations; exceptions never cross the Tcl command boundary. */
+/**
+ * @brief Operate on sequences and their native memory through llama::sequence.
+ * @param[in] cd Unused Tcl client data.
+ * @param[in,out] interp Interpreter that owns the handle and receives the result.
+ * @param[in] objc Number of words in the command invocation.
+ * @param[in] objv Borrowed Tcl arguments, including optional generation callbacks.
+ * @retval TCL_OK Returns the registered or forked ID, an info dictionary,
+ *                the new prefill position, a token ID list for generate, text for
+ *                generate_text, or a dictionary for memory. Generation can wrap
+ *                its output in the requested detail dictionary. Successful delete
+ *                leaves an empty Tcl result.
+ * @retval TCL_ERROR Invalid arity, action, handle, state, or arguments, native memory or decode
+ *     failure, or caught standard exception. Delegated memory and generation errors can supply
+ *     the diagnostic.
+ *
+ * Except for memory dispatch, operations require synchronized state and a
+ * multisequence handle. IDs index the binding table. Position -1 is unregistered
+ * and zero is empty. Sequence zero is reserved for the handle and cannot be deleted.
+ * info reports sampling_started, finished, sequence, n_past, capacity and native
+ * pos_min/pos_max. Registration and info do not decode.
+ * fork requires a nonempty, zero-based source verified by native endpoints and
+ * an unused nonzero destination. It is restricted to conventional llama and qwen3
+ * memory without recurrence, hybrid memory or sliding windows. It prepares an
+ * independent copy of options, logits and any clonable sampler, with Adaptive-P
+ * cloning rejected. The native transfer precedes publishing the destination and
+ * sets the pending flag on success. On a native copy exception the command
+ * requests handle deletion by token, ignores the deletion status, and reports
+ * the fork error. Failed post-copy verification resets all sequences. While the pending
+ * flag is set, further forks and sequence deletion fail. A successful decode, a cache
+ * reset, or restoration of a compatible multisequence snapshot can clear the flag.
+ * Snapshot restoration reinstates the saved registry, replacing intervening forks.
+ * prefill appends a nonempty token list within n_batch and leaves one sequence
+ * position free. Independent sampling must not have started. It saves final
+ * logits when needed and updates n_past for ID zero. Decode or logit failure
+ * resets all sequences. Generation delegates callback execution to GenerateSequence().
+ *
+ * @par Memory results and errors
+ * Llama_SequenceMemory accepts an eligible single-sequence or multisequence handle. It returns
+ * operation, synchronized, pending, and a sequences list with sequence, pos_min, pos_max, and
+ * next_position for each reported ID. The info operation reports only the requested ID.
+ * Successful rm also sets native_return to true.
+ * Info can query native-only or pending memory. Edits check ID registration, ranges, memory and
+ * architecture support, synchronization, pending state, and operation-specific constraints. In
+ * rm, ID -1 selects all registered sequences. Range ends are exclusive. A bound of -1 selects
+ * zero for p0 or sequence capacity for p1. With kv_unified disabled, a cross-stream cp
+ * requires p0 to be -1 or 0 and p1 to be literally -1, even when an explicit upper bound
+ * would cover the source. Invalid operations, failed preparation, native
+ * removal rejection, and failed position verification return TCL_ERROR. A standard exception in
+ * the helper reaches the dispatcher, which supplies its diagnostic.
+ * An accepted edit replaces the native context and clears telemetry. Independent sampling
+ * replaces the affected sequence states with fresh samplers and empty cached logits. An
+ * affected monosequence handle replaces its main sampler. A multisequence handle without
+ * independent sampling keeps its main sampler. Depending on the edit, the handle can enter
+ * native-only state or require a decode to settle pending KV work.
+ *
+ * @par Invocation
+ * Use llama::sequence handle create|info|delete id, prefill id tokenIds, fork sourceId
+ * destinationId, or generate|generate_text id with optional option-value pairs.
+ * The memory forms after llama::sequence handle memory are info id, rm id p0 p1, cp src dst p0
+ * p1, keep id, add id p0 p1 delta, and div id p0 p1 divisor.
+ *
+ * @par Tcl error codes
+ * The dispatcher uses Tcl_WrongNumArgs and {TCL WRONGARGS} below four command words. After
+ * handle lookup, the memory helper also uses that code below five words. Other invalid action,
+ * operation, or operand counts use binding diagnostics.
+ * Tcl converts IDs and token lists for sequence operations. Llama_SequenceMemory propagates
+ * integer conversion errors for IDs, ranges and edit operands. GenerateSequence propagates
+ * conversion failures in recognized call and sampling options. A conversion failure retains the
+ * error code supplied by Tcl, if set. Tcl error codes on these paths include {TCL VALUE INTEGER}
+ * for a noninteger passed to Tcl_GetIntFromObj; {TCL VALUE NUMBER} for some scalar conversion
+ * failures; {TCL VALUE LIST BRACE} for an unmatched opening brace in list input.
+ * The generation loop sets {TCLLLAMA GENERATION reason} on its explicit control, sampling,
+ * conversion, callback and decode errors. The reasons are control_error, sampling_error,
+ * conversion_error, callback_error and decode_error. In sequence generation, text delivery and
+ * token-to-text conversion errors apply to generate_text.
+ * Binding validation, dispatch, and native failure branches that set only a message assign no
+ * structured code of their own.
+ *
+ * @par Processing flow
+ * - P1. Resolve the handle and validate action, registration and native memory.
+ * - P2. Validate a fork, prepare sampler state, then copy and verify native memory.
+ * - P3. Dispatch generation or info and handle deletion.
+ * - P4. Validate, decode and commit a single sequence prefill.
+ */
 static int Llama_Sequence_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     try {
+    // --- P1. Resolve the handle and validate the sequence action
     (void)cd;
     if (objc < 4) {
         Tcl_WrongNumArgs(interp, 1, objv, "handle create|info|delete|prefill sequenceId ?tokenIds?"); return TCL_ERROR;
@@ -5657,6 +10210,7 @@ static int Llama_Sequence_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_O
         Tcl_SetObjResult(interp, Tcl_NewIntObj(id)); return TCL_OK;
     }
     if (position < 0) { Tcl_SetObjResult(interp, Tcl_NewStringObj("Sequence is not registered", -1)); return TCL_ERROR; }
+    // --- P2. Prepare, copy and verify a fork before publication
     if (fork) {
         if (state->sequence_fork_pending) {
             Tcl_SetObjResult(interp, Tcl_NewStringObj("Fork copy pending; decode a token or clear_cache first", -1)); return TCL_ERROR;
@@ -5755,6 +10309,7 @@ static int Llama_Sequence_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_O
         if (state->sequence_sampling) (*state->sequence_sampling)[dest] = copy.release();
         Tcl_SetObjResult(interp, Tcl_NewIntObj(dest)); return TCL_OK;
     }
+    // --- P3. Dispatch generation, info or deletion
     if (generate || generate_text)
         return GenerateSequence(interp, state, id, objc, objv, generate_text);
     if (strcmp(action, "info") == 0) {
@@ -5783,6 +10338,7 @@ static int Llama_Sequence_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_O
         }
         position = -1; return TCL_OK;
     }
+    // --- P4. Validate, decode and commit single-sequence prefill
     int count;
     Tcl_Obj **items;
     if (Tcl_ListObjGetElements(interp, objv[4], &count, &items) != TCL_OK) return TCL_ERROR;
@@ -5825,32 +10381,95 @@ static int Llama_Sequence_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_O
     if (id == 0) state->n_past = position;
     Tcl_SetObjResult(interp, Tcl_NewIntObj(position)); return TCL_OK;
     } catch (const std::exception &e) {
-        Tcl_SetObjResult(interp, Tcl_ObjPrintf("Sequence operation failed: %s", e.what())); return TCL_ERROR;
+        Tcl_SetObjResult(interp, Tcl_ObjPrintf("Sequence operation failed: %s", e.what()));
+        return TCL_ERROR;
     }
 }
 
+// ---------- Multisequence batch prefill ----------
+
+/**
+ * @brief Stage one sequence's prefill tokens, logits, and optional new sampling state.
+ * Entries own temporary buffers and transfer any new state only after decode
+ * and logit verification for the entire request.
+ */
 struct BatchPrefillEntry {
-    int id;
-    int start_index;
-    int last_index;
-    int position;
-    std::vector<llama_token> tokens;
-    std::vector<float> logits;
-    SequenceSampling *sampling;
-    std::unique_ptr<SequenceSampling> created_sampling;
+    int id; ///< Registered sequence ID, or -1 before parsing.
+    int start_index; ///< Zero-based row for the first token in the combined batch.
+    int last_index; ///< Zero-based row supplying the sequence logits.
+    int position; ///< Starting logical token position from the handle.
+    std::vector<llama_token> tokens; ///< Owned validated token IDs in input order.
+    std::vector<float> logits; ///< Owned staging buffer for one vocabulary row.
+    SequenceSampling *sampling; ///< Borrowed handle or staged sampling object, or null.
+    std::unique_ptr<SequenceSampling> created_sampling; ///< Owns the staged state until publication.
 
-    BatchPrefillEntry() : id(-1), start_index(0), last_index(0), position(0), sampling(NULL) {}
+    /**
+     * @brief Initialize an unassigned entry with zero positions and no sampling state.
+     */
+    BatchPrefillEntry() : id(-1), start_index(0), last_index(0), position(0), sampling(NULL) {
+    }
 };
 
+/**
+ * @brief Own a native token batch for one scope.
+ * Keep a single guard for each batch allocation. Copying the guard would duplicate its pointers.
+ */
 struct LlamaBatchGuard {
-    struct llama_batch batch;
-    explicit LlamaBatchGuard(int token_count) : batch(llama_batch_init(token_count, 0, 1)) {}
-    ~LlamaBatchGuard() { llama_batch_free(batch); }
+    struct llama_batch batch; ///< Owned storage for tokens, positions, one sequence ID per row, and output flags.
+    /**
+     * @brief Request a native batch in token mode with one sequence ID per row.
+     * @param[in] token_count Positive row capacity in tokens.
+     * The consumer checks the returned storage before filling it.
+     */
+    explicit LlamaBatchGuard(int token_count) : batch(llama_batch_init(token_count, 0, 1)) {
+    }
+    /**
+     * @brief Release native batch storage through llama_batch_free().
+     */
+    ~LlamaBatchGuard() {
+        llama_batch_free(batch);
+    }
 };
 
-/* Decode multiple sequence-prefill lists in exactly one native llama_decode call. */
-static int Llama_Batch_Prefill_Cmd(ClientData cd, Tcl_Interp *interp,
-                                  int objc, Tcl_Obj *const objv[]) {
+/**
+ * @brief Implement llama::batch_prefill handle sequenceTokenLists.
+ * @param[in] cd Unused Tcl client data.
+ * @param[in,out] interp Interpreter for conversion, diagnostics, and results.
+ * @param[in] objc Tcl word count, exactly three.
+ * @param[in] objv Borrowed arguments with a list of {sequenceId tokenIds} pairs.
+ * @retval TCL_OK Returns positions by ID, n_tokens, and native_decode_calls (one).
+ * @retval TCL_ERROR Invalid arity, handle, state or input, allocation, decode or logits
+ *     failure, or caught standard exception.
+ *
+ * Requires a synchronized generation handle with multiple sequences and no pending
+ * fork or KV update. Supply at least two distinct registered IDs and nonempty
+ * in-vocabulary lists. The aggregate must fit n_batch, each sequence must retain
+ * one free position, and independent generation must not have started.
+ * Fill batch rows in input order, preserving each list order, and request logits
+ * on its last row. Copy required native logits before publishing any position
+ * or new sampling state. ID zero also updates the handle position. Preparation
+ * errors preserve positions and samplers. Native decode or logits failure and
+ * caught exceptions after decode begins reset the entire inference state.
+ * The command does not evaluate Tcl callbacks.
+ *
+ * @par Tcl error codes
+ * The command word-count guard uses Tcl_WrongNumArgs and {TCL WRONGARGS}.
+ * Tcl parses the outer list, per-sequence entries and token lists, and converts IDs. A
+ * conversion failure retains the error code supplied by Tcl, if set. Tcl error codes on these
+ * paths include {TCL VALUE INTEGER} for a noninteger passed to Tcl_GetIntFromObj; {TCL VALUE
+ * LIST BRACE} for an unmatched opening brace in list input.
+ * Binding checks that set only a diagnostic message assign no structured error code of their
+ * own.
+ *
+ * @par Processing flow
+ * - P1. Resolve the handle and verify batch preconditions.
+ * - P2. Parse entries and stage tokens, logits, and any new sampling objects.
+ * - P3. Fill native rows, decode once, and collect the requested logits.
+ * - P4. Publish positions, new sampling state, and the Tcl result.
+ */
+static int Llama_Batch_Prefill_Cmd(
+    ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
+    // --- P1. Resolve the handle and check batch preconditions
     (void)cd;
     if (objc != 3) {
         Tcl_WrongNumArgs(interp, 1, objv, "handle sequenceTokenLists");
@@ -5858,24 +10477,32 @@ static int Llama_Batch_Prefill_Cmd(ClientData cd, Tcl_Interp *interp,
     }
 
     LlamaState *state = GetLlamaState(interp, objv[1]);
-    if (!state) return TCL_ERROR;
+    if (!state)
+        return TCL_ERROR;
     if (!state->sequence_positions) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("Requires initialization with n_seq_max greater than 1", -1));
+        Tcl_SetObjResult(
+            interp, Tcl_NewStringObj("Requires initialization with n_seq_max greater than 1", -1));
         return TCL_ERROR;
     }
-    if (RequireSynchronizedBindingState(interp, state) != TCL_OK) return TCL_ERROR;
+    if (RequireSynchronizedBindingState(interp, state) != TCL_OK)
+        return TCL_ERROR;
     if (state->sequence_fork_pending) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("Fork copy pending; decode a token or clear_cache first", -1));
+        Tcl_SetObjResult(
+            interp, Tcl_NewStringObj("Fork copy pending; decode a token or clear_cache first", -1));
         return TCL_ERROR;
     }
 
     bool decode_attempted = false;
     try {
+        // --- P2. Validate and stage the input entries
         int entry_count;
         Tcl_Obj **entry_objects;
-        if (Tcl_ListObjGetElements(interp, objv[2], &entry_count, &entry_objects) != TCL_OK) return TCL_ERROR;
+        if (Tcl_ListObjGetElements(interp, objv[2], &entry_count, &entry_objects) != TCL_OK)
+            return TCL_ERROR;
         if (entry_count < 2 || entry_count > (int)state->sequence_positions->size()) {
-            Tcl_SetObjResult(interp, Tcl_NewStringObj("Batch prefill requires at least two distinct sequence entries", -1));
+            Tcl_SetObjResult(interp,
+                Tcl_NewStringObj(
+                    "Batch prefill requires at least two distinct sequence entries", -1));
             return TCL_ERROR;
         }
 
@@ -5891,20 +10518,26 @@ static int Llama_Batch_Prefill_Cmd(ClientData cd, Tcl_Interp *interp,
         for (int entry_index = 0; entry_index < entry_count; ++entry_index) {
             int field_count;
             Tcl_Obj **fields;
-            if (Tcl_ListObjGetElements(interp, entry_objects[entry_index], &field_count, &fields) != TCL_OK) return TCL_ERROR;
+            if (Tcl_ListObjGetElements(interp, entry_objects[entry_index], &field_count, &fields) !=
+                TCL_OK)
+                return TCL_ERROR;
             if (field_count != 2) {
-                Tcl_SetObjResult(interp, Tcl_NewStringObj("Each batch entry must contain a sequence ID and token list", -1));
+                Tcl_SetObjResult(interp,
+                    Tcl_NewStringObj(
+                        "Each batch entry must contain a sequence ID and token list", -1));
                 return TCL_ERROR;
             }
 
             BatchPrefillEntry entry;
-            if (Tcl_GetIntFromObj(interp, fields[0], &entry.id) != TCL_OK) return TCL_ERROR;
+            if (Tcl_GetIntFromObj(interp, fields[0], &entry.id) != TCL_OK)
+                return TCL_ERROR;
             if (entry.id < 0 || entry.id >= (int)state->sequence_positions->size()) {
                 Tcl_SetObjResult(interp, Tcl_NewStringObj("Sequence ID out of range", -1));
                 return TCL_ERROR;
             }
             if (std::find(seen_ids.begin(), seen_ids.end(), entry.id) != seen_ids.end()) {
-                Tcl_SetObjResult(interp, Tcl_NewStringObj("Duplicate sequence ID in batch prefill", -1));
+                Tcl_SetObjResult(
+                    interp, Tcl_NewStringObj("Duplicate sequence ID in batch prefill", -1));
                 return TCL_ERROR;
             }
             seen_ids.push_back(entry.id);
@@ -5914,7 +10547,8 @@ static int Llama_Batch_Prefill_Cmd(ClientData cd, Tcl_Interp *interp,
                 Tcl_SetObjResult(interp, Tcl_NewStringObj("Sequence is not registered", -1));
                 return TCL_ERROR;
             }
-            entry.sampling = state->sequence_sampling ? (*state->sequence_sampling)[entry.id] : NULL;
+            entry.sampling =
+                state->sequence_sampling ? (*state->sequence_sampling)[entry.id] : NULL;
             if (entry.sampling && entry.sampling->started) {
                 Tcl_SetObjResult(interp, Tcl_NewStringObj("Batch prefill after generation requires clear_cache or sequence recreation", -1));
                 return TCL_ERROR;
@@ -5922,17 +10556,22 @@ static int Llama_Batch_Prefill_Cmd(ClientData cd, Tcl_Interp *interp,
 
             int token_count;
             Tcl_Obj **token_objects;
-            if (Tcl_ListObjGetElements(interp, fields[1], &token_count, &token_objects) != TCL_OK) return TCL_ERROR;
+            if (Tcl_ListObjGetElements(interp, fields[1], &token_count, &token_objects) != TCL_OK)
+                return TCL_ERROR;
             if (token_count <= 0) {
-                Tcl_SetObjResult(interp, Tcl_NewStringObj("Each sequence token list must be nonempty", -1));
+                Tcl_SetObjResult(
+                    interp, Tcl_NewStringObj("Each sequence token list must be nonempty", -1));
                 return TCL_ERROR;
             }
             if ((size_t)token_count > (size_t)n_batch - total_tokens) {
-                Tcl_SetObjResult(interp, Tcl_NewStringObj("Combined token count exceeds n_batch", -1));
+                Tcl_SetObjResult(
+                    interp, Tcl_NewStringObj("Combined token count exceeds n_batch", -1));
                 return TCL_ERROR;
             }
             if (token_count >= n_ctx_seq - entry.position) {
-                Tcl_SetObjResult(interp, Tcl_NewStringObj("Token count exceeds sequence capacity; one position must remain", -1));
+                Tcl_SetObjResult(interp,
+                    Tcl_NewStringObj(
+                        "Token count exceeds sequence capacity; one position must remain", -1));
                 return TCL_ERROR;
             }
 
@@ -5941,7 +10580,8 @@ static int Llama_Batch_Prefill_Cmd(ClientData cd, Tcl_Interp *interp,
             entry.tokens.reserve(token_count);
             for (int token_index = 0; token_index < token_count; ++token_index) {
                 int token;
-                if (Tcl_GetIntFromObj(interp, token_objects[token_index], &token) != TCL_OK) return TCL_ERROR;
+                if (Tcl_GetIntFromObj(interp, token_objects[token_index], &token) != TCL_OK)
+                    return TCL_ERROR;
                 if (token < 0 || token >= vocabulary) {
                     Tcl_SetObjResult(interp, Tcl_NewStringObj("Invalid token ID", -1));
                     return TCL_ERROR;
@@ -5951,7 +10591,8 @@ static int Llama_Batch_Prefill_Cmd(ClientData cd, Tcl_Interp *interp,
 
             if (state->sequence_sampling) {
                 if (!entry.sampling) {
-                    entry.created_sampling.reset(new SequenceSampling(SamplingOptionsFromState(state)));
+                    entry.created_sampling.reset(
+                        new SequenceSampling(SamplingOptionsFromState(state)));
                     entry.sampling = entry.created_sampling.get();
                 }
                 entry.logits.resize(vocabulary);
@@ -5960,6 +10601,7 @@ static int Llama_Batch_Prefill_Cmd(ClientData cd, Tcl_Interp *interp,
             entries.push_back(std::move(entry));
         }
 
+        // --- P3. Fill, decode and collect logits from the combined batch
         LlamaBatchGuard batch_guard((int)total_tokens);
         struct llama_batch &batch = batch_guard.batch;
         if (!batch.token || !batch.pos || !batch.n_seq_id || !batch.seq_id || !batch.logits) {
@@ -5968,7 +10610,8 @@ static int Llama_Batch_Prefill_Cmd(ClientData cd, Tcl_Interp *interp,
         }
         for (int i = 0; i < (int)total_tokens; ++i) {
             if (!batch.seq_id[i]) {
-                Tcl_SetObjResult(interp, Tcl_NewStringObj("Failed to allocate native batch sequence IDs", -1));
+                Tcl_SetObjResult(
+                    interp, Tcl_NewStringObj("Failed to allocate native batch sequence IDs", -1));
                 return TCL_ERROR;
             }
         }
@@ -5993,7 +10636,8 @@ static int Llama_Batch_Prefill_Cmd(ClientData cd, Tcl_Interp *interp,
         const int status = llama_decode(state->ctx, batch);
         if (status != 0) {
             ResetInferenceState(state);
-            Tcl_SetObjResult(interp, Tcl_ObjPrintf("Batch decode failed (status %d); all sequences reset", status));
+            Tcl_SetObjResult(interp,
+                Tcl_ObjPrintf("Batch decode failed (status %d); all sequences reset", status));
             return TCL_ERROR;
         }
         state->sequence_fork_pending = false;
@@ -6003,18 +10647,21 @@ static int Llama_Batch_Prefill_Cmd(ClientData cd, Tcl_Interp *interp,
                 const float *logits = llama_get_logits_ith(state->ctx, entry.last_index);
                 if (!logits) {
                     ResetInferenceState(state);
-                    Tcl_SetObjResult(interp, Tcl_NewStringObj("Batch logits unavailable; all sequences reset", -1));
+                    Tcl_SetObjResult(interp,
+                        Tcl_NewStringObj("Batch logits unavailable; all sequences reset", -1));
                     return TCL_ERROR;
                 }
                 std::copy(logits, logits + vocabulary, entry.logits.begin());
             }
         }
 
+        // --- P4. Publish positions, sampling state and the result
         Tcl_Obj *positions = Tcl_NewDictObj();
         for (BatchPrefillEntry &entry : entries) {
             const int new_position = entry.position + (int)entry.tokens.size();
             (*state->sequence_positions)[entry.id] = new_position;
-            if (entry.id == 0) state->n_past = new_position;
+            if (entry.id == 0)
+                state->n_past = new_position;
             if (state->sequence_sampling) {
                 if (entry.created_sampling) {
                     (*state->sequence_sampling)[entry.id] = entry.created_sampling.release();
@@ -6027,44 +10674,132 @@ static int Llama_Batch_Prefill_Cmd(ClientData cd, Tcl_Interp *interp,
 
         Tcl_Obj *result = Tcl_NewDictObj();
         Tcl_DictObjPut(interp, result, Tcl_NewStringObj("positions", -1), positions);
-        Tcl_DictObjPut(interp, result, Tcl_NewStringObj("n_tokens", -1), Tcl_NewWideIntObj((Tcl_WideInt)total_tokens));
-        Tcl_DictObjPut(interp, result, Tcl_NewStringObj("native_decode_calls", -1), Tcl_NewIntObj(native_decode_calls));
+        Tcl_DictObjPut(interp,
+            result,
+            Tcl_NewStringObj("n_tokens", -1),
+            Tcl_NewWideIntObj((Tcl_WideInt)total_tokens));
+        Tcl_DictObjPut(interp,
+            result,
+            Tcl_NewStringObj("native_decode_calls", -1),
+            Tcl_NewIntObj(native_decode_calls));
         Tcl_SetObjResult(interp, result);
         return TCL_OK;
     } catch (const std::exception &e) {
-        if (decode_attempted) ResetInferenceState(state);
+        if (decode_attempted)
+            ResetInferenceState(state);
         Tcl_SetObjResult(interp, Tcl_ObjPrintf("Batch prefill failed: %s", e.what()));
         return TCL_ERROR;
     }
 }
 
+// ---------- Multisequence batch step ----------
+
+/**
+ * @brief Release staged sampler chains still owned by a batch step entry.
+ */
 struct BatchStepSamplerDeleter {
+    /**
+     * @brief Destroy a native sampler chain if present.
+     * @param[in] sampler Owned chain or null. A non-null pointer becomes invalid.
+     */
     void operator()(llama_sampler *sampler) const {
-        if (sampler) llama_sampler_free(sampler);
+        if (sampler)
+            llama_sampler_free(sampler);
     }
 };
 
+/**
+ * @brief Stage one sequence's candidate sampler, token, and prospective logits.
+ * Native sampling mutates the staged chain. The live state keeps its previous
+ * chain until commit.
+ */
 struct BatchStepEntry {
-    int id;
-    int position;
-    llama_token token;
-    int batch_index;
-    bool generated;
-    bool terminal;
-    bool context_full;
-    bool configure;
-    SamplingOptions options;
-    SequenceSampling *sampling;
-    std::unique_ptr<llama_sampler, BatchStepSamplerDeleter> sampler;
-    std::vector<float> next_logits;
+    int id; ///< Registered sequence ID, or -1 before assignment.
+    int position; ///< Initial sequence position in tokens.
+    llama_token token; ///< Selected ID, or -1 before selection.
+    int batch_index; ///< Zero-based ordinary-token row, or -1 for an omitted row.
+    bool generated; ///< True once a candidate token has been selected.
+    bool terminal; ///< True for an EOG or control token.
+    bool context_full; ///< True when the current position reaches the native sequence limit.
+    bool configure; ///< True when this entry stages an options override.
+    SamplingOptions options; ///< Call-local copy of the effective sampling options.
+    SequenceSampling *sampling; ///< Borrowed live sampling state from the handle.
+    std::unique_ptr<llama_sampler, BatchStepSamplerDeleter> sampler; ///< Owned candidate until transferred.
+    std::vector<float> next_logits; ///< Owned copy of the prospective logits row.
 
-    BatchStepEntry() : id(-1), position(0), token(-1), batch_index(-1),
-        generated(false), terminal(false), context_full(false), configure(false), sampling(NULL) {}
+    /**
+     * @brief Initialize an unassigned entry without a candidate or live state reference.
+     */
+    BatchStepEntry()
+        : id(-1), position(0), token(-1), batch_index(-1), generated(false), terminal(false),
+          context_full(false), configure(false), sampling(NULL) {
+    }
 };
 
-/* Sample one token per registered sequence, then decode ordinary tokens together. */
-static int Llama_Batch_Step_Cmd(ClientData cd, Tcl_Interp *interp,
-                               int objc, Tcl_Obj *const objv[]) {
+/**
+ * @brief Implement llama::batch_step handle sequenceIds ?-options optionsBySequence?.
+ * @param[in] cd Unused Tcl client data.
+ * @param[in,out] interp Interpreter for conversion, diagnostics, and the result.
+ * @param[in] objc Tcl word count, three or five.
+ * @param[in] objv Borrowed arguments with distinct IDs and optional per-ID sampling overrides.
+ * @retval TCL_OK Returns sequences (per-ID token, finished, position, and status),
+ *                decoded_tokens, and native_decode_calls (zero or one).
+ * @retval TCL_ERROR Invalid arity, handle, arguments, state or sampler, failed decode or
+ *     logits, or caught standard exception.
+ *
+ * Requires synchronized independent sampling and saved logits from successful
+ * prefill. Supply 1 through min(n_seq_max, n_batch) registered IDs. Overrides
+ * are limited to requested IDs before generation starts or finishes. Keys that
+ * convert to the same numeric ID replace the preceding entry. Adaptive-P
+ * is rejected for participating samplers because the pinned clone loses RNG state.
+ * Sampling proceeds in request order on temporary chains. Only ordinary tokens
+ * occupy batch rows. Terminal tokens are returned and mark the sequence finished
+ * without advancing its position. A full sequence becomes finished without
+ * sampling. Status is generated, terminal, context_full, or already_finished.
+ * Finished entries with no new token return an empty Tcl value.
+ * Positions and replacement samplers publish after required logit rows are copied.
+ * ID zero also updates the handle position. A successful native decode clears
+ * the pending KV flag. A call without ordinary tokens leaves that flag unchanged.
+ * Validation or sampler errors before decode preserve the live chains and positions.
+ * Any nonzero native decode status or missing logits and caught exceptions after decode begins
+ * reset all sequences. The command does not invoke Tcl callbacks.
+ *
+ * @par Allocation failure
+ * If llama_batch_init returns a batch with a missing required array or sequence-ID row,
+ * the command calls llama_batch_free, sets an allocation diagnostic, and returns TCL_ERROR
+ * before decode or publication of staged sampler and position changes. These checks run only
+ * after the initializer returns. The pinned initializer writes through the sequence-ID array
+ * before the binding can check it. Its destructor stops freeing rows at the first null row, so
+ * later allocated rows can remain. The binding checks do not guarantee recovery or full native
+ * cleanup after partial allocation.
+ *
+ * @par Tcl error codes
+ * The command word-count guard uses Tcl_WrongNumArgs and {TCL WRONGARGS}.
+ * Tcl parses the requested ID list and per-sequence options dictionary, converts IDs and keys,
+ * and propagates conversion errors from ParseSamplingDict. If a key fails integer conversion,
+ * the command closes the dictionary iteration and propagates the Tcl result and error code.
+ * A converted ID outside the requested set instead gets a binding diagnostic without an
+ * explicitly assigned error code. Examples include {TCL VALUE INTEGER} for a noninteger passed
+ * to Tcl_GetIntFromObj; {TCL VALUE NUMBER} for some
+ * scalar conversion failures; {TCL VALUE LIST BRACE} for an unmatched opening brace in list
+ * input; {TCL VALUE DICTIONARY} for a Tcl dictionary conversion failure.
+ * Binding checks that set only a diagnostic message assign no structured error code of their
+ * own.
+ *
+ * @par Processing flow
+ * - P1. Resolve the handle and validate IDs and sampling overrides.
+ * - P2. Stage one sampled token per eligible sequence in request order.
+ * - P3. Decode the ordinary rows together when present and copy their logits.
+ * - P4. Publish sampler state, positions, and the per-sequence results.
+ *
+ * @par Local callable
+ * The count_if predicate counts preceding entries that selected an ordinary
+ * token, giving the current row its native index. It borrows each entry during
+ * the count and has no captured state.
+ */
+static int Llama_Batch_Step_Cmd(
+    ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
+    // --- P1. Resolve the handle and validate IDs and overrides
     (void)cd;
     if (objc != 3 && objc != 5) {
         Tcl_WrongNumArgs(interp, 1, objv, "handle sequenceIds ?-options optionsBySequence?");
@@ -6072,22 +10807,26 @@ static int Llama_Batch_Step_Cmd(ClientData cd, Tcl_Interp *interp,
     }
 
     LlamaState *state = GetLlamaState(interp, objv[1]);
-    if (!state) return TCL_ERROR;
-    if (RequireSynchronizedBindingState(interp, state) != TCL_OK) return TCL_ERROR;
+    if (!state)
+        return TCL_ERROR;
+    if (RequireSynchronizedBindingState(interp, state) != TCL_OK)
+        return TCL_ERROR;
     if (!state->sequence_generation || !state->sequence_sampling) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj(
-            "batch_step requires sequence_sampling true at initialization", -1));
+        Tcl_SetObjResult(interp,
+            Tcl_NewStringObj("batch_step requires sequence_sampling true at initialization", -1));
         return TCL_ERROR;
     }
     bool decode_attempted = false;
     try {
         int count = 0;
         Tcl_Obj **items = NULL;
-        if (Tcl_ListObjGetElements(interp, objv[2], &count, &items) != TCL_OK) return TCL_ERROR;
+        if (Tcl_ListObjGetElements(interp, objv[2], &count, &items) != TCL_OK)
+            return TCL_ERROR;
         const int n_batch = (int)llama_n_batch(state->ctx);
         if (count <= 0 || count > (int)state->sequence_positions->size() || count > n_batch) {
-            Tcl_SetObjResult(interp, Tcl_NewStringObj(
-                "sequenceIds must contain between 1 and min(n_seq_max, n_batch) IDs", -1));
+            Tcl_SetObjResult(interp,
+                Tcl_NewStringObj(
+                    "sequenceIds must contain between 1 and min(n_seq_max, n_batch) IDs", -1));
             return TCL_ERROR;
         }
 
@@ -6095,7 +10834,8 @@ static int Llama_Batch_Step_Cmd(ClientData cd, Tcl_Interp *interp,
         requested_ids.reserve(count);
         for (int i = 0; i < count; ++i) {
             int id;
-            if (Tcl_GetIntFromObj(interp, items[i], &id) != TCL_OK) return TCL_ERROR;
+            if (Tcl_GetIntFromObj(interp, items[i], &id) != TCL_OK)
+                return TCL_ERROR;
             if (id < 0 || id >= (int)state->sequence_positions->size()) {
                 Tcl_SetObjResult(interp, Tcl_NewStringObj("Sequence ID out of range", -1));
                 return TCL_ERROR;
@@ -6111,32 +10851,38 @@ static int Llama_Batch_Step_Cmd(ClientData cd, Tcl_Interp *interp,
         std::map<int, SamplingOptions> configured_options;
         if (objc == 5) {
             if (strcmp(Tcl_GetString(objv[3]), "-options") != 0) {
-                Tcl_SetObjResult(interp, Tcl_NewStringObj("Expected -options optionsBySequence", -1));
+                Tcl_SetObjResult(
+                    interp, Tcl_NewStringObj("Expected -options optionsBySequence", -1));
                 return TCL_ERROR;
             }
             Tcl_DictSearch search;
             Tcl_Obj *key, *value;
             int done;
-            if (Tcl_DictObjFirst(interp, objv[4], &search, &key, &value, &done) != TCL_OK) return TCL_ERROR;
+            if (Tcl_DictObjFirst(interp, objv[4], &search, &key, &value, &done) != TCL_OK)
+                return TCL_ERROR;
             while (!done) {
                 int id;
                 if (Tcl_GetIntFromObj(interp, key, &id) != TCL_OK) {
                     Tcl_DictObjDone(&search);
                     return TCL_ERROR;
                 }
-                if (std::find(requested_ids.begin(), requested_ids.end(), id) == requested_ids.end()) {
+                if (std::find(requested_ids.begin(), requested_ids.end(), id) ==
+                    requested_ids.end()) {
                     Tcl_DictObjDone(&search);
-                    Tcl_SetObjResult(interp, Tcl_NewStringObj(
-                        "optionsBySequence may contain only requested sequence IDs", -1));
+                    Tcl_SetObjResult(interp,
+                        Tcl_NewStringObj(
+                            "optionsBySequence may contain only requested sequence IDs", -1));
                     return TCL_ERROR;
                 }
                 SamplingOptions options = SamplingOptionsFromState(state);
                 SequenceSampling *existing = (*state->sequence_sampling)[id];
-                if (existing) options = existing->options;
+                if (existing)
+                    options = existing->options;
                 if (existing && (existing->started || existing->finished)) {
                     Tcl_DictObjDone(&search);
-                    Tcl_SetObjResult(interp, Tcl_NewStringObj(
-                        "Sampling options are frozen after generation starts", -1));
+                    Tcl_SetObjResult(interp,
+                        Tcl_NewStringObj(
+                            "Sampling options are frozen after generation starts", -1));
                     return TCL_ERROR;
                 }
                 if (ParseSamplingDict(interp, value, vocabulary, &options) != TCL_OK) {
@@ -6149,6 +10895,7 @@ static int Llama_Batch_Step_Cmd(ClientData cd, Tcl_Interp *interp,
             Tcl_DictObjDone(&search);
         }
 
+        // --- P2. Stage candidate samplers and tokens in request order
         const int context_capacity = (int)llama_n_ctx_seq(state->ctx);
         std::vector<BatchStepEntry> entries;
         entries.reserve(count);
@@ -6163,8 +10910,9 @@ static int Llama_Batch_Step_Cmd(ClientData cd, Tcl_Interp *interp,
             }
             entry.sampling = (*state->sequence_sampling)[entry.id];
             if (!entry.sampling || entry.sampling->logits.size() != (size_t)vocabulary) {
-                Tcl_SetObjResult(interp, Tcl_NewStringObj(
-                    "Sequence requires a successful prefill before batch_step", -1));
+                Tcl_SetObjResult(interp,
+                    Tcl_NewStringObj(
+                        "Sequence requires a successful prefill before batch_step", -1));
                 return TCL_ERROR;
             }
             if (entry.sampling->finished) {
@@ -6177,7 +10925,8 @@ static int Llama_Batch_Step_Cmd(ClientData cd, Tcl_Interp *interp,
                 continue;
             }
 
-            std::map<int, SamplingOptions>::const_iterator configured = configured_options.find(entry.id);
+            std::map<int, SamplingOptions>::const_iterator configured =
+                configured_options.find(entry.id);
             if (configured != configured_options.end()) {
                 entry.configure = true;
                 entry.options = configured->second;
@@ -6189,34 +10938,45 @@ static int Llama_Batch_Step_Cmd(ClientData cd, Tcl_Interp *interp,
                     "batch_step does not support Adaptive-P because the pinned llama_sampler_clone does not preserve its RNG state", -1));
                 return TCL_ERROR;
             }
-            llama_sampler *candidate = entry.configure
-                ? CreateSampler(state, entry.options)
-                : (entry.sampling->sampler
-                    ? llama_sampler_clone(entry.sampling->sampler)
-                    : CreateSampler(state, entry.options));
+            llama_sampler *candidate =
+                entry.configure
+                    ? CreateSampler(state, entry.options)
+                    : (entry.sampling->sampler ? llama_sampler_clone(entry.sampling->sampler)
+                                               : CreateSampler(state, entry.options));
             if (!candidate) {
-                Tcl_SetObjResult(interp, Tcl_NewStringObj("Could not clone or create sequence sampler", -1));
+                Tcl_SetObjResult(
+                    interp, Tcl_NewStringObj("Could not clone or create sequence sampler", -1));
                 return TCL_ERROR;
             }
             entry.sampler.reset(candidate);
-            if (SampleFromLogits(interp, entry.sampler.get(), vocabulary,
-                                 entry.sampling->logits.data(), &entry.token) != TCL_OK) {
+            if (SampleFromLogits(interp,
+                    entry.sampler.get(),
+                    vocabulary,
+                    entry.sampling->logits.data(),
+                    &entry.token) != TCL_OK) {
                 return TCL_ERROR;
             }
             entry.generated = true;
-            entry.terminal = llama_vocab_is_eog(state->vocab, entry.token) ||
+            entry.terminal =
+                llama_vocab_is_eog(state->vocab, entry.token) ||
                 (llama_vocab_get_attr(state->vocab, entry.token) & LLAMA_TOKEN_ATTR_CONTROL);
             if (!entry.terminal) {
                 entry.next_logits.resize(vocabulary);
-                entry.batch_index = (int)std::count_if(entries.begin(), entries.end(),
+                entry.batch_index = (int)std::count_if(entries.begin(),
+                    entries.end(),
+                    /* Borrow one preceding entry and return true for a sampled,
+                     * nonterminal token. No capture, mutation or retained reference.
+                     */
                     [](const BatchStepEntry &prior) { return prior.generated && !prior.terminal; });
             }
             entries.push_back(std::move(entry));
         }
 
+        // --- P3. Decode ordinary tokens and copy their logits
         int ordinary_count = 0;
         for (const BatchStepEntry &entry : entries) {
-            if (entry.generated && !entry.terminal) ++ordinary_count;
+            if (entry.generated && !entry.terminal)
+                ++ordinary_count;
         }
 
         int native_decode_calls = 0;
@@ -6225,18 +10985,21 @@ static int Llama_Batch_Step_Cmd(ClientData cd, Tcl_Interp *interp,
             struct llama_batch batch = llama_batch_init(ordinary_count, 0, 1);
             if (!batch.token || !batch.pos || !batch.n_seq_id || !batch.seq_id || !batch.logits) {
                 llama_batch_free(batch);
-                Tcl_SetObjResult(interp, Tcl_NewStringObj("Failed to allocate native token batch", -1));
+                Tcl_SetObjResult(
+                    interp, Tcl_NewStringObj("Failed to allocate native token batch", -1));
                 return TCL_ERROR;
             }
             for (int i = 0; i < ordinary_count; ++i) {
                 if (!batch.seq_id[i]) {
                     llama_batch_free(batch);
-                    Tcl_SetObjResult(interp, Tcl_NewStringObj("Failed to allocate native batch sequence IDs", -1));
+                    Tcl_SetObjResult(interp,
+                        Tcl_NewStringObj("Failed to allocate native batch sequence IDs", -1));
                     return TCL_ERROR;
                 }
             }
             for (BatchStepEntry &entry : entries) {
-                if (!entry.generated || entry.terminal) continue;
+                if (!entry.generated || entry.terminal)
+                    continue;
                 batch.token[entry.batch_index] = entry.token;
                 batch.pos[entry.batch_index] = entry.position;
                 batch.n_seq_id[entry.batch_index] = 1;
@@ -6248,46 +11011,53 @@ static int Llama_Batch_Step_Cmd(ClientData cd, Tcl_Interp *interp,
             decode_attempted = true;
             ++native_decode_calls;
 #ifdef TCLLLAMA_TESTING
-            const int status = ConsumeTestFailure("batch_step_decode")
-                ? -1 : llama_decode(state->ctx, batch);
+            const int status =
+                ConsumeTestFailure("batch_step_decode") ? -1 : llama_decode(state->ctx, batch);
 #else
             const int status = llama_decode(state->ctx, batch);
 #endif
             llama_batch_free(batch);
             if (status != 0) {
                 ResetInferenceState(state);
-                Tcl_SetObjResult(interp, Tcl_ObjPrintf(
-                    "Batch step decode failed (status %d); all sequences reset", status));
+                Tcl_SetObjResult(interp,
+                    Tcl_ObjPrintf(
+                        "Batch step decode failed (status %d); all sequences reset", status));
                 return TCL_ERROR;
             }
             state->sequence_fork_pending = false;
 
             for (BatchStepEntry &entry : entries) {
-                if (!entry.generated || entry.terminal) continue;
+                if (!entry.generated || entry.terminal)
+                    continue;
                 const float *logits = llama_get_logits_ith(state->ctx, entry.batch_index);
                 if (!logits) {
                     ResetInferenceState(state);
-                    Tcl_SetObjResult(interp, Tcl_NewStringObj(
-                        "Batch step logits unavailable; all sequences reset", -1));
+                    Tcl_SetObjResult(interp,
+                        Tcl_NewStringObj("Batch step logits unavailable; all sequences reset", -1));
                     return TCL_ERROR;
                 }
                 std::copy(logits, logits + vocabulary, entry.next_logits.begin());
             }
         }
 
+        // --- P4. Publish samplers, positions and sequence results
         Tcl_Obj *sequence_results = Tcl_NewDictObj();
         for (BatchStepEntry &entry : entries) {
             SequenceSampling *sampling = entry.sampling;
             if (entry.generated) {
-                if (sampling->sampler) llama_sampler_free(sampling->sampler);
+                if (sampling->sampler)
+                    llama_sampler_free(sampling->sampler);
                 sampling->sampler = entry.sampler.release();
-                if (entry.configure) std::swap(sampling->options, entry.options);
+                if (entry.configure)
+                    std::swap(sampling->options, entry.options);
                 sampling->started = true;
-                if (entry.terminal) sampling->finished = true;
+                if (entry.terminal)
+                    sampling->finished = true;
                 else {
                     sampling->logits.swap(entry.next_logits);
                     ++(*state->sequence_positions)[entry.id];
-                    if (entry.id == 0) state->n_past = (*state->sequence_positions)[entry.id];
+                    if (entry.id == 0)
+                        state->n_past = (*state->sequence_positions)[entry.id];
                 }
             } else if (entry.context_full) {
                 sampling->finished = true;
@@ -6295,31 +11065,74 @@ static int Llama_Batch_Step_Cmd(ClientData cd, Tcl_Interp *interp,
 
             const bool finished = sampling->finished;
             Tcl_Obj *item = Tcl_NewDictObj();
-            Tcl_DictObjPut(interp, item, Tcl_NewStringObj("token", -1),
+            Tcl_DictObjPut(interp,
+                item,
+                Tcl_NewStringObj("token", -1),
                 entry.generated ? Tcl_NewIntObj(entry.token) : Tcl_NewObj());
-            Tcl_DictObjPut(interp, item, Tcl_NewStringObj("finished", -1), Tcl_NewBooleanObj(finished));
-            Tcl_DictObjPut(interp, item, Tcl_NewStringObj("position", -1),
+            Tcl_DictObjPut(
+                interp, item, Tcl_NewStringObj("finished", -1), Tcl_NewBooleanObj(finished));
+            Tcl_DictObjPut(interp,
+                item,
+                Tcl_NewStringObj("position", -1),
                 Tcl_NewIntObj((*state->sequence_positions)[entry.id]));
-            const char *status = entry.generated ? (entry.terminal ? "terminal" : "generated")
-                : (entry.context_full ? "context_full" : "already_finished");
-            Tcl_DictObjPut(interp, item, Tcl_NewStringObj("status", -1), Tcl_NewStringObj(status, -1));
+            const char *status = entry.generated
+                                     ? (entry.terminal ? "terminal" : "generated")
+                                     : (entry.context_full ? "context_full" : "already_finished");
+            Tcl_DictObjPut(
+                interp, item, Tcl_NewStringObj("status", -1), Tcl_NewStringObj(status, -1));
             Tcl_DictObjPut(interp, sequence_results, Tcl_NewIntObj(entry.id), item);
         }
 
         Tcl_Obj *result = Tcl_NewDictObj();
         Tcl_DictObjPut(interp, result, Tcl_NewStringObj("sequences", -1), sequence_results);
-        Tcl_DictObjPut(interp, result, Tcl_NewStringObj("decoded_tokens", -1), Tcl_NewIntObj(ordinary_count));
-        Tcl_DictObjPut(interp, result, Tcl_NewStringObj("native_decode_calls", -1), Tcl_NewIntObj(native_decode_calls));
+        Tcl_DictObjPut(
+            interp, result, Tcl_NewStringObj("decoded_tokens", -1), Tcl_NewIntObj(ordinary_count));
+        Tcl_DictObjPut(interp,
+            result,
+            Tcl_NewStringObj("native_decode_calls", -1),
+            Tcl_NewIntObj(native_decode_calls));
         Tcl_SetObjResult(interp, result);
         return TCL_OK;
     } catch (const std::exception &e) {
-        if (decode_attempted) ResetInferenceState(state);
+        if (decode_attempted)
+            ResetInferenceState(state);
         Tcl_SetObjResult(interp, Tcl_ObjPrintf("Batch step failed: %s", e.what()));
         return TCL_ERROR;
     }
 }
 
+// ---------- Tcl package initialization ----------
+
+/**
+ * @brief Initialize the native backend and register the tclllama package in Tcl.
+ * @param[in,out] interp Live interpreter that owns the namespaces, commands, and package record.
+ * @retval TCL_OK The package version is provided successfully after command registration.
+ * @retval TCL_ERROR Tcl initialization, namespace creation, or package provision failed.
+ * Tcl's load mechanism resolves this C-linkage entry point. The initial check
+ * requests Tcl 8.6 with exact matching disabled. The TEA recipe sets
+ * USE_TCL_STUBS and links the configured stub library. The call initializes
+ * the Tcl Stubs table in that build. The local recipe uses Tcl's macro
+ * fallback and resolves direct Tcl API references in the host runtime.
+ * No commands are installed before the Tcl version and namespace checks.
+ * The code initializes llama.cpp and attempts to install the object commands
+ * in llama, with null client data and no command deletion callback. Testing builds
+ * additionally create tclllama::test as needed and install three test probes.
+ * Registration tokens are unchecked. The returned package status comes from
+ * Tcl_PkgProvide using TCLLLAMA_PACKAGE_VERSION. Late failure can leave
+ * namespaces and commands installed. There is no rollback in this entry point.
+ *
+ * @par Processing flow
+ * - P1. Check Tcl compatibility and create or reuse the required namespaces.
+ * - P2. Initialize the backend and register object commands.
+ * - P3. Provide the compiled package version and return Tcl's status.
+ *
+ * @par Execution cycle
+ * Tcl calls this entry point during load for the target interpreter. Registered
+ * commands remain available in that interpreter until removed or torn down.
+ * The entry point registers dispatchers and creates no model or context handles.
+ */
 int Tclllama_Init(Tcl_Interp *interp) {
+    // --- P1. Check Tcl compatibility and prepare namespaces
     if (Tcl_InitStubs(interp, "8.6", 0) == NULL) {
         return TCL_ERROR;
     }
@@ -6339,8 +11152,9 @@ int Tclllama_Init(Tcl_Interp *interp) {
         }
     }
 #endif
+    // --- P2. Initialize the backend and register object commands
     llama_backend_init();
-    
+
     Tcl_CreateObjCommand(interp, "llama::lora", Llama_Lora_Cmd, NULL, NULL);
     Tcl_CreateObjCommand(interp, "llama::context_control", Llama_ContextControl_Cmd, NULL, NULL);
     Tcl_CreateObjCommand(interp, "llama::model_meta", Llama_ModelMeta_Cmd, NULL, NULL);
@@ -6358,7 +11172,8 @@ int Tclllama_Init(Tcl_Interp *interp) {
     Tcl_CreateObjCommand(interp, "llama::model_load", Llama_ModelLoad_Cmd, NULL, NULL);
     Tcl_CreateObjCommand(interp, "llama::model_free", Llama_ModelFree_Cmd, NULL, NULL);
     Tcl_CreateObjCommand(interp, "llama::context_create", Llama_ContextCreate_Cmd, NULL, NULL);
-    Tcl_CreateObjCommand(interp, "llama::embedding_context_create", Llama_EmbeddingContextCreate_Cmd, NULL, NULL);
+    Tcl_CreateObjCommand(
+        interp, "llama::embedding_context_create", Llama_EmbeddingContextCreate_Cmd, NULL, NULL);
     Tcl_CreateObjCommand(interp, "llama::embed", Llama_Embed_Cmd, NULL, NULL);
     Tcl_CreateObjCommand(interp, "llama::embed_batch", Llama_EmbedBatch_Cmd, NULL, NULL);
     Tcl_CreateObjCommand(interp, "llama::context_free", Llama_ContextFree_Cmd, NULL, NULL);
@@ -6383,22 +11198,28 @@ int Tclllama_Init(Tcl_Interp *interp) {
     Tcl_CreateObjCommand(interp, "llama::state_seq_size", Llama_State_Seq_Size_Cmd, NULL, NULL);
     Tcl_CreateObjCommand(interp, "llama::state_seq_get", Llama_State_Seq_Get_Cmd, NULL, NULL);
     Tcl_CreateObjCommand(interp, "llama::state_seq_set", Llama_State_Seq_Set_Cmd, NULL, NULL);
-    Tcl_CreateObjCommand(interp, "llama::state_seq_save_file", Llama_State_Seq_Save_File_Cmd, NULL, NULL);
-    Tcl_CreateObjCommand(interp, "llama::state_seq_load_file", Llama_State_Seq_Load_File_Cmd, NULL, NULL);
+    Tcl_CreateObjCommand(
+        interp, "llama::state_seq_save_file", Llama_State_Seq_Save_File_Cmd, NULL, NULL);
+    Tcl_CreateObjCommand(
+        interp, "llama::state_seq_load_file", Llama_State_Seq_Load_File_Cmd, NULL, NULL);
     Tcl_CreateObjCommand(interp, "llama::get_context", Llama_GetContext_Cmd, NULL, NULL);
     Tcl_CreateObjCommand(interp, "llama::memory_info", Llama_MemoryInfo_Cmd, NULL, NULL);
     Tcl_CreateObjCommand(interp, "llama::memory_truncate", Llama_MemoryTruncate_Cmd, NULL, NULL);
     Tcl_CreateObjCommand(interp, "llama::info", Llama_Info_Cmd, NULL, NULL);
     Tcl_CreateObjCommand(interp, "llama::verbose", Llama_Verbose_Cmd, NULL, NULL);
 #ifdef TCLLLAMA_TESTING
-    Tcl_CreateObjCommand(interp, "::tclllama::test::fail_next",
-        Llama_Test_FailNext_Cmd, NULL, NULL);
-    Tcl_CreateObjCommand(interp, "::tclllama::test::same_model",
-        Llama_Test_SameModel_Cmd, NULL, NULL);
-    Tcl_CreateObjCommand(interp, "::tclllama::test::embedding_eval_calls",
-        Llama_Test_EmbeddingEvalCalls_Cmd, NULL, NULL);
+    Tcl_CreateObjCommand(
+        interp, "::tclllama::test::fail_next", Llama_Test_FailNext_Cmd, NULL, NULL);
+    Tcl_CreateObjCommand(
+        interp, "::tclllama::test::same_model", Llama_Test_SameModel_Cmd, NULL, NULL);
+    Tcl_CreateObjCommand(interp,
+        "::tclllama::test::embedding_eval_calls",
+        Llama_Test_EmbeddingEvalCalls_Cmd,
+        NULL,
+        NULL);
 #endif
-    
+
+    // --- P3. Report the compiled package version to Tcl
     return Tcl_PkgProvide(interp, "tclllama", TCLLLAMA_PACKAGE_VERSION);
 }
 

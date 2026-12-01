@@ -1,78 +1,160 @@
 #!/usr/bin/env tclsh
-# hardware_decisions.test -- Synthetic host discovery decisions for lab runner.
-# Usage: tclsh tests/hardware_decisions.test; requires Tcl 8.6 and tcltest.
+# ========================================================================
+# hardware_decisions.test -- Synthetic hardware and provenance decisions
+# Project: Tcl-Llama
+# Module: Laboratory regression tests
+# License: MIT (repository LICENSE).
+#
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Exercise CPU flag, OS state, PCI, GPU and build-evidence classifications using explicit
+#    fixtures.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest suite. Prints Tcltest results.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest 2. Uses only the namespace prefix of validate_hardware.tcl. The
+#    missing-evidence case can attempt to load Tcllib json.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Reads validate_hardware.tcl and evaluates the text before its set repo boundary. Negative
+#    cases use nonexistent paths.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    Clears CLI arguments. No real hardware is selected.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh tests/hardware_decisions.test from a disposable working directory.
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    P1 imports the helper namespace by its source boundary. P2 evaluates fixtures and emits
+#    Tcltest totals.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Positive eligibility fixtures exercise classification only. They do not execute vector
+#    instructions, build an engine or initialize a backend.
+#
+# ========================================================================
 
-# The shared laboratory runner may provide an unused package directory.
 set argv {}
 set argc 0
 package require tcltest 2
 namespace import ::tcltest::test
+# --- P1. Load the decision helpers without starting the CLI
 set script [file join [file dirname [info script]] .. scripts lab validate_hardware.tcl]
 set f [open $script r]; set text [read $f]; close $f
 set boundary [string first "\nset repo " $text]
-if {$boundary < 0} {error "hardware namespace boundary missing"}
+if {$boundary < 0} {
+    error "hardware namespace boundary missing"
+}
 eval [string range $text 0 [expr {$boundary - 1}]]
 
+# --- P2. Classify synthetic CPU, GPU and build evidence
+# Missing CPU flags yield not_run.
 test no-cpu {missing CPU evidence is unknown} -body {
     lindex [::hardwareValidation::avx512Decision {} unknown] 0
 } -result not_run
+# A required AVX-512 subset missing from a flags row yields unsupported.
 test missing-isa {missing required subset is unsupported} -body {
     lindex [::hardwareValidation::avx512Decision "flags : avx512f avx512bw" unknown] 0
 } -result unsupported
+# Advertised CPU features without verified OS state yield not_run.
 test unknown-os {CPU flags alone cannot establish OS state} -body {
-    lindex [::hardwareValidation::avx512Decision "flags : avx512f avx512cd avx512vl avx512dq avx512bw" unknown] 0
+    lindex \
+        [::hardwareValidation::avx512Decision "flags : avx512f avx512cd avx512vl avx512dq avx512bw" unknown] \
+        0
 } -result not_run
+# Complete flags plus a verified OS fixture satisfy eligibility.
 test fixture-os {verified OS fixture permits eligibility, not execution} -body {
-    lindex [::hardwareValidation::avx512Decision "flags : avx512f avx512cd avx512vl avx512dq avx512bw" verified] 0
+    lindex \
+        [::hardwareValidation::avx512Decision "flags : avx512f avx512cd avx512vl avx512dq avx512bw" verified] \
+        0
 } -result pass
+# One incompatible flags row makes the profile unsupported.
 test heterogeneous {all visible CPUs must support requested features} -body {
-    lindex [::hardwareValidation::avx512Decision "flags : avx512f avx512cd avx512vl avx512dq avx512bw\nflags : avx512f" verified] 0
+    lindex \
+        [::hardwareValidation::avx512Decision "flags : avx512f avx512cd avx512vl avx512dq avx512bw\nflags : avx512f" verified] \
+        0
 } -result unsupported
+# Count processor rows to detect incomplete flag evidence.
 test incomplete-processors {missing flags for a visible CPU are not evidence of support} -body {
-    lindex [::hardwareValidation::avx512Decision "processor : 0\nflags : avx512f avx512cd avx512vl avx512dq avx512bw\nprocessor : 1" verified] 0
+    lindex \
+        [::hardwareValidation::avx512Decision "processor : 0\nflags : avx512f avx512cd avx512vl avx512dq avx512bw\nprocessor : 1" verified] \
+        0
 } -result not_run
+# Verify the full simulated XCR0 mask for AVX-512.
 test xcr0-ok {all required extended state bits enabled} -body {
     ::hardwareValidation::xcr0Decision {xsave=1 osxsave=1 xcr0=0xe7}
 } -result verified
+# Reject partial OS state for the default mask.
 test xcr0-partial {missing state bits are unsupported} -body {
     ::hardwareValidation::xcr0Decision {xsave=1 osxsave=1 xcr0=0x6}
 } -result unsupported
+# Use the reduced XMM/YMM mask for the AVX state decision.
 test xcr0-avx2 {XMM and YMM state suffice for AVX2 eligibility} -body {
     ::hardwareValidation::xcr0Decision {xsave=1 osxsave=1 xcr0=0x7} 0x6
 } -result verified
+# Classify disabled OSXSAVE as unsupported.
 test xcr0-disabled {OSXSAVE absent prevents XGETBV} -body {
     ::hardwareValidation::xcr0Decision {xsave=1 osxsave=0 xcr0=unknown}
 } -result unsupported
+# Invalid helper output yields unknown.
 test xcr0-unknown {invalid evidence cannot certify support} -body {
     ::hardwareValidation::xcr0Decision {not available}
 } -result unknown
+# Unavailable PCI inventory leaves the decision unverified.
 test missing-pci {unavailable inventory does not prove absent GPU} -body {
     lindex [::hardwareValidation::gpuInventory /nonexistent/tclllama-pci] 0
 } -result not_run
+# A positive layer log without a registered backend remains unverified.
 test gpu-no-backend {device or log without registered GPU cannot certify} -body {
     lindex [::hardwareValidation::gpuOffloadDecision 0 1 {offloaded 4/8 layers to GPU}] 0
 } -result not_run
+# A registered GPU and layer count without completed inference remain unverified.
 test gpu-no-inference {positive load log alone is insufficient} -body {
     lindex [::hardwareValidation::gpuOffloadDecision 1 0 {offloaded 4/8 layers to GPU}] 0
 } -result not_run
+# A zero-layer report cannot establish offload.
 test gpu-zero-layers {zero layers are not offload} -body {
     lindex [::hardwareValidation::gpuOffloadDecision 1 1 {offloaded 0/8 layers to GPU}] 0
 } -result not_run
+# Even a positive requested count plus successful inference leaves execution unverified.
 test gpu-offload-fixture {layer request log alone cannot establish execution} -body {
     lindex [::hardwareValidation::gpuOffloadDecision 1 1 {offloaded 4/8 layers to GPU}] 0
 } -result not_run
+# Strip dependency-file switches while preserving compile and output words.
 test command-dependencies {strip only compiler dependency-file flags} -body {
     ::hardwareValidation::compilerWords {/usr/bin/cc -O2 -MD -MT target -MF file.d -o output.o -c source.c}
 } -result {/usr/bin/cc -O2 -o output.o -c source.c}
+# Reject unsupported quoting in compiler evidence.
 test command-quoted {unsupported shell quoting fails closed} -body {
     catch {::hardwareValidation::compilerWords {/usr/bin/cc -o "quoted path"}}
 } -result 1
+# Require compilation database evidence before certifying a build.
 test missing-build-evidence {missing compilation database fails closed} -body {
     catch {::hardwareValidation::verifyEngine /nonexistent/tclllama cpu-baseline /nonexistent/log}
 } -result 1
+# Accept an archive with matches for all its compiled members.
 test archive-coverage-complete {all objects are present} -body {
     catch {::hardwareValidation::requireArchiveCoverage {target/a.o 1 target/b.o 1} {target/a.o 1 target/b.o 1} target/ lib.a}
 } -result 0
+# Reject an archive missing a compiled object.
 test archive-coverage-missing {a missing compiled object fails closed} -body {
     catch {::hardwareValidation::requireArchiveCoverage {target/a.o 1 target/b.o 1} {target/a.o 1} target/ lib.a}
 } -result 1

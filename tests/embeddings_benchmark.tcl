@@ -1,17 +1,69 @@
 #!/usr/bin/env tclsh
-# -----------------------------------------------------------------------------
-# embeddings_benchmark.tcl — Reproducible CPU embedding measurements
+# ========================================================================
+# embeddings_benchmark.tcl -- Native embedding performance measurements
+# Project: Tcl-Llama
+# Module: Embedding measurement tools
+# License: MIT (repository LICENSE).
 #
-# Purpose: compare end-to-end individual calls with native multi-text batches
-#          for fixed text sets and report cold/setup costs and warm dispersion.
-# Public entry point: Tcl script arguments, TSV written to stdout.
-# Requirements: Tcl 8.6, tclllama 0.1.0, sha256sum, /proc, and a compatible GGUF.
-# Usage: tclsh tests/embeddings_benchmark.tcl package-dir model.gguf label
-#        ?repetitions? ?task-prefix? ?threads?
-# -----------------------------------------------------------------------------
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Time end-to-end individual and native multi-text calls for a fixed eight-text multilingual
+#    corpus.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone CLI. Emits 40-column TSV to stdout and reports usage errors on stderr.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest 2, tclllama 0.1.0 and sha256sum. Linux procfs optionally provides CPU name
+#    and memory fields.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Reads the selected GGUF and optional procfs files. Reports model hash and basename, CPU,
+#    backend inventory and package metadata.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    Positional packageDir, modelPath and modelLabel. Optional repetitions defaults to 7 and
+#    must be at least 5. taskPrefix defaults to empty and is prepended verbatim. threads
+#    defaults to 2 and must be positive.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh tests/embeddings_benchmark.tcl package-dir model.gguf label ?repetitions?
+#    ?taskPrefix? ?threads?
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    P1 validates inputs and loads the package. P2 prepares the corpus and loads the model and
+#    context. P3 takes the token-count probe and emits setup and cold rows. P4 measures batch
+#    sizes 2, 4 and 8. P5 frees context then model. Invalid CLI input exits 2. A binding or I/O
+#    failure can leave partial TSV.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Requires a supported model default for attention and sequence pooling. All eight texts,
+#    including any prefix, must fit the effective sequence and combined context, batch and
+#    microbatch limits. Latency is wall-clock milliseconds including the Tcl embedding call. RSS
+#    fields report Linux kB (KiB). Backend names are inventory. This script measures performance
+#    for the given fixture without assessing output quality.
+#
+# ========================================================================
 
+# --- P1. Validate options and load the package
 if {$argc < 3 || $argc > 6} {
-    puts stderr "Usage: embeddings_benchmark.tcl packageDir modelPath modelLabel ?repetitions? ?taskPrefix? ?threads?"
+    puts stderr \
+        "Usage: embeddings_benchmark.tcl packageDir modelPath modelLabel ?repetitions? ?taskPrefix? ?threads?"
     exit 2
 }
 
@@ -38,11 +90,46 @@ package require tcltest 2
 lappend auto_path $packageDir
 package require tclllama 0.1.0
 
+##########
+##########
+## Namespace: ::embeddingBenchmark
+## Description: Support benchmark metadata, timing distributions and TSV.
+## Public API: None. Helpers support the script entry point.
+## Internal groups: CPU and memory probes, distribution, field sanitation.
+## State: No persistent namespace variables.
+## Dependencies: Tcl core and optional procfs files.
+## Lifecycle: Defined after the CLI loads the package. Probes close their channels before
+##    return.
+## Restrictions: The script uses its measurements within the process that runs inference.
 namespace eval ::embeddingBenchmark {}
 
-# Read a CPU model name without requiring a shell pipeline or extra package.
+##########
+# ::embeddingBenchmark::cpuName
+#
+# Description:
+#    Read the first matching CPU model name.
+#
+# Syntax:
+#    ::embeddingBenchmark::cpuName
+#
+# Arguments:
+#    None.
+#
+# Returns:
+#    Trimmed model name or unavailable if procfs cannot be read or has no matching line.
+#
+# Errors:
+#    Open/read/close errors can propagate after the readability check.
+#
+# Side effects:
+#    Reads /proc/cpuinfo and closes it in finally.
+#
+# Dependencies:
+#    Optional Linux procfs.
 proc ::embeddingBenchmark::cpuName {} {
-    if {![file readable /proc/cpuinfo]} {return unavailable}
+    if {![file readable /proc/cpuinfo]} {
+        return unavailable
+    }
     set channel [open /proc/cpuinfo r]
     try {
         while {[gets $channel line] >= 0} {
@@ -56,10 +143,34 @@ proc ::embeddingBenchmark::cpuName {} {
     return unavailable
 }
 
-# Return current resident and peak resident memory in KiB where Linux reports it.
+##########
+# ::embeddingBenchmark::memoryStatus
+#
+# Description:
+#    Read process resident memory and its high-water mark.
+#
+# Syntax:
+#    ::embeddingBenchmark::memoryStatus
+#
+# Arguments:
+#    None.
+#
+# Returns:
+#    Dictionary with rss_kb and peak_rss_kb in Linux kB (KiB), or NA for each missing field.
+#
+# Errors:
+#    Open/read/close errors can propagate after the readability check.
+#
+# Side effects:
+#    Reads /proc/self/status and closes it in finally.
+#
+# Dependencies:
+#    Optional Linux procfs.
 proc ::embeddingBenchmark::memoryStatus {} {
     set values [dict create rss_kb NA peak_rss_kb NA]
-    if {![file readable /proc/self/status]} {return $values}
+    if {![file readable /proc/self/status]} {
+        return $values
+    }
     set channel [open /proc/self/status r]
     try {
         while {[gets $channel line] >= 0} {
@@ -75,8 +186,33 @@ proc ::embeddingBenchmark::memoryStatus {} {
     return $values
 }
 
-# Return sorted numeric median and median absolute deviation for measured times.
+##########
+# ::embeddingBenchmark::distribution
+#
+# Description:
+#    Summarize a nonempty latency sample.
+#
+# Syntax:
+#    ::embeddingBenchmark::distribution samples
+#
+# Arguments:
+#    samples - List of real-valued durations in milliseconds.
+#
+# Returns:
+#    Dictionary with median_ms, mad_ms, min_ms and max_ms. Even sample counts average the two middle
+#        durations for median_ms and select the upper middle absolute deviation for mad_ms.
+#
+# Errors:
+#    Malformed or empty numeric samples can raise Tcl errors.
+#
+# Side effects:
+#    None.
+#
+# Processing flow:
+#    P1. Order the durations and compute their median.
+#    P2. Compute absolute deviations and select their central upper value.
 proc ::embeddingBenchmark::distribution {samples} {
+    # --- P1. Order the durations and compute their median
     set ordered [lsort -real $samples]
     set count [llength $ordered]
     if {$count % 2} {
@@ -85,18 +221,41 @@ proc ::embeddingBenchmark::distribution {samples} {
         set median [expr {([lindex $ordered [expr {$count / 2 - 1}]] +
             [lindex $ordered [expr {$count / 2}]]) / 2.0}]
     }
+    # --- P2. Compute absolute deviations and select their central upper value
     set deviations {}
-    foreach value $ordered {lappend deviations [expr {abs($value - $median)}]}
+    foreach value $ordered {
+        lappend deviations [expr {abs($value - $median)}]
+    }
     set mad [lindex [lsort -real $deviations] [expr {$count / 2}]]
     return [dict create median_ms $median mad_ms $mad min_ms [lindex $ordered 0] \
         max_ms [lindex $ordered end]]
 }
 
-# Remove tabs/newlines so each measured record stays one TSV row.
+##########
+# ::embeddingBenchmark::field
+#
+# Description:
+#    Flatten delimiters in one TSV field.
+#
+# Syntax:
+#    ::embeddingBenchmark::field value
+#
+# Arguments:
+#    value - Tcl text.
+#
+# Returns:
+#    Text with each tab, CR and LF replaced by a space.
+#
+# Errors:
+#    None expected for a valid invocation.
+#
+# Side effects:
+#    None.
 proc ::embeddingBenchmark::field {value} {
     return [string map [list "\t" { } "\r" { } "\n" { }] $value]
 }
 
+# --- P2. Prepare the workload, model and context
 set texts [list \
     {A short English sentence about language models.} \
     {Texto breve en español con caracteres: acción, pingüino y café.} \
@@ -108,7 +267,9 @@ set texts [list \
     {Documento final: una entrada diferente, de longitud media, para comparar el orden de resultados.}]
 if {$taskPrefix ne {}} {
     set prefixed {}
-    foreach text $texts {lappend prefixed "$taskPrefix$text"}
+    foreach text $texts {
+        lappend prefixed "$taskPrefix$text"
+    }
     set texts $prefixed
 }
 
@@ -141,6 +302,7 @@ try {
 
     # Token counts are reported independently; timing llama::tokenize here does
     # not split tokenize/evaluate/extract inside the public end-to-end commands.
+    # --- P3. Probe token counts and record setup and first evaluation
     set tokenCounts {}
     set totalTokens 0
     set tokenizationStart [clock microseconds]
@@ -188,11 +350,19 @@ try {
         $modelLoadMs $contextCreateMs $tokenizationMs $coldMs NA NA NA NA NA NA NA NA \
         [dict get $memory rss_kb] [dict get $memory peak_rss_kb] 1]] "\t"]
 
+    # --- P4. Compare native batches with repeated individual calls
+    # For each prefix, time the first batch, warm once more, then alternate
+    # one batch measurement and one loop of per-text embed calls. The ratio
+    # is individual median / batch median and appears on both rows.
+    # native_calls_per_repetition describes the workload (1 or text count)
+    # rather than reading the test-only counter.
     foreach count {2 4 8} {
         set group [lrange $texts 0 [expr {$count - 1}]]
         set groupTokens [lrange $tokenCounts 0 [expr {$count - 1}]]
         set tokenTotal 0
-        foreach value $groupTokens {incr tokenTotal $value}
+        foreach value $groupTokens {
+            incr tokenTotal $value
+        }
 
         # First call for each batch shape is reported separately from steady
         # repetitions because it can include graph reservation/reconfiguration.
@@ -208,12 +378,15 @@ try {
             lappend batchSamples [expr {([clock microseconds] - $start) / 1000.0}]
 
             set start [clock microseconds]
-            foreach text $group {llama::embed $context $text}
+            foreach text $group {
+                llama::embed $context $text
+            }
             lappend individualSamples [expr {([clock microseconds] - $start) / 1000.0}]
         }
         set batchStats [::embeddingBenchmark::distribution $batchSamples]
         set individualStats [::embeddingBenchmark::distribution $individualSamples]
-        set speedup [expr {[dict get $individualStats median_ms] / [dict get $batchStats median_ms]}]
+        set speedup \
+            [expr {[dict get $individualStats median_ms] / [dict get $batchStats median_ms]}]
         foreach scenario {native_batch individual_repeated} \
                 samples [list $batchSamples $individualSamples] calls [list 1 $count] {
             set stats [::embeddingBenchmark::distribution $samples]
@@ -231,6 +404,9 @@ try {
         }
     }
 } finally {
-    if {$context ne {}} {llama::context_free $context}
+    # --- P5. Release the context and model
+    if {$context ne {}} {
+        llama::context_free $context
+    }
     llama::model_free $model
 }

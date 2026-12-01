@@ -1,22 +1,72 @@
-# extract.test -- Synthetic extractor provenance and fragmentation checks.
+# ========================================================================
+# extract.test
+# Project: Tcl-Llama
+# Module: RAG extractor tests
+# Description: Validate fragmentation and provenance using one synthetic extractor record.
+# Public API: Tcltest suite.
+# Dependencies: Tcl 8.6, Tcltest, rl_json 0.15.7, json::write and the extractor and fragment
+#    libraries.
+# Usage: tclsh extract.test prints Tcltest counts and exits 1 if a case fails.
+# Lifecycle: Sources libraries, tests in-memory JSON and reports counts with cleanupTests.
+# Restrictions: No model, corpus data or temporary files are used.
+# ========================================================================
+
 package require Tcl 8.6
 package require tcltest
 set lib [file join [file dirname [info script]] .. .. lib]
 source [file join $lib fragment.tcl]
 source [file join $lib extract.tcl]
-# Fake tokenizer measures the complete supplied string.
-proc fake_count {text} {string length $text}
-set input {{"version":"1","source":"fixture","conversation_id":"c1","node_id":"n1","message_id":"m1","position":0,"role":"user","create_time":null,"part":0,"text":"abcdefghi"}}
+
+##########
+# fake_count
+#
+# Description:
+#    Simulate token counting with the length of the complete prefixed candidate.
+#
+# Syntax:
+#    fake_count text
+#
+# Arguments:
+#    text - Tcl string including any document prefix.
+#
+# Returns:
+#    Tcl string length, treated as a synthetic token count.
+#
+# Errors:
+#    None expected for a valid invocation.
+#
+# Side effects:
+#    None.
+#
+# Execution cycle:
+#    The fragment splitter calls the prefix synchronously with one candidate string in this
+#        interpreter. Its result drives budget checks. Repeated or nested calls share no state
+#        and schedule no work.
+proc fake_count {text} {
+    string length $text
+}
+set input \
+    {{"version":"1","source":"fixture","conversation_id":"c1","node_id":"n1","message_id":"m1","position":0,"role":"user","create_time":null,"part":0,"text":"abcdefghi"}}
+
+# Split the fixture with a prefix, decode its first UTF-8 record and check reconstruction,
+# conversation identity, zero-based fragment index and multiple rows.
 ::tcltest::test extract-valid-1 {fragment text and provenance} -body {
     set rows [::rag::extract::record $input fixture [string repeat a 64] {p:} 5 fake_count]
     set result ""
-    foreach row $rows {append result [lindex $row 1]}
+    foreach row $rows {
+        append result [lindex $row 1]
+    }
     set first [encoding convertfrom utf-8 [lindex $rows 0 0]]
-    list $result [::rl_json::json get $first conversation_id] [::rl_json::json get $first fragment_index] [expr {[llength $rows] > 1}]
+    list $result [::rl_json::json get $first conversation_id] \
+        [::rl_json::json get $first fragment_index] [expr {[llength $rows] > 1}]
 } -result {abcdefghi c1 0 1}
+
+# Pass an object containing only the version field and require an error for missing metadata.
 ::tcltest::test extract-invalid-1 {reject incomplete metadata} -body {
     catch {::rag::extract::record {{"version":"1"}} fixture [string repeat a 64] {} 10 fake_count}
 } -result 1
 set failed $::tcltest::numTests(Failed)
 ::tcltest::cleanupTests
-if {$failed} {exit 1}
+if {$failed} {
+    exit 1
+}

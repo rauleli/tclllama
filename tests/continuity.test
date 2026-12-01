@@ -1,7 +1,60 @@
 #!/usr/bin/env tclsh
-# continuity.test -- Check context transitions and recovery for a local model.
-# Usage: TCLLLAMA_TEST_MODEL=/path/model.gguf tclsh tests/continuity.test build/local
-# Requires Tcl 8.6, tcltest, tclllama and a model with a chat template.
+# ========================================================================
+# continuity.test -- Context transitions and recovery
+# Project: Tcl-Llama
+# Module: Binding regression tests
+# License: MIT (repository LICENSE).
+#
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Compare context positions across generate and chat, explicit reset, invalid options and
+#    callback error recovery.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest suite. Prints case diagnostics and summary.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest 2 and a host-compatible tclllama 0.1.0 build.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Reads the caller-selected GGUF. Allocates contexts and transient inference data in memory.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    The first argument selects a package directory (default build/local). TCLLLAMA_TEST_MODEL
+#    selects the fixture. Requires a generative GGUF with a supported chat template and a
+#    fixture that delivers nonempty fragments.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh tests/continuity.test ?package-directory?
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    P1 consumes CLI arguments and loads Tcltest and the binding. P2 executes the constrained
+#    cases and any unconditional checks. P3 reports results and exits 1 for recorded failures or
+#    0 otherwise.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Run in a dedicated interpreter. The suite changes auto_path, clears argv and argc and
+#    imports ::tcltest::test. Checks sampled context positions, diagnostic and reusability. The
+#    test compares neither semantic quality nor exact generated text.
+#
+# ========================================================================
+
+# --- P1. Select the package and initialize Tcltest
 set packageDir [file normalize [expr {$argc ? [lindex $argv 0] : "build/local"}]]
 set argv {}
 set argc 0
@@ -9,13 +62,41 @@ package require tcltest 2
 namespace import ::tcltest::test
 lappend auto_path $packageDir
 package require tclllama 0.1.0
-::tcltest::testConstraint model [expr {[info exists ::env(TCLLLAMA_TEST_MODEL)] && [file isfile $::env(TCLLLAMA_TEST_MODEL)]}]
+# Enable model cases only when TCLLLAMA_TEST_MODEL names an existing file.
+::tcltest::testConstraint model \
+    [expr {[info exists ::env(TCLLLAMA_TEST_MODEL)] && [file isfile $::env(TCLLLAMA_TEST_MODEL)]}]
 
-# A callback error interrupts inference and must leave a reusable empty context.
+##########
+# ::continuityFailure
+#
+# Description:
+#    Inject an output callback failure for the recovery check.
+#
+# Syntax:
+#    ::continuityFailure text
+#
+# Arguments:
+#    text - Delivered fragment, ignored.
+#
+# Returns:
+#    No successful result.
+#
+# Errors:
+#    Raises TCL_ERROR with interrupted.
+#
+# Side effects:
+#    None.
+#
+# Execution cycle:
+#    Generation invokes this output callback inline on a delivered fragment in the owning
+#        interpreter. No callback is scheduled after the call returns.
 proc continuityFailure {text} {
     error "interrupted"
 }
 
+# --- P2. Execute the case declarations
+# Exercise generate-to-chat and chat-to-generate transitions. Compare positions, check invalid
+# reset leaves the position intact, then force an error and require cleared, reusable state.
 test continuity-1.1 {Transitions, reset, errors and recovery} -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512]
     try {
@@ -37,12 +118,14 @@ test continuity-1.1 {Transitions, reset, errors and recovery} -constraints model
         set interrupted [catch {llama::generate $h hello -callback continuityFailure} msg]
         set cleared [llama::get_context $h]
         set recovered [catch {llama::generate $h hello}]
-        list [expr {$a > 0 && $b > $a && $c > 0 && $d > 0 && $e > $d && $f < $e}] $err $unchanged $interrupted $msg $cleared $recovered
+        list [expr {$a > 0 && $b > $a && $c > 0 && $d > 0 && $e > $d && $f < $e}] $err $unchanged \
+            $interrupted $msg $cleared $recovered
     } finally {
         llama::free $h
     }
 } -result {1 1 1 1 interrupted 0 0}
 
+# --- P3. Capture failures before cleanupTests and return the process status
 set failed $::tcltest::numTests(Failed)
 ::tcltest::cleanupTests
 exit [expr {$failed > 0}]

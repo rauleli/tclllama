@@ -1,12 +1,61 @@
 #!/usr/bin/env tclsh
-# -----------------------------------------------------------------------------
-# cancellation.test -- Synchronous cooperative control and termination results.
-# Exercises generate/chat and independent raw/text sequences; does not schedule
-# events or execute Tcl from backend threads. Requires Tcl 8.6, tcltest and a
-# built tclllama package. Set TCLLLAMA_TEST_MODEL to a local decoder GGUF.
-# Usage: tclsh tests/cancellation.test build/local
-# License: same as tclllama.
-# -----------------------------------------------------------------------------
+# ========================================================================
+# cancellation.test -- Cooperative generation control and stop reasons
+# Project: Tcl-Llama
+# Module: Binding regression tests
+# License: MIT (repository LICENSE).
+#
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Verify synchronous control and streaming across generate, chat, independent raw-token and
+#    text sequences.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest suite. Prints case diagnostics and summary.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest 2 and a host-compatible tclllama 0.1.0 build.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Reads the caller-selected GGUF. Allocates contexts and transient inference data in memory.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    The first argument selects a package directory (default build/local). TCLLLAMA_TEST_MODEL
+#    selects the fixture. Requires a decoder GGUF with a working chat template. Use a fixture
+#    supporting the literal grammar text, including Unicode and marker spellings.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh tests/cancellation.test ?package-directory?
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    P1 consumes CLI arguments and loads Tcltest and the binding. P2 executes the constrained
+#    cases and any unconditional checks. P3 reports results and exits 1 for recorded failures or
+#    0 otherwise.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Run in a dedicated interpreter. The suite changes auto_path, clears argv and argc and
+#    imports ::tcltest::test. Checks stop reasons, decoded token counts, continued inference and
+#    ownership guards through Tcl. The cases do not cover asynchronously interrupting a native
+#    decode.
+#
+# ========================================================================
+
+# --- P1. Select the package and initialize Tcltest
 set packageDir [file normalize [expr {$argc ? [lindex $argv 0] : "build/local"}]]
 set argv {}
 set argc 0
@@ -14,41 +63,209 @@ package require tcltest 2
 namespace import ::tcltest::test
 lappend auto_path $packageDir
 package require tclllama 0.1.0
+# The model constraint checks variable presence only. Supply a readable model.
 ::tcltest::testConstraint model [info exists ::env(TCLLLAMA_TEST_MODEL)]
 
-# Test support: command prefixes receive the number of decoded ordinary tokens.
-# A true result continues; false cancels only this call. Other Tcl codes error.
-# Cancel when count reaches limit; collect polls to verify ordering/arguments.
+##########
+# ::controlUntil
+#
+# Description:
+#    Record each poll and allow sampling below the threshold.
+#
+# Syntax:
+#    ::controlUntil limit count
+#
+# Arguments:
+#    limit - Stop threshold in ordinary decoded tokens, supplied by the prefix.
+#    count - Ordinary tokens already decoded in this call, appended by the binding.
+#
+# Returns:
+#    1 while count is below limit, otherwise 0 to cancel.
+#
+# Errors:
+#    A malformed fixture count, limit or polls list can raise an error.
+#
+# Side effects:
+#    Appends count to the global polls list.
+#
+# Preconditions:
+#    The case initializes polls to an empty list.
+#
+# Execution cycle:
+#    The test passes this command as a control prefix. Generation invokes it inline before each
+#        eligible sampling attempt in the owning interpreter and appends the count. Polling ends
+#        when the call returns or fails.
 proc controlUntil {limit count} {
     lappend ::polls $count
     return [expr {$count < $limit}]
 }
 
-# Streaming callback receives text only. Its result must not request cancellation.
+##########
+# ::collectControlledText
+#
+# Description:
+#    Collect output while returning a false value to exercise streaming result handling.
+#
+# Syntax:
+#    ::collectControlledText text
+#
+# Arguments:
+#    text - Delivered output fragment.
+#
+# Returns:
+#    Literal false. The streaming caller ignores the ordinary result.
+#
+# Errors:
+#    Append errors propagate.
+#
+# Side effects:
+#    Appends text to the global collected value.
+#
+# Preconditions:
+#    The case initializes collected.
+#
+# Execution cycle:
+#    Generation invokes this output callback inline on a delivered fragment in the owning
+#        interpreter. No callback is scheduled after the call returns.
 proc collectControlledText {text} {
     append ::collected $text
     return false
 }
 
-# Return malformed control decisions or raise errors to verify global recovery.
+##########
+# ::badControl
+#
+# Description:
+#    Supply a result that fails Tcl boolean conversion.
+#
+# Syntax:
+#    ::badControl count
+#
+# Arguments:
+#    count - Number of ordinary decoded tokens in this call, ignored.
+#
+# Returns:
+#    Literal not-a-boolean.
+#
+# Errors:
+#    No error in this procedure. Polling reports a control_error when converting the result.
+#
+# Side effects:
+#    None.
+#
+# Execution cycle:
+#    The test passes this command as a control prefix. Generation invokes it inline before each
+#        eligible sampling attempt in the owning interpreter and appends the count. Polling ends
+#        when the call returns or fails.
 proc badControl {count} {
     return not-a-boolean
 }
 
-# Remove the active handle command during the control callback (deferred free).
+##########
+# ::deleteControlledHandle
+#
+# Description:
+#    Delete the active Tcl handle during a control poll.
+#
+# Syntax:
+#    ::deleteControlledHandle handle count
+#
+# Arguments:
+#    handle - Live context handle captured in the prefix.
+#    count - Ordinary decoded tokens, ignored.
+#
+# Returns:
+#    Literal true if rename succeeds. The caller detects deletion separately.
+#
+# Errors:
+#    Errors from rename propagate.
+#
+# Side effects:
+#    Deletes the native handle command. The active operation retains its native state until
+#        unwinding.
+#
+# Dependencies:
+#    Tcl rename.
+#
+# Preconditions:
+#    The case owns the handle being operated on.
+#
+# Execution cycle:
+#    The test passes this command as a control prefix. Generation invokes it inline before each
+#        eligible sampling attempt in the owning interpreter and appends the count. Polling ends
+#        when the call returns or fails.
 proc deleteControlledHandle {handle count} {
     rename $handle {}
     return true
 }
 
-# Check model-level exclusion and same-handle reentry while a control is active.
+##########
+# ::probeBusy
+#
+# Description:
+#    Attempt same-handle and sibling-context operations during a control poll.
+#
+# Syntax:
+#    ::probeBusy handle sibling count
+#
+# Arguments:
+#    handle - Active context.
+#    sibling - Another context retaining the same model.
+#    count - Ordinary decoded tokens, ignored.
+#
+# Returns:
+#    Literal false to cancel.
+#
+# Errors:
+#    The fixture records errors from both attempted operations.
+#
+# Side effects:
+#    Stores their Tcl catch statuses in busyResults.
+#
+# Dependencies:
+#    llama::clear_cache and llama::prefill.
+#
+# Preconditions:
+#    Both handles belong to the test interpreter.
+#
+# Execution cycle:
+#    The test passes this command as a control prefix. Generation invokes it inline before each
+#        eligible sampling attempt in the owning interpreter and appends the count. Polling ends
+#        when the call returns or fails.
 proc probeBusy {handle sibling count} {
     set ::busyResults [list [catch {llama::clear_cache $handle}] \
         [catch {llama::prefill $sibling {1}}]]
     return false
 }
 
-# Create two independent sequences with an identical prefill; callers own free.
+##########
+# ::controlledSequences
+#
+# Description:
+#    Load a decoder context and prefill two independent sequences with identical tokens.
+#
+# Syntax:
+#    ::controlledSequences
+#
+# Arguments:
+#    None.
+#
+# Returns:
+#    The live context handle, owned and freed by the caller.
+#
+# Errors:
+#    Errors from init, create, tokenize or batch_prefill propagate. A failure after init can leave
+#        a registered handle because setup has no cleanup before transfer to the caller.
+#
+# Side effects:
+#    Creates a 512-token context with two sequences and two threads, registers sequence one, then
+#        prefills both.
+#
+# Dependencies:
+#    llama::init, tokenize, sequence and batch_prefill.
+#
+# Preconditions:
+#    TCLLLAMA_TEST_MODEL names a local decoder GGUF.
 proc controlledSequences {} {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 -options {
         n_seq_max 2 sequence_sampling true n_threads 2 n_threads_batch 2
@@ -59,6 +276,9 @@ proc controlledSequences {} {
     return $h
 }
 
+# --- P2. Execute the case declarations
+# Reject an empty or malformed control prefix and invalid or duplicate details options before
+# the context position changes.
 test cancellation-1.1 {Validation occurs before prompt or configuration changes} -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512]
     try {
@@ -67,9 +287,13 @@ test cancellation-1.1 {Validation occurs before prompt or configuration changes}
             lappend result [catch {llama::generate $h Hello {*}$options}]
         }
         list $result [llama::get_context $h]
-    } finally {llama::free $h}
+    } finally {
+        llama::free $h
+    }
 } -result {{1 1 1 1} 0}
 
+# Cancel at the initial count zero. Require empty output, no decoded ordinary tokens and a
+# retained prompt prefill.
 test cancellation-1.2 {Immediate cancellation preserves prefill and no token acceptance} -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512]
     try {
@@ -78,9 +302,13 @@ test cancellation-1.2 {Immediate cancellation preserves prefill and no token acc
             -control {controlUntil 0} -details 1 -max_tokens 8]
         list [dict get $r reason] [dict get $r output] [dict get $r generated_tokens] \
             $::polls [expr {[llama::get_context $h] > 0}]
-    } finally {llama::free $h}
+    } finally {
+        llama::free $h
+    }
 } -result {cancelled {} 0 0 1}
 
+# Poll at counts zero and one. Verify that the streaming callback result is ignored and that
+# collected text equals the nonempty cancelled result.
 test cancellation-1.3 {Streaming callback results remain ignored and match partial output} -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512]
     try {
@@ -90,43 +318,63 @@ test cancellation-1.3 {Streaming callback results remain ignored and match parti
             -max_tokens 8 -control {controlUntil 1} -details true -callback collectControlledText]
         list [dict get $r reason] [dict get $r generated_tokens] $::polls \
             [expr {[dict get $r output] eq $::collected}] [expr {[string length $::collected] > 0}]
-    } finally {llama::free $h}
+    } finally {
+        llama::free $h
+    }
 } -result {cancelled 1 {0 1} 1 1}
 
+# Distinguish the normal one-token limit from an explicit stop ID selected from the entire
+# vocabulary.
 test cancellation-1.4 {Normal token limit and explicit stop ID reasons} -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512]
     try {
         set opts {grammar {root ::= "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"} temperature 0}
         set r [llama::generate $h Hello -options $opts -max_tokens 1 -details true]
         set ids {}
-        for {set i 0} {$i < [dict get [llama::info $h] n_vocab]} {incr i} {lappend ids $i}
+        for {set i 0} {$i < [dict get [llama::info $h] n_vocab]} {incr i} {
+            lappend ids $i
+        }
         set t [llama::generate $h Hello -reset true -options $opts -stop_ids $ids -details true]
-        list [dict get $r reason] [dict get $r generated_tokens] [dict get $t reason] [dict get $t output]
-    } finally {llama::free $h}
+        list [dict get $r reason] [dict get $r generated_tokens] [dict get $t reason] \
+            [dict get $t output]
+    } finally {
+        llama::free $h
+    }
 } -result {token_limit 1 stop_id {}}
 
+# Reject a nonboolean control result with control_error, reset the context and allow reuse.
 test cancellation-1.5 {Control error resets inference and has structured error category} -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512]
     try {
         set code [catch {llama::generate $h Hello -control badControl} msg opts]
         list $code [dict get $opts -errorcode] [llama::get_context $h] \
             [catch {llama::generate $h Hello -max_tokens 1}]
-    } finally {llama::free $h}
+    } finally {
+        llama::free $h
+    }
 } -result {1 {TCLLLAMA GENERATION control_error} 0 0}
 
+# Compare one cancelled raw-token step plus two resumed steps against three uninterrupted peer
+# steps.
 test cancellation-1.6 {Raw sequence continuation equals uninterrupted reference after cancellation} -constraints model -body {
     set h [controlledSequences]
     try {
         set ::polls {}
-        set opts {grammar {root ::= "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"} temperature 0 seed 42}
-        set r [llama::sequence $h generate 0 -options $opts -max_tokens 8 -control {controlUntil 1} -details 1]
+        set opts \
+            {grammar {root ::= "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"} temperature 0 seed 42}
+        set r \
+            [llama::sequence $h generate 0 -options $opts -max_tokens 8 -control {controlUntil 1} -details 1]
         set tail [llama::sequence $h generate 0 -max_tokens 2]
         set ref [llama::sequence $h generate 1 -options $opts -max_tokens 3]
         list [dict get $r reason] [dict get $r generated_tokens] \
             [expr {[concat [dict get $r output] $tail] eq $ref}]
-    } finally {llama::free $h}
+    } finally {
+        llama::free $h
+    }
 } -result {cancelled 1 1}
 
+# Compare cancelled schema-constrained text with its fragments, require an unchanged peer and
+# verify continuation. Complete JSON is outside this case.
 test cancellation-1.7 {JSON Schema text sequence cancellation preserves peer and streaming bytes} -constraints model -body {
     set h [controlledSequences]
     try {
@@ -140,9 +388,13 @@ test cancellation-1.7 {JSON Schema text sequence cancellation preserves peer and
         list [dict get $r reason] [expr {[dict get $r output] eq $::collected}] \
             [expr {$before eq [llama::sequence $h info 1]}] \
             [catch {llama::sequence $h generate_text 0 -max_tokens 1}]
-    } finally {llama::free $h}
+    } finally {
+        llama::free $h
+    }
 } -result {cancelled 1 1 0}
 
+# Exercise chat with a usable template and detailed results. Cancel at zero and require empty
+# text and zero decoded tokens.
 test cancellation-1.8 {Chat accepts cooperative control without changing legacy return contract} -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512]
     try {
@@ -150,9 +402,13 @@ test cancellation-1.8 {Chat accepts cooperative control without changing legacy 
         set r [llama::chat $h [list [dict create role user content Hello]] \
             -control {controlUntil 0} -details true -max_tokens 1]
         list [dict get $r reason] [dict get $r generated_tokens] [dict get $r output]
-    } finally {llama::free $h}
+    } finally {
+        llama::free $h
+    }
 } -result {cancelled 0 {}}
 
+# Reject reentry on the active handle and its sibling during polling. Check cancelled and a zero
+# sibling position.
 test cancellation-1.9 {Control protects shared model and handles against reentry} -constraints model -body {
     set m [llama::model_load $::env(TCLLLAMA_TEST_MODEL)]
     set a [llama::context_create $m 512]
@@ -163,36 +419,72 @@ test cancellation-1.9 {Control protects shared model and handles against reentry
     } finally {llama::free $a; llama::free $b; llama::model_free $m}
 } -result {{1 1} cancelled 0}
 
+# Delete the handle during polling and check the diagnostic, control_error category and command
+# disappearance.
 test cancellation-1.10 {Deleting active command is an error with safe deferred destruction} -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512]
     set code [catch {llama::generate $h Hello -control [list deleteControlledHandle $h]} msg opts]
     list $code $msg [dict get $opts -errorcode] [info commands $h]
 } -result {1 {Handle was deleted during callback} {TCLLLAMA GENERATION control_error} {}}
 
-# Raise an ordinary streaming exception; this is not cooperative cancellation.
+##########
+# ::controlledStreamError
+#
+# Description:
+#    Inject an ordinary output callback failure.
+#
+# Syntax:
+#    ::controlledStreamError text
+#
+# Arguments:
+#    text - Delivered output fragment, ignored.
+#
+# Returns:
+#    No successful result.
+#
+# Errors:
+#    Raises TCL_ERROR with controlled stream failure.
+#
+# Side effects:
+#    None.
+#
+# Execution cycle:
+#    Generation invokes this output callback inline on a delivered fragment in the owning
+#        interpreter. No callback is scheduled after the call returns.
 proc controlledStreamError {text} {
     error "controlled stream failure"
 }
 
+# Inject a streaming callback error and check the original message, callback_error category and
+# cleared context.
 test cancellation-1.11 {Streaming errors retain messages and reset rather than cancel} -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512]
     try {
         set code [catch {llama::generate $h Hello -options {grammar {root ::= "aaaaaa"}} \
             -callback controlledStreamError -details true} message opts]
         list $code $message [dict get $opts -errorcode] [llama::get_context $h]
-    } finally {llama::free $h}
+    } finally {
+        llama::free $h
+    }
 } -result {1 {controlled stream failure} {TCLLLAMA GENERATION callback_error} 0}
 
+# Distinguish the initial native end-of-generation result from an already-finished sequence with
+# zero output.
 test cancellation-1.12 {Native EOG and previously finished sequences have distinct reasons} -constraints model -body {
     set h [controlledSequences]
     try {
         set r [llama::sequence $h generate 0 -options {grammar {root ::= "a"} temperature 0} \
             -max_tokens 10 -details true]
         set t [llama::sequence $h generate 0 -max_tokens 1 -details true]
-        list [dict get $r reason] [dict get $t reason] [dict get $t output] [dict get $t generated_tokens]
-    } finally {llama::free $h}
+        list [dict get $r reason] [dict get $t reason] [dict get $t output] \
+            [dict get $t generated_tokens]
+    } finally {
+        llama::free $h
+    }
 } -result {eog already_finished {} 0}
 
+# Cancel before sampling, save and restore a snapshot, and compare returned and streamed text
+# against exact UTF-8 including the literal marker.
 test cancellation-1.13 {Cancellation preserves snapshot and Unicode literal-marker grammar output} -constraints model -body {
     set h [controlledSequences]
     try {
@@ -202,14 +494,19 @@ test cancellation-1.13 {Cancellation preserves snapshot and Unicode literal-mark
         llama::sequence $h generate_text 0 -options $options -max_tokens 1 \
             -control {controlUntil 0}
         llama::snapshot_save $h
-        set r [llama::sequence $h generate_text 0 -max_tokens 20 -callback collectControlledText -details 1]
+        set r \
+            [llama::sequence $h generate_text 0 -max_tokens 20 -callback collectControlledText -details 1]
         llama::snapshot_restore $h
         set t [llama::sequence $h generate_text 0 -max_tokens 20]
         list [expr {[dict get $r output] eq $::collected && $::collected eq $t}] \
             [expr {[binary encode hex [encoding convertto utf-8 $t]] eq "c3a9f09f98803c7c696d5f656e647c3ee7b582"}] [dict get $r reason]
-    } finally {llama::free $h}
+    } finally {
+        llama::free $h
+    }
 } -result {1 1 eog}
 
+# Prefill to one slot below effective sequence capacity. Require context_limit, one decoded
+# token and unchanged peer info.
 test cancellation-1.14 {Context capacity reports a normal limit without resetting the peer} -constraints model -body {
     set h [controlledSequences]
     try {
@@ -222,9 +519,12 @@ test cancellation-1.14 {Context capacity reports a normal limit without resettin
             -options {grammar {root ::= "aaaaaaaaaaaaaaaa"} temperature 0}]
         list [dict get $r reason] [dict get $r generated_tokens] \
             [expr {$before eq [llama::sequence $h info 1]}]
-    } finally {llama::free $h}
+    } finally {
+        llama::free $h
+    }
 } -result {context_limit 1 1}
 
+# --- P3. Capture failures before cleanupTests and return the process status
 set failed $::tcltest::numTests(Failed)
 ::tcltest::cleanupTests
 exit [expr {$failed > 0}]

@@ -1,7 +1,62 @@
 #!/usr/bin/env tclsh
-# schema.test -- Native JSON Schema conversion and constrained inference.
-# Usage: TCLLLAMA_TEST_MODEL=/path/model.gguf tclsh tests/schema.test build/local
-# Requires Tcl 8.6, tcltest, Python 3 for independent JSON checks, and tclllama.
+# ========================================================================
+# schema.test -- JSON Schema conversion and constrained inference
+# Project: Tcl-Llama
+# Module: Binding regression tests
+# License: MIT (repository LICENSE).
+#
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Check object and array constraints, early rejection of invalid inputs and continuation of
+#    partial structured generation.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest suite. Prints case diagnostics and summary.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest 2 and a host-compatible tclllama 0.1.0 build. Python 3 with its standard
+#    json module for two independent checks.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Reads the caller-selected GGUF. Allocates contexts and transient inference data in memory.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    The first argument selects a package directory (default build/local). TCLLLAMA_TEST_MODEL
+#    selects the fixture. Requires a decoder GGUF with a supported chat template and sufficient
+#    vocabulary coverage for the JSON fixtures. Python 3 parses output independently.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh tests/schema.test ?package-directory?
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    P1 consumes CLI arguments and loads Tcltest and the binding. P2 executes the constrained
+#    cases and any unconditional checks. P3 reports results and exits 1 for recorded failures or
+#    0 otherwise.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Run in a dedicated interpreter. The suite changes auto_path, clears argv and argc and
+#    imports ::tcltest::test. The Python fixtures check specific object and array properties and
+#    one restored prefix-plus-tail. Coverage is confined to the schema subset and examples
+#    exercised.
+#
+# ========================================================================
+
+# --- P1. Select the package and initialize Tcltest
 set packageDir [file normalize [expr {$argc ? [lindex $argv 0] : "build/local"}]]
 set argv {}
 set argc 0
@@ -9,19 +64,34 @@ package require tcltest 2
 namespace import ::tcltest::test
 lappend auto_path $packageDir
 package require tclllama 0.1.0
-::tcltest::testConstraint model [expr {[info exists ::env(TCLLLAMA_TEST_MODEL)] && [file isfile $::env(TCLLLAMA_TEST_MODEL)]}]
-set schemaObject {{"type":"object","properties":{"answer":{"type":"string","enum":["yes","no"]}},"required":["answer"],"additionalProperties":false}}
+# Enable model cases only when TCLLLAMA_TEST_MODEL names an existing file.
+::tcltest::testConstraint model \
+    [expr {[info exists ::env(TCLLLAMA_TEST_MODEL)] && [file isfile $::env(TCLLLAMA_TEST_MODEL)]}]
+# Fixtures describe an exact answer object and a bounded boolean array.
+set schemaObject \
+    {{"type":"object","properties":{"answer":{"type":"string","enum":["yes","no"]}},"required":["answer"],"additionalProperties":false}}
 set schemaArray {{"type":"array","items":{"type":"boolean"},"minItems":1,"maxItems":2}}
 
+# --- P2. Execute the case declarations
+# Independently parse object and array outputs. Require exactly the answer key with yes or no,
+# and a list of one or two booleans.
 test schema-1.1 {Object and array satisfy independently checked constraints} -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 -options {n_threads 2 n_threads_batch 2}]
     try {
-        set object [llama::generate $h Answer -reset 1 -options [list json_schema $schemaObject temperature 0] -max_tokens 48]
-        set array [llama::chat $h [list [dict create role user content Answer]] -options [list json_schema $schemaArray] -max_tokens 24]
-        exec python3 -c {import json,sys; o=json.loads(sys.argv[1]); a=json.loads(sys.argv[2]); assert set(o)=={'answer'} and o['answer'] in ('yes','no'); assert isinstance(a,list) and 1<=len(a)<=2 and all(type(x) is bool for x in a); print('ok')} $object $array
-    } finally {llama::free $h}
+        set object \
+            [llama::generate $h Answer -reset 1 -options [list json_schema $schemaObject temperature 0] -max_tokens 48]
+        set array \
+            [llama::chat $h [list [dict create role user content Answer]] -options [list json_schema $schemaArray] -max_tokens 24]
+        exec python3 -c \
+            {import json,sys; o=json.loads(sys.argv[1]); a=json.loads(sys.argv[2]); assert set(o)=={'answer'} and o['answer'] in ('yes','no'); assert isinstance(a,list) and 1<=len(a)<=2 and all(type(x) is bool for x in a); print('ok')} \
+            $object $array
+    } finally {
+        llama::free $h
+    }
 } -result ok
 
+# Distinguish syntax and conversion diagnostics, reject a simultaneous nonempty grammar and
+# schema, and check unchanged context position.
 test schema-1.2 {Invalid, unsupported and conflicting options preserve context} -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512]
     try {
@@ -29,26 +99,40 @@ test schema-1.2 {Invalid, unsupported and conflicting options preserve context} 
         set before [llama::get_context $h]
         set syntax [catch {llama::generate $h Hi -options [list json_schema "\{"]} message]
         set syntaxKind [string match {JSON syntax error:*} $message]
-        set unsupported [catch {llama::generate $h Hi -options [list json_schema {{"type":"string","pattern":"abc"}}]} message]
+        set unsupported \
+            [catch {llama::generate $h Hi -options [list json_schema {{"type":"string","pattern":"abc"}}]} message]
         set conversionKind [string match {JSON Schema conversion error:*} $message]
-        set conflict [catch {llama::generate $h Hi -options [list json_schema $schemaArray grammar {root ::= "x"}]} message]
-        list $syntax $syntaxKind $unsupported $conversionKind $conflict [expr {$before == [llama::get_context $h]}]
-    } finally {llama::free $h}
+        set conflict \
+            [catch {llama::generate $h Hi -options [list json_schema $schemaArray grammar {root ::= "x"}]} message]
+        list $syntax $syntaxKind $unsupported $conversionKind $conflict \
+            [expr {$before == [llama::get_context $h]}]
+    } finally {
+        llama::free $h
+    }
 } -result {1 1 1 1 1 1}
 
+# Save after one token, compare continuations across restore and independently parse the
+# combined JSON. Clear the schema and require literal GBNF output.
 test schema-1.3 {Partial structured output, snapshots and switching back to GBNF} -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 -options {n_threads 2 n_threads_batch 2}]
     try {
-        set prefix [llama::generate $h Hi -reset 1 -options [list json_schema $schemaObject temperature 0] -max_tokens 1]
+        set prefix \
+            [llama::generate $h Hi -reset 1 -options [list json_schema $schemaObject temperature 0] -max_tokens 1]
         llama::snapshot_save $h
         set tail [llama::generate $h continue -max_tokens 32]
         llama::snapshot_restore $h
         set again [llama::generate $h continue -max_tokens 32]
-        exec python3 -c {import json,sys; o=json.loads(sys.argv[1]); assert o['answer'] in ('yes','no')} "$prefix$again"
-        set literal [llama::generate $h Hi -reset 1 -options {json_schema {} grammar {root ::= "ok"}} -max_tokens 8]
+        exec python3 -c \
+            {import json,sys; o=json.loads(sys.argv[1]); assert o['answer'] in ('yes','no')} \
+            "$prefix$again"
+        set literal \
+            [llama::generate $h Hi -reset 1 -options {json_schema {} grammar {root ::= "ok"}} -max_tokens 8]
         list [expr {$tail eq $again}] $literal
-    } finally {llama::free $h}
+    } finally {
+        llama::free $h
+    }
 } -result {1 ok}
+# --- P3. Capture failures before cleanupTests and return the process status
 set failed $::tcltest::numTests(Failed)
 ::tcltest::cleanupTests
 exit [expr {$failed > 0}]

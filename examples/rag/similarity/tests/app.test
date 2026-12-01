@@ -1,13 +1,82 @@
-# app.test -- Synthetic startup error checks for the interactive RAG wrapper.
+# ========================================================================
+# app.test
+# Project: Tcl-Llama
+# Module: RAG application startup tests
+#
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Check startup rejection before database creation or inference.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Tcltest suite invoked as a script.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest, sqlite3, sha256 and the SQLite store and application libraries.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Owns a fresh temporary directory with a synthetic model byte string and its
+#    UTF-8-compatible dictionary fixture. Asserts that two requested database files remain
+#    absent.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh app.test
+#    Tcltest prints a summary. Failed cases produce exit status 1 after cleanup.
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    Source the application and install a synthetic binding verifier. Write and close fixture
+#    channels, run cases in order, remove the temporary directory, then report counts.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Run in a fresh interpreter with normal temporary directory permissions. The fake model is
+#    only hashed. There is no inference or external database.
+# ========================================================================
+
 package require Tcl 8.6
 package require tcltest
 package require sha256
 set lib [file join [file dirname [info script]] .. .. lib]
 source [file join $lib sqlite_store.tcl]
 source [file join $lib app.tcl]
+
+
+##########
+##########
+## Namespace: ::rag::binding
+## Description: Provide a test double for application's module identity check.
+## Public API: None outside the suite.
+## Internal groups: Binding verification double.
+## State: None.
+## Dependencies: None beyond Tcl.
+## Lifecycle: Defined after sourcing the application. The fresh interpreter owns it.
+## Restrictions: This stub accepts any configuration and provides no identity assurance.
 namespace eval ::rag::binding {}
-# Isolate application argument checks from a compiled binding fixture.
-proc ::rag::binding::verify {config} {return synthetic}
+
+##########
+# ::rag::binding::verify
+#
+# Description: Let startup tests pass the module identity check without loading the native
+#    extension.
+# Syntax: ::rag::binding::verify config
+# Arguments: config - Ignored test configuration.
+# Returns: The fixed string synthetic.
+# Errors: None expected for a valid invocation.
+# Side effects: None.
+proc ::rag::binding::verify {config} {
+    return synthetic
+}
 set dir [file normalize [file join /tmp "rag-app-[pid]-[clock clicks]"]]
 file mkdir $dir
 set model [file join $dir fake.gguf]
@@ -15,21 +84,35 @@ set f [open $model wb]; puts -nonewline $f synthetic; close $f
 set hash [::sha2::sha256 -hex -filename $model]
 set config [file join $dir config]
 set f [open $config w]
-puts $f [list model_sha256 $hash dimension 384 embedding_context 256 document_prefix {} query_prefix {} min_score 0.4 topk 2 max_context_chars 500 max_history_chars 500 generation_max_tokens 8]
+puts $f \
+    [list model_sha256 $hash dimension 384 embedding_context 256 document_prefix {} query_prefix {} min_score 0.4 topk 2 max_context_chars 500 max_history_chars 500 generation_max_tokens 8]
 close $f
+
+# Call the native application with too few words and expect catch to report an error.
 ::tcltest::test app-arguments-1 {malformed invocation fails} -body {
     catch {::rag::app::run native sqlite}
 } -result 1
+
+# With matching model bytes and configuration, an absent SQLite store must fail and leave its
+# path absent.
 ::tcltest::test app-db-1 {missing database fails and does not create files} -body {
     set db [file join $dir absent.sqlite]
-    list [catch {::rag::app::run native sqlite $db - - ignored fixture $model $config generator}] [file exists $db]
+    list [catch {::rag::app::run native sqlite $db - - ignored fixture $model $config generator}] \
+        [file exists $db]
 } -result {1 0}
+
+# Change the hashed fixture before opening the store and require a hash diagnostic and an absent
+# database path.
 ::tcltest::test app-hash-1 {wrong model checksum rejected before database open} -body {
     set f [open $model wb]; puts -nonewline $f changed; close $f
     set db [file join $dir absent2.sqlite]
-    list [catch {::rag::app::run native sqlite $db - - ignored fixture $model $config generator} msg] [string match {*hash mismatch*} $msg] [file exists $db]
+    list \
+        [catch {::rag::app::run native sqlite $db - - ignored fixture $model $config generator} msg] \
+        [string match {*hash mismatch*} $msg] [file exists $db]
 } -result {1 1 0}
 file delete -force $dir
 set failed $::tcltest::numTests(Failed)
 ::tcltest::cleanupTests
-if {$failed} {exit 1}
+if {$failed} {
+    exit 1
+}

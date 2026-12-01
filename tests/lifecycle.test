@@ -1,10 +1,60 @@
 #!/usr/bin/env tclsh
-# lifecycle.test -- Handle ownership, deletion and reentrant callback checks.
+# ========================================================================
+# lifecycle.test -- Handle and interpreter lifecycle
+# Project: Tcl-Llama
+# Module: Binding regression tests
+# License: MIT (repository LICENSE).
 #
-# Usage: tclsh tests/lifecycle.test ?package-directory?
-# Set TCLLLAMA_TEST_MODEL to an existing small GGUF to enable model checks.
-# Requires Tcl 8.6, tcltest, and a built tclllama package.
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Exercise command identity, teardown, and synchronous callback reentry while an inference
+#    operation is active.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest suite. Prints case and summary results.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest 2 and a host-compatible tclllama 0.1.0 build.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Reads the optional local model and creates temporary Tcl commands and child interpreters.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    The first argument selects the package directory (default build/local, relative to the
+#    working directory). The model constraint requires TCLLLAMA_TEST_MODEL to name an existing
+#    small generative GGUF. Callback cases require text delivery.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh tests/lifecycle.test ?package-directory?
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    P1 resolves the package, consumes command-line arguments and loads Tcltest and the binding.
+#    P2 runs constrained and unconditional cases. P3 reports the results. Exits 1 if Tcltest
+#    counted failures, otherwise 0.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Run in a dedicated Tcl interpreter; the suite changes auto_path, clears argv and argc and
+#    imports the test command. Uses synchronous operations in a dedicated Tcl process. Teardown
+#    is observed through command status or continued execution, without allocation telemetry.
+#
+# ========================================================================
 
+# --- P1. Resolve test inputs and load the package
 set packageDir [file normalize [expr {$argc ? [lindex $argv 0] : "build/local"}]]
 set argv {}
 set argc 0
@@ -14,6 +64,8 @@ lappend auto_path $packageDir
 package require tclllama 0.1.0
 
 # Reject a foreign Tcl command using each public operation that accepts a handle.
+# --- P2. Run the case declarations
+# Pass the foreign puts command to nine handle operations and check Invalid handle for each.
 test handle-1.1 {Foreign commands are not handles} -body {
     set results {}
     foreach command {
@@ -27,20 +79,50 @@ test handle-1.1 {Foreign commands are not handles} -body {
     set results
 } -result {1 {Invalid handle} 1 {Invalid handle} 1 {Invalid handle} 1 {Invalid handle} 1 {Invalid handle} 1 {Invalid handle} 1 {Invalid handle} 1 {Invalid handle} 1 {Invalid handle}}
 
+# Enable model cases only when the fixture names an existing file.
 set hasModel [expr {[info exists ::env(TCLLLAMA_TEST_MODEL)] &&
     [file isfile $::env(TCLLLAMA_TEST_MODEL)]}]
 ::tcltest::testConstraint model $hasModel
 
 # Verify a pre-existing command is not replaced while allocating a handle.
+# Reserve a colliding global command and verify its body survives three allocations with unique
+# handle names and invalidation after free.
 test handle-1.2 {Collision avoidance and repeated initialization} -constraints model -body {
-    proc ::llama1 {} {return intact}
+    ##########
+    # ::llama1
+    #
+    # Description:
+    #    Occupy the first generated handle name.
+    #
+    # Syntax:
+    #    ::llama1
+    #
+    # Arguments:
+    #    None.
+    #
+    # Returns:
+    #    Literal intact.
+    #
+    # Errors:
+    #    None expected.
+    #
+    # Side effects:
+    #    None when called.
+    #
+    # Preconditions:
+    #    The collision fixture creates this command before allocating any handles.
+    proc ::llama1 {} {
+        return intact
+    }
     set names {}
     set valid 1
     for {set i 0} {$i < 3} {incr i} {
         set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512]
         lappend names $h
         llama::free $h
-        if {![catch {llama::info $h}]} {set valid 0}
+        if {![catch {llama::info $h}]} {
+            set valid 0
+        }
     }
     set result [list [::llama1] $valid [llength [lsort -unique $names]]]
     rename ::llama1 {}
@@ -48,6 +130,8 @@ test handle-1.2 {Collision avoidance and repeated initialization} -constraints m
 } -result {intact 1 3}
 
 # A renamed handle remains usable; the old name and a later spoof are rejected.
+# Rename a live handle, delete it, and reuse the name for an unrelated command. Check both
+# stale-handle errors and that the replacement survives.
 test handle-1.3 {Rename, direct deletion and stale handle} -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512]
     set renamed ::tclllama_test_renamed
@@ -55,7 +139,32 @@ test handle-1.3 {Rename, direct deletion and stale handle} -constraints model -b
     set old [catch {llama::info $h}]
     set live [expr {[dict get [llama::info $renamed] n_ctx] > 0}]
     rename $renamed {}
-    proc $renamed {} {return unrelated}
+    ##########
+    # $renamed (fixture command)
+    #
+    # Description:
+    #    Reuse the former handle name for a foreign Tcl command.
+    #
+    # Syntax:
+    #    Invoke the command named by renamed.
+    #
+    # Arguments:
+    #    None.
+    #
+    # Returns:
+    #    Literal unrelated.
+    #
+    # Errors:
+    #    None expected.
+    #
+    # Side effects:
+    #    None when called.
+    #
+    # Preconditions:
+    #    renamed is ::tclllama_test_renamed after the live command is deleted.
+    proc $renamed {} {
+        return unrelated
+    }
     set stale [catch {llama::free $renamed} message]
     set stillPresent [$renamed]
     rename $renamed {}
@@ -63,6 +172,8 @@ test handle-1.3 {Rename, direct deletion and stale handle} -constraints model -b
 } -result {1 1 1 {Invalid handle} unrelated}
 
 # Handles of two simultaneous contexts have independent lifetimes.
+# Free one of two independent handles, reject a second free, and tokenize using the surviving
+# handle.
 test handle-1.4 {Multiple instances and double free} -constraints model -body {
     set first [llama::init $::env(TCLLLAMA_TEST_MODEL) 512]
     set second [llama::init $::env(TCLLLAMA_TEST_MODEL) 512]
@@ -74,6 +185,7 @@ test handle-1.4 {Multiple instances and double free} -constraints model -body {
 } -result {1 1 {Invalid handle} 1}
 
 # Deleting an interpreter also deletes its handle commands and native state.
+# Delete a child while it owns a live handle and check the child no longer exists.
 test handle-1.5 {Interpreter deletion with a live handle} -constraints model -body {
     set child [interp create]
     interp eval $child [list lappend auto_path $packageDir]
@@ -83,26 +195,113 @@ test handle-1.5 {Interpreter deletion with a live handle} -constraints model -bo
     expr {![interp exists $child]}
 } -result 1
 
-# Attempt to use and free the active handle from a streaming callback.
+##########
+# ::lifecycleFreeCallback
+#
+# Description:
+#    Capture a busy cache-clear attempt, then free the active handle.
+#
+# Syntax:
+#    ::lifecycleFreeCallback h text
+#
+# Arguments:
+#    h - Active context handle.
+#    text - Delivered fragment, ignored.
+#
+# Returns:
+#    The empty result of a successful free.
+#
+# Errors:
+#    Cache-clear status is caught. Free errors propagate.
+#
+# Side effects:
+#    Sets lifecycleBusy and lifecycleBusyMessage and deletes the handle command.
+#
+# Dependencies:
+#    llama::clear_cache and llama::free.
+#
+# Preconditions:
+#    The owning interpreter calls this helper from the forwarding output callback. The binding
+#        defers native release while the enclosing operation holds its guard.
 proc lifecycleFreeCallback {h text} {
     set ::lifecycleBusy [catch {llama::clear_cache $h} ::lifecycleBusyMessage]
     llama::free $h
 }
 
+# Expect busy on reentrant cache clear, then free during the callback and check the reported
+# deletion and stale handle.
 test handle-1.6 {Callback cannot reuse an active handle and may delete it} -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512]
     set ::lifecycleHandle $h
-    proc lifecycleCallback {text} {lifecycleFreeCallback $::lifecycleHandle $text}
-    set result [catch {llama::generate $h "Hello" -max_tokens 8 -callback lifecycleCallback} message]
+    ##########
+    # ::lifecycleCallback
+    #
+    # Description:
+    #    Forward streamed text and the fixture handle to lifecycleFreeCallback.
+    #
+    # Syntax:
+    #    ::lifecycleCallback text
+    #
+    # Arguments:
+    #    text - Delivered fragment.
+    #
+    # Returns:
+    #    The result of lifecycleFreeCallback.
+    #
+    # Errors:
+    #    Errors from the delegated free propagate.
+    #
+    # Side effects:
+    #    Records reentry status and requests deletion through the helper.
+    #
+    # Preconditions:
+    #    lifecycleHandle identifies the active context.
+    #
+    # Execution cycle:
+    #    The generate call invokes this temporary command inline; the test removes the command after
+    #        catching the generation result.
+    proc lifecycleCallback {text} {
+        lifecycleFreeCallback $::lifecycleHandle $text
+    }
+    set result \
+        [catch {llama::generate $h "Hello" -max_tokens 8 -callback lifecycleCallback} message]
     rename lifecycleCallback {}
     list $result $message $::lifecycleBusy $::lifecycleBusyMessage [catch {llama::info $h}]
 } -result {1 {Handle was deleted during callback} 1 {Handle is busy} 1}
 
-# Deleting the command directly in a callback defers native destruction safely.
+##########
+# ::lifecycleRenameCallback
+#
+# Description:
+#    Delete the active handle command directly.
+#
+# Syntax:
+#    ::lifecycleRenameCallback text
+#
+# Arguments:
+#    text - Delivered fragment, ignored.
+#
+# Returns:
+#    Empty string on success.
+#
+# Errors:
+#    Tcl rename errors propagate.
+#
+# Side effects:
+#    Deletes lifecycleHandle from the interpreter.
+#
+# Preconditions:
+#    lifecycleHandle contains the active handle command.
+#
+# Execution cycle:
+#    Called inline by generate on text delivery. The enclosing binding operation observes the
+#        deleted command before continuing.
 proc lifecycleRenameCallback {text} {
     rename $::lifecycleHandle {}
 }
 
+# Delete the handle command directly during generation and check the deletion diagnostic and
+# stale handle.
 test handle-1.7 {Direct command deletion in a callback} -constraints model -body {
     set ::lifecycleHandle [llama::init $::env(TCLLLAMA_TEST_MODEL) 512]
     set result [catch {llama::generate $::lifecycleHandle "Hello" -max_tokens 8 \
@@ -110,15 +309,42 @@ test handle-1.7 {Direct command deletion in a callback} -constraints model -body
     list $result $message [catch {llama::info $::lifecycleHandle}]
 } -result {1 {Handle was deleted during callback} 1}
 
-# Deleting a child interpreter from a callback must not invalidate active state.
+##########
+# ::lifecycleDeleteChild
+#
+# Description:
+#    Delete the child interpreter while its generation callback is active.
+#
+# Syntax:
+#    ::lifecycleDeleteChild child text
+#
+# Arguments:
+#    child - Interpreter path owned by the test.
+#    text - Delivered fragment, ignored.
+#
+# Returns:
+#    Empty string on success.
+#
+# Errors:
+#    Interpreter deletion errors propagate.
+#
+# Side effects:
+#    Requests deletion of the child and its commands.
+#
+# Execution cycle:
+#    Invoked synchronously through the child’s alias when its generate command delivers text. The
+#        alias supplies child before the binding adds text.
 proc lifecycleDeleteChild {child text} {
     interp delete $child
 }
 
+# Invoke a parent alias during child inference to delete the owning interpreter. Check failure
+# and child disappearance.
 test handle-1.8 {Interpreter deletion in a callback} -constraints model -body {
     set child [interp create]
     interp eval $child [list lappend auto_path $packageDir]
     interp eval $child {package require tclllama 0.1.0}
+    # The child alias prepends its own path to the parent callback.
     interp alias $child lifecycleCallback {} lifecycleDeleteChild $child
     interp eval $child [list set modelPath [file normalize $::env(TCLLLAMA_TEST_MODEL)]]
     set result [catch {interp eval $child {
@@ -128,11 +354,36 @@ test handle-1.8 {Interpreter deletion in a callback} -constraints model -body {
     list $result [interp exists $child]
 } -result {1 0}
 
-# A failing callback must release the operation guard for later handle use.
+##########
+# ::lifecycleErrorCallback
+#
+# Description:
+#    Force a binding output callback to fail.
+#
+# Syntax:
+#    ::lifecycleErrorCallback text
+#
+# Arguments:
+#    text - Delivered fragment, ignored.
+#
+# Returns:
+#    No successful result.
+#
+# Errors:
+#    Raises TCL_ERROR with callback failed.
+#
+# Side effects:
+#    None.
+#
+# Execution cycle:
+#    Called inline by generate on text delivery. The test catches the result before reusing the
+#        handle.
 proc lifecycleErrorCallback {text} {
     error "callback failed"
 }
 
+# Propagate a callback error and verify the same handle can clear its cache and tokenize
+# afterward.
 test handle-1.9 {Callback error leaves the handle reusable} -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512]
     try {
@@ -146,6 +397,7 @@ test handle-1.9 {Callback error leaves the handle reusable} -constraints model -
 } -result {1 {callback failed} 1}
 
 # Handle identity and ownership do not transfer to another interpreter.
+# Reject a child-owned handle in the parent while accepting it in the child.
 test handle-1.10 {Handle from another interpreter is invalid} -constraints model -body {
     set child [interp create]
     interp eval $child [list lappend auto_path $packageDir]
@@ -157,6 +409,7 @@ test handle-1.10 {Handle from another interpreter is invalid} -constraints model
     list $foreign $message $valid
 } -result {1 {Invalid handle} 1}
 
+# --- P3. Write Tcltest results and exit with the captured failure status
 set failed $::tcltest::numTests(Failed)
 ::tcltest::cleanupTests
 exit [expr {$failed > 0}]

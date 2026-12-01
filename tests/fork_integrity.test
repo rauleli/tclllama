@@ -1,14 +1,60 @@
 #!/usr/bin/env tclsh
-# -------------------------------------------------------------------------
-# fork_integrity.test -- Behavioral KV and branch-isolation characterization.
+# ========================================================================
+# fork_integrity.test -- Observable fork continuation integrity
+# Project: Tcl-Llama
+# Module: Binding regression tests
+# License: MIT (repository LICENSE).
 #
-# Scope: compare forked sequences against deterministic no-fork references
-# using public Tcl operations. Token equality checks functional continuity;
-# it does not inspect KV bytes or establish physical memory sharing.
-# Public test entry: Tcltest suite; set TCLLLAMA_TEST_MODEL to a local GGUF.
-# Dependencies: Tcl 8.6, tcltest and a built tclllama package.
-# -------------------------------------------------------------------------
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Compare constrained continuations with a no-fork reference, including nested and
+#    shared-round execution.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest suite. Prints case diagnostics and summary.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest 2 and a host-compatible tclllama 0.1.0 build.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Reads the selected GGUF and creates contexts and inference state in memory.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    The first argument selects the package directory (default build/local). TCLLLAMA_TEST_MODEL
+#    selects the fixture. Use an independent-sampling decoder fixture with native KV copy,
+#    matching logits for the fixed prompts and capacity for the test batches.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh tests/fork_integrity.test ?package-directory?
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    P1 consumes the package argument and loads Tcltest and the binding. P2 runs the fixture
+#    cases and any unconditional validation. P3 reports results. The script exits 1 if Tcltest
+#    counted failures, otherwise 0.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Run in a dedicated interpreter. The suite changes auto_path, clears argv and argc, and
+#    imports ::tcltest::test. Checks logical token trajectories and selected positions for fixed
+#    seeds. The test does not compare native cell layout or prove bitwise state identity.
+#
+# ========================================================================
 
+# --- P1. Select the package and initialize Tcltest
 set packageDir [file normalize [expr {$argc ? [lindex $argv 0] : "build/local"}]]
 set argv {}
 set argc 0
@@ -17,17 +63,67 @@ namespace import ::tcltest::test
 lappend auto_path $packageDir
 package require tclllama 0.1.0
 
+# Model cases run only when the selected fixture is an existing file.
 ::tcltest::testConstraint model [expr {[info exists ::env(TCLLLAMA_TEST_MODEL)] &&
     [file isfile $::env(TCLLLAMA_TEST_MODEL)]}]
 
-# Create the same small independent-sampling context for each comparison.
+##########
+# ::forkIntegrityHandle
+#
+# Description:
+#    Create a live context for this suite.
+#
+# Syntax:
+#    ::forkIntegrityHandle ?sequenceCount?
+#
+# Arguments:
+#    sequenceCount - Configured sequence capacity. Defaults to 2.
+#
+# Returns:
+#    The live handle. The caller owns it and frees it with llama::free.
+#
+# Errors:
+#    Environment, option, model and native context errors propagate.
+#
+# Side effects:
+#    Loads the decoder and creates a 512-token context. Enables independent sampling, n_batch 64 and
+#        two threads.
+#
+# Dependencies:
+#    llama::init.
+#
+# Preconditions:
+#    TCLLLAMA_TEST_MODEL supplies the compatible local decoder.
 proc forkIntegrityHandle {{sequenceCount 2}} {
     return [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 -options [list \
         n_seq_max $sequenceCount sequence_sampling true n_batch 64 \
         n_threads 2 n_threads_batch 2]]
 }
 
-# Return a deterministic grammar-constrained continuation without a fork.
+##########
+# ::forkIntegrityReference
+#
+# Description:
+#    Compute the fixed-seed, grammar-constrained no-fork reference.
+#
+# Syntax:
+#    ::forkIntegrityReference
+#
+# Arguments:
+#    None.
+#
+# Returns:
+#    Dictionary with prompt_count, prefix, prefix_info, tail and final_info.
+#
+# Errors:
+#    Model, tokenization, inference and cleanup errors propagate.
+#
+# Side effects:
+#    Creates a context, prefills the reference prompt, samples three then six tokens at most, and
+#        frees the context in finally.
+#
+# Dependencies:
+#    forkIntegrityHandle and llama::sequence.
 proc forkIntegrityReference {} {
     set h [forkIntegrityHandle]
     try {
@@ -45,6 +141,9 @@ proc forkIntegrityReference {} {
     }
 }
 
+# --- P2. Execute the case declarations
+# Compare both forked raw-token continuations to the no-fork reference and check selected
+# metadata.
 test kv-integrity-1.1 {Active fork matches no-fork continuation on both branches} \
     -constraints model -body {
     set reference [forkIntegrityReference]
@@ -73,6 +172,8 @@ test kv-integrity-1.1 {Active fork matches no-fork continuation on both branches
     }
 } -result {1 1 1 1 1 1}
 
+# Alternate branches and delete each side in separate trials. Check segments of the surviving
+# trajectory against the reference.
 test kv-integrity-1.2 {Alternating branches and deleting either branch preserve the other trajectory} \
     -constraints model -body {
     set reference [forkIntegrityReference]
@@ -122,6 +223,8 @@ test kv-integrity-1.2 {Alternating branches and deleting either branch preserve 
     }
 } -result {1 1 1 1 1 1 1 1}
 
+# Fork a child again, require snapshot rejection while a native copy is pending, materialize it
+# via batch_step, then replay and compare tokens after restore.
 test kv-integrity-1.3 {Forked active child survives another fork, batch_step and snapshot restore} \
     -constraints model -body {
     set h [forkIntegrityHandle 3]
@@ -154,6 +257,7 @@ test kv-integrity-1.3 {Forked active child survives another fork, batch_step and
     }
 } -result {1 1 1 1 1 1}
 
+# --- P3. Report outcomes and exit with the captured failure status
 set failed $::tcltest::numTests(Failed)
 ::tcltest::cleanupTests
 exit [expr {$failed > 0}]

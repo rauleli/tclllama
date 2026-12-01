@@ -1,14 +1,60 @@
 #!/usr/bin/env tclsh
-# -----------------------------------------------------------------------------
-# tokenization.test -- Public tokenization options and native detokenization.
+# ========================================================================
+# tokenization.test -- Tokenization options and native byte representation
+# Project: Tcl-Llama
+# Module: Binding regression tests
+# License: MIT (repository LICENSE).
 #
-# Purpose: characterize the compatible `llama::tokenize` options and the
-# explicit byte-preserving `llama::detokenize -native` path.
-# Public API: llama::tokenize and llama::detokenize.
-# Requirements: Tcl 8.6, tcltest, a built tclllama package and a local GGUF.
-# Usage: tclsh tests/tokenization.test build/local
-# -----------------------------------------------------------------------------
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Compare token IDs and native detokenization bytes, verify option validation and confirm
+#    that queries preserve positions.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest suite. Prints case diagnostics and summary.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest 2 and a host-compatible tclllama 0.1.0 build.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Reads the caller-selected GGUF. Allocates contexts and transient inference data in memory.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    The first argument selects a package directory (default build/local). TCLLLAMA_TEST_MODEL
+#    selects the fixture. Requires a GGUF with known EOS spelling and BOS configuration. The
+#    length case requires eight rendered EOS tokens to exceed 64 bytes.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh tests/tokenization.test ?package-directory?
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    P1 consumes CLI arguments and loads Tcltest and the binding. P2 executes the constrained
+#    cases and any unconditional checks. P3 reports results and exits 1 for recorded failures or
+#    0 otherwise.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Run in a dedicated interpreter. The suite changes auto_path, clears argv and argc and
+#    imports ::tcltest::test. Uses selected strings and ID lists as fixtures. The embedded-NUL
+#    case tests a token-count predicate and the empty native case checks its hex encoding.
+#
+# ========================================================================
 
+# --- P1. Select the package and initialize Tcltest
 set packageDir [file normalize [expr {$argc ? [lindex $argv 0] : "build/local"}]]
 set argv {}
 set argc 0
@@ -16,13 +62,17 @@ package require tcltest 2
 namespace import ::tcltest::test
 lappend auto_path $packageDir
 package require tclllama 0.1.0
+# Enable model cases only when TCLLLAMA_TEST_MODEL names an existing file.
 ::tcltest::testConstraint model [expr {[info exists ::env(TCLLLAMA_TEST_MODEL)] &&
     [file isfile $::env(TCLLLAMA_TEST_MODEL)]}]
 
+# --- P2. Execute the case declarations
+# Reject missing arguments for both commands without loading a model.
 test tokenization-0.1 {Commands reject missing arguments without a model handle} -body {
     list [catch {llama::tokenize}] [catch {llama::detokenize}]
 } -result {1 1}
 
+# Compare omitted defaults with explicit add_special true and parse_special false.
 test tokenization-1.1 {Omitted and explicit defaults preserve token IDs} \
     -constraints model -body {
         set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512]
@@ -35,6 +85,8 @@ test tokenization-1.1 {Omitted and explicit defaults preserve token IDs} \
         }
     } -result 1
 
+# Parse the model EOS spelling as one token. Compare BOS insertion and the ID lists against
+# model metadata.
 test tokenization-1.2 {Special token parsing and BOS insertion are caller controlled} \
     -constraints model -body {
         set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512]
@@ -55,6 +107,7 @@ test tokenization-1.2 {Special token parsing and BOS insertion are caller contro
         }
     } -result {1 1 1}
 
+# Tokenize a Tcl string containing NUL and assert that more than one token is returned.
 test tokenization-1.3 {Tcl string lengths preserve embedded NUL input} \
     -constraints model -body {
         set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512]
@@ -67,6 +120,8 @@ test tokenization-1.3 {Tcl string lengths preserve embedded NUL input} \
         }
     } -result 1
 
+# Compare native output bytes with explicit UTF-8 for accented text and require an untouched
+# position.
 test tokenization-1.4 {Native detokenization returns exact UTF-8 bytes} \
     -constraints model -body {
         set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512]
@@ -82,6 +137,8 @@ test tokenization-1.4 {Native detokenization returns exact UTF-8 bytes} \
         }
     } -result {1 1}
 
+# Check default native EOS removal and visible output when special removal is disabled and
+# unparsing enabled.
 test tokenization-1.5 {Native detokenization options preserve special-token controls} \
     -constraints model -body {
         set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512]
@@ -96,6 +153,7 @@ test tokenization-1.5 {Native detokenization options preserve special-token cont
         }
     } -result 1
 
+# Check negative and out-of-range token-ID rejection and a missing value for a native option.
 test tokenization-1.6 {Native and legacy paths validate IDs and preserve legacy errors} \
     -constraints model -body {
         set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512]
@@ -111,6 +169,7 @@ test tokenization-1.6 {Native and legacy paths validate IDs and preserve legacy 
         }
     } -result {1 1 1 1}
 
+# Prime the context, reject duplicate and invalid options, and check the preserved position.
 test tokenization-1.7 {Duplicate and unknown options fail before changing inference state} \
     -constraints model -body {
         set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512]
@@ -128,6 +187,7 @@ test tokenization-1.7 {Duplicate and unknown options fail before changing infere
         }
     } -result {{1 1 1 1} 1}
 
+# Require empty hex encoding from the native empty-token result.
 test tokenization-1.8 {Empty native token list returns an empty byte array} \
     -constraints model -body {
         set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512]
@@ -138,6 +198,8 @@ test tokenization-1.8 {Empty native token list returns an empty byte array} \
         }
     } -result {}
 
+# Repeat the special EOS ID eight times and assert more than 64 bytes. This requires a
+# sufficiently long EOS spelling.
 test tokenization-1.9 {Native output buffer grows for long special-token sequences} \
     -constraints model -body {
         set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512]
@@ -150,6 +212,8 @@ test tokenization-1.9 {Native output buffer grows for long special-token sequenc
         }
     } -result 1
 
+# Compare token IDs and native bytes across differently sized contexts sharing one model and
+# require both positions to stay zero.
 test tokenization-1.10 {Tokenization queries work through contexts sharing one model} \
     -constraints model -body {
         set model [llama::model_load $::env(TCLLLAMA_TEST_MODEL)]
@@ -166,12 +230,17 @@ test tokenization-1.10 {Tokenization queries work through contexts sharing one m
                 [expr {[binary encode hex $bytesA] eq [binary encode hex $bytesB]}] \
                 [llama::get_context $a] [llama::get_context $b]
         } finally {
-            if {$a ne {}} {llama::context_free $a}
-            if {$b ne {}} {llama::context_free $b}
+            if {$a ne {}} {
+                llama::context_free $a
+            }
+            if {$b ne {}} {
+                llama::context_free $b
+            }
             llama::model_free $model
         }
     } -result {1 1 0 0}
 
+# --- P3. Capture failures before cleanupTests and return the process status
 set failed $::tcltest::numTests(Failed)
 ::tcltest::cleanupTests
 exit [expr {$failed > 0}]

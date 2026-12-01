@@ -1,14 +1,61 @@
 #!/usr/bin/env tclsh
-# -----------------------------------------------------------------------------
-# registry.test -- Offline model-store manifest and blob checks
+# ========================================================================
+# registry.test -- Offline model registry regression suite
+# Project: Tcl-Llama
+# Module: Model management tests
+# License: MIT (repository LICENSE).
 #
-# Purpose: verify local manifest lookup, GGUF blob resolution, cached blob
-#          integrity, shared-blob deletion, and safe handling of missing data.
-# API under test: library/ollama_registry.tcl; no registry requests are made.
-# Requirements: Tcl 8.6, tcltest, tcllib http/tls/sha256/json packages.
-# All filesystem changes are confined to a temporary directory.
-# -----------------------------------------------------------------------------
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Exercise local reference resolution, cached blob checks, shared-blob deletion and
+#    manifest/download boundaries using synthetic data and command doubles.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest suite. No library entry points.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest 2, Tcllib sha256 (::sha2), Tcllib json, Tcl http and Tcl TLS. Sources
+#    library/ollama_registry.tcl without loading the inference binding.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Creates registry-test-<pid> beneath the current directory, including manifest files and
+#    short synthetic blobs. Deletes that path before setup and after the test cases.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    Sets the registry store to the fixture directory and sets verbose to zero. Clears argv and
+#    argc before loading Tcltest, including any lab runner argument.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    From a disposable writable working directory, run tclsh
+#    /path/to/repository/tests/registry.test.
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    Load dependencies, build the shared fixture, run the cases in declaration order, delete the
+#    store and report Tcltest totals. Exit 1 if a case failed or 0 otherwise.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Run in a dedicated interpreter and an isolated working directory. Cases share and mutate
+#    the store. The HTTP doubles perform no network I/O. An early script error before final
+#    cleanup may leave fixture files behind.
+#
+# ========================================================================
 
+# Locate the implementation relative to this suite, independent of the fixture directory.
 set repoRoot [file normalize [file join [file dirname [info script]] ..]]
 # The shared lab runner supplies a package directory to every suite. This
 # offline utility suite does not load tclllama, so consume and ignore it before
@@ -19,15 +66,49 @@ package require tcltest 2
 namespace import ::tcltest::test
 source [file join $repoRoot library ollama_registry.tcl]
 
+
+# --- Isolate the model store
+# The fixture owns this PID-scoped directory. No existing configured store is used.
 set store [file normalize [file join [pwd] registry-test-[pid]]]
 file delete -force $store
 set ::ollama_registry::models_dir $store
 set ::ollama_registry::verbose 0
 ::ollama_registry::init_storage
 
-# Write one minimal OCI/Ollama-style manifest referencing the provided blobs.
+##########
+# ::registryTestWriteManifest
+#
+# Description:
+#    Write a minimal JSON manifest fixture.
+#
+# Syntax:
+#    registryTestWriteManifest model tag digest size
+#
+# Arguments:
+#    model - Bare name or owner/name.
+#    tag - Fixture tag used as a filename.
+#    digest - Bare hex SHA-256 for both config and model layer.
+#    size - Integer layer size in bytes. The config size in the fixture is fixed at one.
+#
+# Returns:
+#    Empty string after writing and closing.
+#
+# Errors:
+#    Repository validation and file/channel errors propagate. A close failure in finally can replace
+#        an earlier write error.
+#
+# Side effects:
+#    Creates the repository directories and overwrites the selected manifest. Closes its output
+#        channel in finally after a successful open.
+#
+# Dependencies:
+#    Uses the registry models_dir and repository_path.
+#
+# Preconditions:
+#    Supply trusted fixture names and a digest safe to place in JSON.
 proc registryTestWriteManifest {model tag digest size} {
-    set directory [file join $::ollama_registry::models_dir manifests [::ollama_registry::repository_path $model]]
+    set directory \
+        [file join $::ollama_registry::models_dir manifests [::ollama_registry::repository_path $model]]
     file mkdir $directory
     set manifest [format {"schemaVersion":2,"config":{"digest":"sha256:%s","size":1},"layers":[{"mediaType":"application/vnd.ollama.image.model","digest":"sha256:%s","size":%d}]} \
         $digest $digest $size]
@@ -39,6 +120,9 @@ proc registryTestWriteManifest {model tag digest size} {
     }
 }
 
+# --- Create the shared synthetic blob and initial manifest
+# correctBytes and correctHash describe the original payload. blobName and
+# blobPath retain that digest-based location even after the corruption case.
 set correctBytes right
 set correctHash [::sha2::sha256 $correctBytes]
 set blobName "sha256-$correctHash"
@@ -49,15 +133,22 @@ puts -nonewline $channel $correctBytes
 close $channel
 registryTestWriteManifest fixture latest $correctHash [string length $correctBytes]
 
+
+# ---------- Local manifests and cached blobs ----------
+
+# Assert the listing and exact digest-derived path for the initial fixture.
 test registry-1.1 {model listing and resolver use manifest blob digest without suffix assumptions} -body {
     list [::ollama_registry::list_local_models] \
         [::ollama_registry::get_model_path fixture:latest]
 } -result [list {fixture:latest} $blobPath]
 
+# Assert offline reuse of the still-intact cached blob.
 test registry-1.2 {existing correctly hashed cached blob is reused offline} -body {
     ::ollama_registry::download_blob fixture "sha256:$correctHash" [string length $correctBytes]
 } -result $blobPath
 
+# Overwrite that blob with equal-length data. Assert a checksum error and preserved corrupt
+# bytes.
 test registry-1.3 {same-size corrupt cached blob is rejected and preserved} -body {
     set channel [open $blobPath w]
     fconfigure $channel -translation binary
@@ -70,28 +161,38 @@ test registry-1.3 {same-size corrupt cached blob is rejected and preserved} -bod
         [::ollama_registry::sha256_file $blobPath]
 } -result [list 1 1 1 [::sha2::sha256 wrong]]
 
+# Add a second reference to the same blob and assert that deleting fixture:latest preserves it.
 test registry-1.4 {deleting one manifest preserves a blob referenced by another manifest} -body {
     registryTestWriteManifest second stable $correctHash [string length $correctBytes]
     set deleted [::ollama_registry::delete_model fixture:latest]
     list $deleted [file exists $blobPath] [::ollama_registry::list_local_models]
 } -result [list 1 1 {second:stable}]
 
+# Create a dangling reference and assert that it and an absent manifest both fail lookup.
 test registry-1.5 {missing manifest and missing model blob report errors} -body {
     registryTestWriteManifest empty latest [::sha2::sha256 absent] 6
     list [catch {::ollama_registry::get_model_path missing:latest}] \
         [catch {::ollama_registry::get_model_path empty:latest}]
 } -result {1 1}
 
+
+# ---------- Qualified names and transfer boundaries ----------
+
+# Add an owner-qualified manifest and assert its listing and resolution alongside bare names.
 test registry-2.1 {namespaced references use separate manifest paths} -body {
     registryTestWriteManifest owner/model stable $correctHash [string length $correctBytes]
-    list [::ollama_registry::list_local_models] [::ollama_registry::get_model_path owner/model:stable]
+    list [::ollama_registry::list_local_models] \
+        [::ollama_registry::get_model_path owner/model:stable]
 } -result [list {empty:latest owner/model:stable second:stable} $blobPath]
 
+# Remove second:stable and assert that the owner-qualified manifest still resolves the shared
+# blob.
 test registry-2.2 {shared blobs survive deletion across namespaces} -body {
     ::ollama_registry::delete_model second:stable
     list [file exists $blobPath] [::ollama_registry::get_model_path owner/model:stable]
 } -result [list 1 $blobPath]
 
+# Assert Tcl errors for malformed references and a noncanonical download digest.
 test registry-2.3 {invalid references and digests are rejected} -body {
     list [catch {::ollama_registry::parse_reference ../escape:tag}] \
         [catch {::ollama_registry::parse_reference owner/model:../bad}] \
@@ -99,8 +200,35 @@ test registry-2.3 {invalid references and digests are rejected} -body {
         [catch {::ollama_registry::download_blob owner/model sha256:../escape 1}]
 } -result {1 1 1 1}
 
+# Capture the requested owner-qualified URL path and assert the manifest is saved under that
+# owner.
 test registry-2.4 {manifest requests preserve owner namespace} -body {
     rename ::ollama_registry::http_get ::ollama_registry::http_get_original
+    ##########
+    # ::ollama_registry::http_get
+    #
+    # Description:
+    #    Record a manifest request and supply a fixed JSON body.
+    #
+    # Syntax:
+    #    ::ollama_registry::http_get path ?arg ...?
+    #
+    # Arguments:
+    #    path - Requested URL path.
+    #    args - Additional words, ignored.
+    #
+    # Returns:
+    #    JSON with schemaVersion and an empty layers array.
+    #
+    # Errors:
+    #    None expected for a valid invocation.
+    #
+    # Side effects:
+    #    Sets ::registryTestPath for the assertion. No network I/O.
+    #
+    # Execution cycle:
+    #    The case installs the replacement before invoking the registry operation, which calls it
+    #        synchronously. The case restores the original command in finally.
     proc ::ollama_registry::http_get {path args} {
         set ::registryTestPath $path
         return {{"schemaVersion":2,"layers":[]}}
@@ -114,10 +242,42 @@ test registry-2.4 {manifest requests preserve owner namespace} -body {
     }
 } -result {/v2/owner/model/manifests/stable 1}
 
+# Return five synthetic bytes for a declared six and assert mismatch and removal of the new
+# file.
 test registry-2.5 {new blob with wrong declared size is removed} -body {
     set bytes fresh
     set digest [::sha2::sha256 $bytes]
     rename ::ollama_registry::http_download_file ::ollama_registry::http_download_original
+    ##########
+    # ::ollama_registry::http_download_file
+    #
+    # Description:
+    #    Write a synthetic transfer payload and report its size and digest.
+    #
+    # Syntax:
+    #    ::ollama_registry::http_download_file path destination ?arg ...?
+    #
+    # Arguments:
+    #    path - Registry path, ignored.
+    #    destination - Output filename.
+    #    args - Additional words, ignored.
+    #
+    # Returns:
+    #    List containing 5 and the hexadecimal SHA-256 of fresh.
+    #
+    # Errors:
+    #    Channel or digest errors propagate.
+    #
+    # Side effects:
+    #    Overwrites the destination in binary mode and closes it on normal completion. Performs no
+    #        network I/O and calls no progress prefix.
+    #
+    # Dependencies:
+    #    Tcllib ::sha2::sha256 and a writable fixture path.
+    #
+    # Execution cycle:
+    #    The case installs the replacement before invoking the registry operation, which calls it
+    #        synchronously. The case restores the original command in finally.
     proc ::ollama_registry::http_download_file {path destination args} {
         set f [open $destination wb]
         puts -nonewline $f fresh
@@ -126,13 +286,16 @@ test registry-2.5 {new blob with wrong declared size is removed} -body {
     }
     try {
         set status [catch {::ollama_registry::download_blob owner/model "sha256:$digest" 6} message]
-        list $status [string match {*size mismatch*} $message] [file exists [file join $store blobs "sha256-$digest"]]
+        list $status [string match {*size mismatch*} $message] \
+            [file exists [file join $store blobs "sha256-$digest"]]
     } finally {
         rename ::ollama_registry::http_download_file {}
         rename ::ollama_registry::http_download_original ::ollama_registry::http_download_file
     }
 } -result {1 1 0}
 
+# --- Retire the fixture and report the result
+# Capture the failure count before cleanupTests resets the Tcltest counters.
 file delete -force $store
 set failed $::tcltest::numTests(Failed)
 ::tcltest::cleanupTests

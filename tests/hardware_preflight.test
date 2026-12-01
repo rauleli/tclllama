@@ -1,13 +1,64 @@
 #!/usr/bin/env tclsh
-# hardware_preflight.test -- Verify that untrusted engine builds are not loaded.
-# Usage: tclsh tests/hardware_preflight.test ?unused-package-directory?
-# Requires Tcl 8.6, tcltest, Git, a C compiler and the pinned llama.cpp checkout.
+# ========================================================================
+# hardware_preflight.test -- CPU provenance preflight
+# Project: Tcl-Llama
+# Module: Laboratory regression tests
+# License: MIT (repository LICENSE).
+#
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Check that missing or unreadable verbose logs stop the CPU baseline validator before
+#    package build or load.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest suite. Prints Tcltest results.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest 2. Git, GNU timeout, cc, x86_64, and a clean pinned llama.cpp sibling
+#    checkout gate both tests. Tcllib json is used on the unreadable-log path when available.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Creates a scratch engine with a synthetic CMake cache and empty compilation database, then
+#    reads each child summary.tsv.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    Clears CLI arguments. Selects cpu-baseline with separate output locations. The real helper
+#    is guarded by CPUID.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh tests/hardware_preflight.test from a disposable working directory.
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    P1 creates the fixture and sets pinnedEngine. P2 starts two validator children and checks
+#    exit status and report rows. P3 removes the scratch directory and reports results.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    The test inspects the host and uses the baseline XCR0 probe, but omits engine linking,
+#    model loading and any ISA-specific workload.
+#
+# ========================================================================
 
 set argv {}
 set argc 0
 package require tcltest 2
 namespace import ::tcltest::test
 set repo [file normalize [file join [file dirname [info script]] ..]]
+# --- P1. Prepare the engine fixture and pinned-source constraint
 set root [::tcltest::makeDirectory hardware-preflight]
 set engine [file normalize [file join $root engine]]
 file mkdir $engine
@@ -29,25 +80,57 @@ foreach key {BUILD_SHARED_LIBS GGML_NATIVE GGML_BACKEND_DL GGML_CPU_ALL_VARIANTS
 close $cache
 set f [open [file join $engine compile_commands.json] w]; puts $f {[]}; close $f
 
-# Invoke the actual CLI and return exit code, whether a package was created,
-# and whether the report contains the expected status.
+##########
+# ::preflight
+#
+# Description:
+#    Invoke the CPU baseline validator against the synthetic engine and read report evidence.
+#
+# Syntax:
+#    ::preflight name extra expected
+#
+# Arguments:
+#    name - Case subdirectory.
+#    extra - CLI words appended to the invocation.
+#    expected - Required literal substring in summary.tsv.
+#
+# Returns:
+#    List of child exit status, package directory existence and expected substring presence.
+#
+# Errors:
+#    TCL_ERROR if the child did not fail with CHILDSTATUS or if file I/O fails.
+#
+# Side effects:
+#    Runs the child using suite globals root, engine and repo. Reads and closes the report on normal
+#        completion.
+#
+# Dependencies:
+#    Validator CLI and the pinnedEngine fixture.
 proc preflight {name extra expected} {
     global root engine repo
     set out [file normalize [file join $root $name]]
     set script [file join $repo scripts lab validate_hardware.tcl]
-    set result [catch {exec [info nameofexecutable] $script -profile cpu-baseline -llama-build $engine -output $out {*}$extra 2>@1} message options]
-    if {!$result || [lindex [dict get $options -errorcode] 0] ne "CHILDSTATUS"} {error "unexpected process result: $message"}
+    set result \
+        [catch {exec [info nameofexecutable] $script -profile cpu-baseline -llama-build $engine -output $out {*}$extra 2>@1} message options]
+    if {!$result || [lindex [dict get $options -errorcode] 0] ne "CHILDSTATUS"} {
+        error "unexpected process result: $message"
+    }
     set code [lindex [dict get $options -errorcode] 2]
     set f [open [file join $out summary.tsv] r]; set report [read $f]; close $f
     return [list $code [file exists [file join $out package]] [expr {[string first $expected $report] >= 0}]]
 }
 
+# --- P2. Run missing and invalid log preflight cases
+# Assert exit 1, no package and a not_run provenance row without -build-log.
 test no-log {missing log stops before build or load} -constraints pinnedEngine -body {
     preflight no-log {} "profile_config\tcpu-baseline\tnot_run"
 } -result {1 0 1}
+# Assert exit 1, no package and a fail provenance row with a nonexistent log.
 test bad-log {invalid log stops before build or load} -constraints pinnedEngine -body {
-    preflight bad-log [list -build-log [file join $root nonexistent.log]] "profile_config\tcpu-baseline\tfail"
+    preflight bad-log [list -build-log [file join $root nonexistent.log]] \
+        "profile_config\tcpu-baseline\tfail"
 } -result {1 0 1}
 
+# --- P3. Remove the fixture and report results
 ::tcltest::removeDirectory hardware-preflight
 ::tcltest::cleanupTests

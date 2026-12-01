@@ -1,28 +1,110 @@
 #!/usr/bin/env tclsh
-# model_loading.test -- Explicit native device selection and typed load overrides.
-# Public API: init/model_load -options; devices indexes are process-local.
-# Requires Tcl 8.6, tcltest, tclllama 0.1.0 and optional TCLLLAMA_TEST_MODEL.
+# ========================================================================
+# model_loading.test -- Device selection and typed model overrides
+# Project: Tcl-Llama
+# Module: Binding regression tests
+# License: MIT (repository LICENSE).
+#
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Check load-option validation, explicit CPU selection and observable effects of native model
+#    metadata overrides.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest suite. Prints case and summary results.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest 2 and a host-compatible tclllama 0.1.0 build.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Reads the optional local model. A nonexistent path separates argument errors from native
+#    file-load errors.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    The first argument selects the package directory (default build/local, relative to the
+#    working directory). The model constraint checks for TCLLLAMA_TEST_MODEL presence only. The
+#    cpu constraint requires the first CPU device’s process-local index to be nonnegative.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh tests/model_loading.test ?package-directory?
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    P1 resolves the package, consumes command-line arguments and loads Tcltest and the binding.
+#    P2 runs constrained and unconditional cases. P3 reports the results. Finishes with
+#    cleanupTests; the Tcltest Failed count is the suite outcome.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Run in a dedicated Tcl interpreter; the suite changes auto_path, clears argv and argc and
+#    imports the test command. CPU-only device selection does not establish placement on
+#    accelerators. The tests check selected effects rather than every key override.
+#
+# ========================================================================
+
+# --- P1. Resolve test inputs and load the package
 set packageDir [file normalize [expr {$argc ? [lindex $argv 0] : "build/local"}]]
 set argv {}; set argc 0
 package require tcltest 2
 namespace import ::tcltest::test
 lappend auto_path $packageDir
 package require tclllama 0.1.0
+# The model constraint checks presence only. The caller supplies a readable model.
 ::tcltest::testConstraint model [info exists ::env(TCLLLAMA_TEST_MODEL)]
+# Record the first registered CPU device index for process-local selection.
 set cpuIndex -1
 foreach device [llama::devices] {
     if {[dict get $device type] eq "cpu"} {set cpuIndex [dict get $device index]; break}
 }
 ::tcltest::testConstraint cpu [expr {$cpuIndex >= 0}]
 
-# Invalid options must fail during parsing, before trying to open this path.
-# Argument options is a model-options list. Returns true when validation rejects
-# it; native file-open failure alone is not counted as validation success.
+##########
+# ::loadingRejected
+#
+# Description:
+#    Classify a rejected option set using a nonexistent model path.
+#
+# Syntax:
+#    ::loadingRejected options
+#
+# Arguments:
+#    options - Candidate option list for llama::model_load.
+#
+# Returns:
+#    1 if the call raises a Tcl error other than Failed to load model, otherwise 0.
+#
+# Errors:
+#    The binding error is caught.
+#
+# Side effects:
+#    Attempts initialization with a sentinel path.
+#
+# Dependencies:
+#    llama::model_load.
+#
+# Preconditions:
+#    The sentinel /nonexistent-model.gguf must remain absent.
 proc loadingRejected {options} {
     set code [catch {llama::model_load /nonexistent-model.gguf -options $options} message]
     expr {$code && $message ne "Failed to load model"}
 }
 
+# --- P2. Run the case declarations
+# Require early rejection for invalid device indices, split inputs, enum values, override
+# lengths, types, int64 overflow and embedded NUL.
 test model-loading-1.1 {Array and scalar validation before native load} -constraints cpu -body {
     set rejected {}
     foreach options [list \
@@ -52,9 +134,15 @@ test model-loading-1.1 {Array and scalar validation before native load} -constra
     expr {[lsearch -exact $rejected 0] < 0}
 } -result 1
 
+# Read the architecture, supply typed overrides and one CPU device, verify overridden training
+# length and untouched sibling position, and reject premature model free.
 test model-loading-1.2 {Typed overrides alter native context length; shared contexts remain usable} -constraints {model cpu} -body {
     set probe [llama::model_load $::env(TCLLLAMA_TEST_MODEL)]
-    try {set arch [llama::model_meta $probe get general.architecture]} finally {llama::model_free $probe}
+    try {
+        set arch [llama::model_meta $probe get general.architecture]
+    } finally {
+        llama::model_free $probe
+    }
     set overrides [list [list ${arch}.context_length int 2048] \
         [list ${arch}.rope.freq_base float 10000.0] \
         [list tokenizer.ggml.add_bos_token bool true] \
@@ -71,11 +159,15 @@ test model-loading-1.2 {Typed overrides alter native context length; shared cont
         list [dict get [llama::info $a] model n_ctx_train] [llama::get_context $b] \
             [catch {llama::model_free $m}]
     } finally {
-        foreach h $contexts {llama::context_free $h}
+        foreach h $contexts {
+            llama::context_free $h
+        }
         llama::model_free $m
     }
 } -result {2048 0 1}
 
+# Verify two legacy init/free cycles with empty device and metadata override arrays and
+# subsequent decoding.
 test model-loading-1.3 {Empty selected-device array and overrides work with legacy init repeatedly} -constraints model -body {
     set results {}
     foreach n {1 2} {
@@ -85,10 +177,14 @@ test model-loading-1.3 {Empty selected-device array and overrides work with lega
         try {
             llama::generate $h hello -max_tokens 1
             lappend results [expr {[llama::get_context $h] > 0}]
-        } finally {llama::free $h}
+        } finally {
+            llama::free $h
+        }
     }
     set results
 } -result {1 1}
+# Accept zero split weights and representable int64 boundaries, then check that valid options
+# preserve the native missing-file diagnostic.
 test model-loading-1.4 {Zero tensor weights delegate fallback; int64 boundaries remain representable} -constraints {model cpu} -body {
     set m [llama::model_load $::env(TCLLLAMA_TEST_MODEL) -options [list \
         devices [list $cpuIndex] tensor_split {0} split_mode 1 n_gpu_layers 0 \
@@ -96,7 +192,10 @@ test model-loading-1.4 {Zero tensor weights delegate fallback; int64 boundaries 
     llama::model_free $m
     set failed [catch {llama::model_load /nonexistent-model.gguf -options \
         [list devices [list $cpuIndex] tensor_split {1} kv_overrides {{unused.key str value}}]} message]
-    if {!$failed || $message ne "Failed to load model"} {error "native file-load failure was not propagated"}
+    if {!$failed || $message ne "Failed to load model"} {
+        error "native file-load failure was not propagated"
+    }
     return ok
 } -result ok
+# --- P3. Write Tcltest results
 ::tcltest::cleanupTests

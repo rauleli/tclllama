@@ -1,10 +1,61 @@
 #!/usr/bin/env tclsh
-# snapshot_multisequence.test -- Whole-handle snapshots for shared contexts.
-# Usage: TCLLLAMA_TEST_MODEL=/path/model.gguf tclsh tests/snapshot_multisequence.test build/local
-# Requires Tcl 8.6, tcltest, tclllama and a llama.cpp-compatible decoder GGUF.
-# Tests exercise logical sequence state and native in-memory restoration; they
-# make no claim about disk portability or physical KV sharing.
+# ========================================================================
+# snapshot_multisequence.test -- Whole-handle binding snapshots across sequences
+# Project: Tcl-Llama
+# Module: Binding regression tests
+# License: MIT (repository LICENSE).
+#
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Verify saved registries, positions, independent samplers, terminal flags and pending-fork
+#    rollback.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest suite. Prints case diagnostics and summary.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest 2 and a host-compatible tclllama 0.1.0 build.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Reads the selected GGUF and creates contexts and inference state in memory.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    The first argument selects the package directory (default build/local). TCLLLAMA_TEST_MODEL
+#    selects the fixture. Use a causal multisequence decoder with compatible native layout and
+#    cloneable samplers. Two tokenized copies of snapshot branch must fit n_batch=24.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh tests/snapshot_multisequence.test ?package-directory?
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    P1 consumes the package argument and loads Tcltest and the binding. P2 runs the fixture
+#    cases and any unconditional validation. P3 reports results. The script exits 1 if Tcltest
+#    counted failures, otherwise 0.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Run in a dedicated interpreter. The suite changes auto_path, clears argv and argc, and
+#    imports ::tcltest::test. Snapshots are private to one handle and can recover binding state
+#    such as sampler continuation and the sequence registry. The suite checks fixed trajectories
+#    and metadata, without inspecting physical KV sharing or file portability.
+#
+# ========================================================================
 
+# --- P1. Select the package and initialize Tcltest
 set packageDir [file normalize [expr {$argc ? [lindex $argv 0] : "build/local"}]]
 set argv {}
 set argc 0
@@ -12,6 +63,7 @@ package require tcltest 2
 namespace import ::tcltest::test
 lappend auto_path $packageDir
 package require tclllama 0.1.0
+# Model cases run only when the selected fixture is an existing file.
 ::tcltest::testConstraint model [expr {[info exists ::env(TCLLLAMA_TEST_MODEL)] &&
     [file isfile $::env(TCLLLAMA_TEST_MODEL)]}]
 
@@ -19,7 +71,33 @@ package require tclllama 0.1.0
 # Test support: model handles with a small shared context and explicit batches.
 # ----------------------------------------------------------------------------
 
-# Create a prefill-only handle; callers choose whether sampling is enabled.
+##########
+# ::snapshotMultiHandle
+#
+# Description:
+#    Create a live context for this suite.
+#
+# Syntax:
+#    ::snapshotMultiHandle sampling
+#
+# Arguments:
+#    sampling - Tcl boolean. True enables independent sampling; false leaves prefill-only mode.
+#
+# Returns:
+#    The live handle. The caller owns it and frees it with llama::free.
+#
+# Errors:
+#    Environment, option, model and native context errors propagate.
+#
+# Side effects:
+#    Loads the decoder and creates a 512-token context. Requests three sequences, n_batch 24,
+#        n_ubatch 4 and two threads.
+#
+# Dependencies:
+#    llama::init.
+#
+# Preconditions:
+#    TCLLLAMA_TEST_MODEL supplies the compatible local decoder.
 proc snapshotMultiHandle {sampling} {
     set options [list n_seq_max 3 n_batch 24 n_ubatch 4 n_threads 2 n_threads_batch 2]
     if {$sampling} {
@@ -28,7 +106,34 @@ proc snapshotMultiHandle {sampling} {
     return [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 -options $options]
 }
 
-# Register sequence 1 and prefill sequence 0 and 1 with a common prompt.
+##########
+# ::snapshotMultiPrefill
+#
+# Description:
+#    Register sequence one and prefill both branches with the same prompt.
+#
+# Syntax:
+#    ::snapshotMultiPrefill handle
+#
+# Arguments:
+#    handle - Empty context containing the default sequence zero.
+#
+# Returns:
+#    The token count for one copy of the prompt.
+#
+# Errors:
+#    Registration, tokenization and prefill errors propagate. An error after registration can leave
+#        fixture state changed.
+#
+# Side effects:
+#    Registers sequence one and submits tokens for snapshot branch. One batch_prefill call submits
+#        both lists. The caller still owns the handle.
+#
+# Dependencies:
+#    llama::sequence, llama::tokenize and llama::batch_prefill.
+#
+# Preconditions:
+#    Both copies of the prompt must fit the combined n_batch limit of 24.
 proc snapshotMultiPrefill {handle} {
     llama::sequence $handle create 1
     set tokens [llama::tokenize $handle {snapshot branch}]
@@ -36,6 +141,9 @@ proc snapshotMultiPrefill {handle} {
     return [llength $tokens]
 }
 
+# --- P2. Execute the case declarations
+# Save and restore prefill-only state after registry edits. Check both positions, removal of a
+# later ID and continuation from the restored position.
 test snapshot-multisequence-1.1 {Prefill-only restore recovers positions and sequence registry} \
         -constraints model -body {
     set h [snapshotMultiHandle 0]
@@ -62,6 +170,8 @@ test snapshot-multisequence-1.1 {Prefill-only restore recovers positions and seq
     }
 } -result {1 1 1 1 1}
 
+# Save independent sampling and grammar progress, advance the active state, then compare
+# restored info and per-branch token IDs.
 test snapshot-multisequence-1.2 {Independent samplers and grammar progress continue reproducibly} \
         -constraints model -body {
     set h [snapshotMultiHandle 1]
@@ -99,6 +209,8 @@ test snapshot-multisequence-1.2 {Independent samplers and grammar progress conti
     }
 } -result {1 1 1 1 1 1 1}
 
+# Save one finished and one active branch, restore, and require already_finished and the same
+# peer token as the reference.
 test snapshot-multisequence-1.3 {Terminal state survives restore while another sequence continues} \
         -constraints model -body {
     set h [snapshotMultiHandle 1]
@@ -126,6 +238,8 @@ test snapshot-multisequence-1.3 {Terminal state survives restore while another s
     }
 } -result {1 1 1 already_finished 1}
 
+# Reject saving a pending fork, restore an earlier registry, then materialize a copy and check
+# that a new snapshot can be saved.
 test snapshot-multisequence-1.4 {Restore replaces sequence changes and rolls back a pending fork} \
         -constraints model -body {
     set h [snapshotMultiHandle 0]
@@ -158,6 +272,8 @@ test snapshot-multisequence-1.4 {Restore replaces sequence changes and rolls bac
     }
 } -result {1 1 1 1 1 1 1}
 
+# Clear and restore twice. Require sequence one to be empty after clear and to recover its
+# saved position on both restores.
 test snapshot-multisequence-1.5 {Repeated restore and clear_cache preserve the saved whole-handle state} \
         -constraints model -body {
     set h [snapshotMultiHandle 0]
@@ -177,6 +293,7 @@ test snapshot-multisequence-1.5 {Repeated restore and clear_cache preserve the s
     }
 } -result {0 1 1}
 
+# Check legacy save and restore recover the tracked position.
 test snapshot-multisequence-1.6 {Legacy handles retain snapshot restore behavior} -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 -options {n_threads 2 n_threads_batch 2}]
     try {
@@ -191,6 +308,7 @@ test snapshot-multisequence-1.6 {Legacy handles retain snapshot restore behavior
     }
 } -result 1
 
+# Check that a missing snapshot error preserves the active sequence info.
 test snapshot-multisequence-1.7 {Missing snapshot errors preserve the active sequence state} -constraints model -body {
     set h [snapshotMultiHandle 0]
     try {
@@ -206,6 +324,7 @@ test snapshot-multisequence-1.7 {Missing snapshot errors preserve the active seq
     }
 } -result {1 {No snapshot saved for handle} 1 1}
 
+# --- P3. Report outcomes and exit with the captured failure status
 set failed $::tcltest::numTests(Failed)
 ::tcltest::cleanupTests
 exit [expr {$failed > 0}]

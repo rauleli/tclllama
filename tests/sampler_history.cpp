@@ -1,45 +1,124 @@
-/* sampler_history.cpp -- Characterize native llama.cpp penalty history.
- * Build against the same static PIC archives as Makefile.local.
- * This isolated test uses synthetic logits and does not load a model.
+/**
+ * ========================================================================
+ * @file sampler_history.cpp
+ * @brief Measure penalty history, reset, and clone isolation.
+ * Project: Tcl-Llama
+ * Module: Native binding tests
+ * License: MIT (see LICENSE).
+ *
+ * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+ * @par Public API:
+ * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+ *     Standalone test executable.
+ *
+ * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+ * @par Dependencies:
+ * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+ *     llama.cpp static PIC archives and the C++ standard library.
+ *
+ * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+ * @par Usage:
+ * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+ *     Run make -f Makefile.local sampler-history-test.
+ *
+ * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+ * @par Lifecycle:
+ * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+ *     Create the active, cloned, fresh and peer samplers, then free all four
+ *     after measurement. A partial setup failure exits before freeing acquired samplers.
+ *
+ * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+ * @par Restrictions:
+ * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+ *     Uses synthetic logits and serial calls. No Tcl interpreter or model is loaded.
+ *
+ * ========================================================================
  */
 #include "llama.h"
 #include <cmath>
 #include <cstdio>
 
-static float score(llama_sampler * sampler) {
+// ---------- Fixture helpers ----------
+
+/**
+ * @brief Apply the penalty sampler to token 7 and a comparison candidate.
+ * @param[in,out] sampler Borrowed live penalty sampler.
+ * @return The resulting logit for token 7, whose initial logit is 2.0.
+ * @par Side effects
+ * The engine updates stack-backed candidates in place. This helper does not accept tokens.
+ */
+static float score(llama_sampler *sampler) {
     llama_token_data candidates[] = {{7, 2.0f, 0.0f}, {8, 1.5f, 0.0f}};
     llama_token_data_array array = {candidates, 2, -1, false};
     llama_sampler_apply(sampler, &array);
     return candidates[0].logit;
 }
 
-static float score_token(llama_sampler * sampler, llama_token token) {
+/**
+ * @brief Apply the penalty sampler to one synthetic token.
+ * @param[in,out] sampler Borrowed live penalty sampler.
+ * @param[in] token Candidate token ID for the supplied sampler.
+ * @return The token's resulting logit, initially 2.0.
+ * @par Side effects
+ * The engine updates the stack-backed candidate. This helper does not accept tokens.
+ */
+static float score_token(llama_sampler *sampler, llama_token token) {
     llama_token_data candidate = {token, 2.0f, 0.0f};
     llama_token_data_array array = {&candidate, 1, -1, false};
     llama_sampler_apply(sampler, &array);
     return candidate.logit;
 }
 
+// ---------- Directed scenarios ----------
+
+/**
+ * @brief Measure penalty history, reset, and clone isolation.
+ * @retval 0 All seven measured logits match their expectations within 0.001.
+ * @retval 1 Active sampler creation failed or a logit comparison failed.
+ * @retval 2 At least one clone or the fresh sampler could not be created.
+ * @note Native exceptions are not converted to status codes.
+ * @par Ownership
+ * The test owns four independent samplers and releases them on the measurement path.
+ * @par Side effects
+ * Mutates the active and cloned histories and writes the measured logits to stdout.
+ *
+ * @par Processing flow
+ * P1. Accept token 7 in the active sampler and construct the peers.
+ * P2. Compare inherited history with a freshly constructed sampler.
+ * P3. Accept token 8 in the clone and check isolation.
+ * P4. Check reset, print the scores and release samplers.
+ */
 int main() {
-    llama_sampler * active = llama_sampler_init_penalties(16, 8, 2.0f, 0.0f, 0.0f);
-    if (!active) return 1;
+    // --- P1. Accept token 7 in the active sampler and construct the peers
+    llama_sampler *active = llama_sampler_init_penalties(16, 8, 2.0f, 0.0f, 0.0f);
+    if (!active)
+        return 1;
     llama_sampler_accept(active, 7);
-    llama_sampler * cloned = llama_sampler_clone(active);
-    llama_sampler * fresh = llama_sampler_init_penalties(16, 8, 2.0f, 0.0f, 0.0f);
-    llama_sampler * peer = cloned ? llama_sampler_clone(cloned) : nullptr;
-    if (!cloned || !fresh || !peer) return 2;
+    llama_sampler *cloned = llama_sampler_clone(active);
+    llama_sampler *fresh = llama_sampler_init_penalties(16, 8, 2.0f, 0.0f, 0.0f);
+    llama_sampler *peer = cloned ? llama_sampler_clone(cloned) : nullptr;
+    if (!cloned || !fresh || !peer)
+        return 2;
+    // --- P2. Compare inherited history with a freshly constructed sampler
     float before = score(active);
     float copied = score(cloned);
     float rebuilt = score(fresh);
+    // --- P3. Accept token 8 in the clone and check isolation
     llama_sampler_accept(cloned, 8);
     float active_after_clone_change = score_token(active, 8);
     float clone_after_change = score_token(cloned, 8);
     float peer_after_clone_change = score_token(peer, 8);
+    // --- P4. Check reset, print the scores and release samplers
     llama_sampler_reset(active);
     float cleared = score(active);
     std::printf("accepted=%.1f cloned=%.1f rebuilt=%.1f reset=%.1f clone_isolated=%.1f/%.1f/%.1f\n",
-                before, copied, rebuilt, cleared, active_after_clone_change,
-                clone_after_change, peer_after_clone_change);
+        before,
+        copied,
+        rebuilt,
+        cleared,
+        active_after_clone_change,
+        clone_after_change,
+        peer_after_clone_change);
     llama_sampler_free(active);
     llama_sampler_free(cloned);
     llama_sampler_free(fresh);

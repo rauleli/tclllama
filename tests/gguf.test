@@ -1,13 +1,61 @@
 #!/usr/bin/env tclsh
-# -----------------------------------------------------------------------------
-# gguf.test -- Typed, read-only inspection through the public gguf.h API.
+# ========================================================================
+# gguf.test -- Typed read-only GGUF metadata inspection
+# Project: Tcl-Llama
+# Module: Binding regression tests
+# License: MIT (repository LICENSE).
 #
-# Purpose: validate scalar and bounded array reads without loading weights.
-# Public API: llama::gguf_open, llama::gguf, and llama::gguf_close.
-# Requirements: Tcl 8.6, tcltest, tclllama, gguf-fixture; optional local GGUF.
-# Usage: make -f Makefile.local gguf-fixture && tclsh tests/gguf.test build/local
-# -----------------------------------------------------------------------------
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Check scalar and array representations, bounded queries, handle ownership and invalid input
+#    without loading model weights.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest suite. Prints case diagnostics and summary.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest 2 and a host-compatible tclllama 0.1.0 build.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Creates PID-suffixed valid and truncated fixtures in packageDir. Reads those files and
+#    optionally a local model. Removes the generated paths on normal completion.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    The first argument selects the package directory (default build/local). The package
+#    directory must be writable and include the built gguf-fixture executable. model requires an
+#    existing TCLLLAMA_TEST_MODEL file for the additional architecture and token-array case.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh tests/gguf.test ?package-directory?
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    P1 selects and loads the package and prepares the suite. P2 runs fixture-dependent and
+#    unconditional cases. P3 reports outcomes. The script exits 1 if Tcltest counted failures,
+#    otherwise 0.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Run in a dedicated interpreter. The suite clears argv and argc and imports ::tcltest::test.
+#    The generator creates a metadata-only fixture, while a short invalid header exercises
+#    rejection. The optional model case checks metadata only.
+#
+# ========================================================================
 
+# --- P1. Select the package and initialize Tcltest
 set packageDir [file normalize [expr {$argc ? [lindex $argv 0] : "build/local"}]]
 set argv {}
 set argc 0
@@ -16,6 +64,7 @@ namespace import ::tcltest::test
 lappend auto_path $packageDir
 package require tclllama 0.1.0
 
+# Generate two PID-scoped files. The main handle stays open across metadata cases.
 set fixturePath [file join $packageDir "gguf-fixture-[pid].gguf"]
 set malformedPath [file join $packageDir "gguf-truncated-[pid].gguf"]
 exec [file join $packageDir gguf-fixture] $fixturePath
@@ -24,10 +73,14 @@ puts -nonewline $malformed "GGUF\x03"
 close $malformed
 set gguf [llama::gguf_open $fixturePath]
 
+# Only the final case requires a caller-provided model file.
 ::tcltest::testConstraint model [expr {[info exists ::env(TCLLLAMA_TEST_MODEL)] &&
     [file isfile $::env(TCLLLAMA_TEST_MODEL)]}]
 
 # Scalar readers preserve GGUF type names and Tcl-compatible exact values.
+# --- P2. Execute the case declarations
+# Check exact scalar type names and values including uint64 maximum, UTF-8 and float64
+# tolerance.
 test gguf-1.1 {Scalar types include signed, unsigned, float, boolean and string} -body {
     set cases {
         test.scalar.u8 {uint8 255}
@@ -53,6 +106,7 @@ test gguf-1.1 {Scalar types include signed, unsigned, float, boolean and string}
 } -result {{{uint8 255} {int8 -128} {uint16 65535} {int16 -32768} {uint32 4294967295} {int32 -2147483648} {float32 1.25} {bool 1} {string {GGUF café}} {int64 -9223372036854775808}} uint64 18446744073709551615 float64 1}
 
 # Array readers return total count and a copied bounded slice of typed values.
+# Check typed numeric and boolean arrays, element counts and copied Tcl values.
 test gguf-1.2 {Numeric and boolean arrays preserve their element types} -body {
     set keys {u8 i8 u16 i16 u32 i32 f32 bool u64 i64 f64}
     set types {uint8 int8 uint16 int16 uint32 int32 float32 bool uint64 int64 float64}
@@ -73,6 +127,7 @@ test gguf-1.2 {Numeric and boolean arrays preserve their element types} -body {
     list $result [dict get [llama::gguf $::gguf get test.array.bool] values]
 } -result {{1 1 1 1 1 1 1 1 1 1 1} {0 1 0}}
 
+# Check string array metadata and an empty typed array.
 test gguf-1.3 {String arrays and empty arrays are represented safely} -body {
     set strings [llama::gguf $::gguf get test.array.string]
     set empty [llama::gguf $::gguf get test.array.empty]
@@ -80,6 +135,7 @@ test gguf-1.3 {String arrays and empty arrays are represented safely} -body {
         [dict get $empty element_type] [dict get $empty count] [dict get $empty values]
 } -result {string {uno dos tres} int16 0 {}}
 
+# Check a bounded uint64 slice, total count and offset, plus key enumeration length.
 test gguf-1.4 {Array ranges are bounded and report the requested offset} -body {
     set slice [llama::gguf $::gguf get test.array.u64 -offset 1 -limit 1]
     set keys [llama::gguf $::gguf keys -offset 1 -limit 2]
@@ -87,6 +143,7 @@ test gguf-1.4 {Array ranges are bounded and report the requested offset} -body {
         [dict get $slice values] [llength $keys]
 } -result {2 1 18446744073709551615 2}
 
+# Check GGUF version, reported key count, positive alignment and the fixture zero tensor count.
 test gguf-1.5 {Info and key enumeration report native counts} -body {
     set info [llama::gguf $::gguf info]
     set keys [llama::gguf $::gguf keys]
@@ -94,6 +151,8 @@ test gguf-1.5 {Info and key enumeration report native counts} -body {
         [expr {[dict get $info alignment] > 0}] [dict get $info tensor_count]
 } -result {3 1 1 0}
 
+# Reject missing keys, scalar ranges, invalid bounds and switches, and NUL in key or path.
+# Verify the zero-limit slice is empty.
 test gguf-1.6 {Missing keys, scalar ranges and invalid arguments return Tcl errors} -body {
     set nulKey "test.scalar.u8\x00suffix"
     catch {llama::gguf $::gguf get $nulKey} nulMessage
@@ -109,11 +168,13 @@ test gguf-1.6 {Missing keys, scalar ranges and invalid arguments return Tcl erro
         [dict get $zeroLimit values]
 } -result {1 1 1 1 1 1 1 {GGUF keys cannot contain NUL} 1 {}}
 
+# Reject a missing file and the deliberately truncated GGUF prefix.
 test gguf-1.7 {Invalid and truncated files are rejected} -body {
     list [catch {llama::gguf_open [file join $::packageDir missing.gguf]}] \
         [catch {llama::gguf_open $::malformedPath}]
 } -result {1 1}
 
+# Read through a renamed handle, close it and reject later queries or repeated close.
 test gguf-1.8 {Closing and renaming handles do not leave usable stale pointers} -body {
     set second [llama::gguf_open $::fixturePath]
     set read [dict get [llama::gguf $second get test.scalar.u8] value]
@@ -124,6 +185,8 @@ test gguf-1.8 {Closing and renaming handles do not leave usable stale pointers} 
         [catch {llama::gguf_close ::renamedGguf}]
 } -result {255 255 1 1}
 
+# Reject the parent handle in a child interpreter, open an independent handle there and delete
+# the child.
 test gguf-1.9 {Handles are interpreter-local and interpreter teardown releases them} -body {
     set child [interp create]
     interp eval $child [list lappend auto_path $::packageDir]
@@ -135,6 +198,8 @@ test gguf-1.9 {Handles are interpreter-local and interpreter teardown releases t
     list $foreign $message [expr {$childCount > 0}] [interp exists $child]
 } -result {1 {Invalid GGUF handle} 1 0}
 
+# Read architecture and the first three tokenizer strings from the caller-selected GGUF without
+# an inference context.
 test gguf-1.10 {Real GGUF metadata reads do not require an inference context} \
     -constraints model -body {
         set real [llama::gguf_open $::env(TCLLLAMA_TEST_MODEL)]
@@ -150,6 +215,8 @@ test gguf-1.10 {Real GGUF metadata reads do not require an inference context} \
         }
     } -result {1 1 string 3}
 
+# Close the suite-owned metadata handle before deleting both generated files.
+# --- P3. Release suite resources and report outcomes
 llama::gguf_close $gguf
 file delete -force $fixturePath $malformedPath
 set failed $::tcltest::numTests(Failed)

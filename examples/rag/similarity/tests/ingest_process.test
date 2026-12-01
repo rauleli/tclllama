@@ -1,13 +1,73 @@
-# ingest_process.test -- Hard interruption and resume in separate Tcl processes.
-# Usage: tclsh ingest_process.test sqlite database_path
-#    or: tclsh ingest_process.test mysql socket empty_database user
-# MySQL must be an isolated TCP-disabled server and database dedicated to tests.
+# ========================================================================
+# ingest_process.test
+# Project: Tcl-Llama
+# Module: RAG ingestion process recovery tests
+#
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Check that a hard child-process exit leaves a durable checkpoint and that a new Tcl process
+#    can resume. The intermediate search is checked only for a Tcl error code.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Tcltest suite invoked as a script.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest, sha256, an executable Tcl interpreter and the ingestion library. SQLite
+#    requires sqlite3. MySQL requires tdbc::mysql and an isolated InnoDB database.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Writes a Tcl fixture into a fresh temporary directory. SQLite creates and retains the
+#    database at the supplied path. MySQL initializes and retains its dedicated test tables.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    Select either sqlite with a new database path outside the source tree or mysql with a
+#    socket, empty database and account. The MySQL server must disable TCP and report the
+#    selected socket.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh ingest_process.test sqlite database_path
+#    tclsh ingest_process.test mysql socket empty_database user
+#    Tcltest reports one case and exits 1 on assertion failure.
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    Verify the destination contract, write and close the generated script, and run interrupt,
+#    check and resume as synchronous child processes. After Tcltest returns from the case,
+#    attempt to delete the generated script and its directory. Setup failures before that
+#    point can bypass deletion. A deletion error propagates before the summary. The caller
+#    owns database disposal.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    The child generates 70 synthetic input pairs and deterministic f32le vectors. Use only
+#    disposable databases. A forced child exit intentionally bypasses its explicit store close.
+#    The check child does not install the SQLite similarity function. The MySQL setup does
+#    not install its UDF. The case can accept an error due to unavailable similarity support.
+# ========================================================================
+
 package require Tcl 8.6
 package require tcltest
-if {[llength $argv] < 2} {error "backend and destination required"}
+if {[llength $argv] < 2} {
+    error "backend and destination required"
+}
 set backend [lindex $argv 0]
 set destination [lrange $argv 1 end]
-if {$backend ni {sqlite mysql} || ($backend eq "sqlite" && [llength $destination] != 1) || ($backend eq "mysql" && [llength $destination] != 3)} {error "invalid arguments"}
+if {$backend ni {sqlite mysql} || ($backend eq "sqlite" && [llength $destination] != 1) || ($backend eq "mysql" && [llength $destination] != 3)} {
+    error "invalid arguments"
+}
 set argv {}
 set lib [file normalize [file join [file dirname [info script]] .. .. lib]]
 if {$backend eq "mysql"} {
@@ -15,13 +75,42 @@ if {$backend eq "mysql"} {
     ::rag::mysql::open {*}$destination
     set network [::rag::mysql::run {SHOW VARIABLES LIKE 'skip_networking'} {}]
     set socket [::rag::mysql::run {SHOW VARIABLES LIKE 'socket'} {}]
-    if {[lindex $network 0 1] ne "ON" || [file normalize [lindex $socket 0 1]] ne [file normalize [lindex $destination 0]]} {error "isolated socket-only server required"}
+    if {[lindex $network 0 1] ne "ON" || [file normalize [lindex $socket 0 1]] ne [file normalize [lindex $destination 0]]} {
+        error "isolated socket-only server required"
+    }
     ::rag::mysql::init
     ::rag::mysql::close
 }
 set temp [file normalize [file join /tmp "rag-process-[pid]-[clock clicks]"]]
 file mkdir $temp
 set script [file join $temp child.tcl]
+
+##########
+##########
+## Namespace: ::llama
+## Description: Supply a synthetic embedding binding in each emitted child process.
+## Public API: Fixture only. The real llama::embed_batch contract is in the root API.md.
+## Internal groups: Embedding double and interruption counter.
+## State: ::llama::calls starts at zero in each child.
+## Dependencies: Tcl binary format and the child phase selected by the parent.
+## Lifecycle: The emitted script creates the namespace before calling the ingestion
+##    driver. The child process owns the namespace until exit.
+## Restrictions: One child interpreter per invocation. All results use the same vector.
+
+##########
+# ::llama::embed_batch
+#
+# Description: Supply synthetic embeddings and force the interrupt child to exit mid-ingestion.
+# Syntax: ::llama::embed_batch context texts ?word ...?
+# Arguments: context and texts are required. texts is a Tcl list. The double ignores
+#    the context value and zero or more trailing words.
+# Returns: One fixed 384-component f32le unit vector per text, in list order.
+# Errors: An invalid Tcl list of texts can raise a Tcl error.
+# Side effects: Increment ::llama::calls. In phase interrupt, call 66 exits with status 86.
+# Execution cycle: The ingestion driver invokes the double synchronously. No work is deferred.
+#
+# This is the factory-side contract. Keep the two emitted Tcl literals byte-for-byte so
+# the fixture script and the process diagnostics keep their established text.
 set f [open $script w]
 puts $f {lassign $argv lib backend phase destination}
 puts $f {source [file join $lib ${backend}_store.tcl]}
@@ -37,7 +126,8 @@ puts $f {proc ::llama::embed_batch {context texts args} {
 puts $f {if {$backend eq "sqlite"} {
     ::rag::sqlite::open [lindex $destination 0] [expr {$phase eq "interrupt"}]
 } else {::rag::mysql::open {*}$destination}}
-puts $f {set records {}; for {set i 0} {$i < 70} {incr i} {lappend records [list "record$i" "text$i"]}}
+puts $f \
+    {set records {}; for {set i 0} {$i < 70} {incr i} {lappend records [list "record$i" "text$i"]}}
 puts $f {if {$phase eq "check"} {
     set vector [binary format r* [concat {1} [lrepeat 383 0]]]
     set blocked [catch {::rag::${backend}::search c $vector 2}]
@@ -48,10 +138,18 @@ puts $f {if {$phase eq "check"} {
 }}
 puts $f {::rag::${backend}::close}
 close $f
+
+# ingest-process-1 checks abnormal exit with child status 86, then a search catch code
+# of 1 and an existing checkpoint of 64. The check child discards the search result, error
+# message and options, so the case cannot distinguish an incomplete corpus from an
+# unavailable similarity function or another search error. After re-opening the store in a
+# third process, it looks for an exact line of 70 in the combined output of successful exec.
 ::tcltest::test ingest-process-1 {hard exit blocks query and resumes} -body {
-    set rc [catch {exec [info nameofexecutable] $script $lib $backend interrupt $destination} msg opts]
+    set rc \
+        [catch {exec [info nameofexecutable] $script $lib $backend interrupt $destination} msg opts]
     set code [lindex [dict get $opts -errorcode] 2]
-    set blocked [string trim [exec [info nameofexecutable] $script $lib $backend check $destination]]
+    set blocked \
+        [string trim [exec [info nameofexecutable] $script $lib $backend check $destination]]
     set result [exec [info nameofexecutable] $script $lib $backend resume $destination 2>@1]
     set complete [expr {[regexp -line {^70$} $result] ? 70 : -1}]
     list $rc $code $blocked $complete
@@ -59,4 +157,6 @@ close $f
 file delete -force $temp
 set failed $::tcltest::numTests(Failed)
 ::tcltest::cleanupTests
-if {$failed} {exit 1}
+if {$failed} {
+    exit 1
+}

@@ -1,14 +1,63 @@
 #!/usr/bin/env tclsh
-# -----------------------------------------------------------------------------
-# native_state.test — Tcl bindings for llama.cpp native context/sequence state.
+# ========================================================================
+# native_state.test -- Native context and sequence serialization
+# Project: Tcl-Llama
+# Module: Binding regression tests
+# License: MIT (repository LICENSE).
 #
-# Purpose: exercise binary, session-file and sequence-state round trips without
-# treating them as portable conversation or sampler snapshots.
-# Public commands covered: llama::state_* and llama::state_seq_*.
-# Requirements: Tcl 8.6, tcltest, tclllama 0.1.0 and an optional local GGUF.
-# The tests are backend-neutral; model-dependent checks use TCLLLAMA_TEST_MODEL.
-# -----------------------------------------------------------------------------
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Exercise native llama.cpp byte arrays and session files, guarded restoration and
+#    continuation with a fresh sampler.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest suite. Prints case diagnostics and summary.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest 2 and a host-compatible tclllama 0.1.0 build.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Reads the selected GGUF. Creates and removes temporary native session files for file cases.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    The first argument selects the package directory (default build/local). TCLLLAMA_TEST_MODEL
+#    selects the fixture. Use a causal decoder with compatible native layout and short
+#    tokenization for the small prefill batches. Context and sequence round trips use the same
+#    model or a context built from the same model handle.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh tests/native_state.test ?package-directory?
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    P1 consumes the package argument and loads Tcltest and the binding. P2 runs the fixture
+#    cases and any unconditional validation. P3 reports results. The script exits 1 if Tcltest
+#    counted failures, otherwise 0.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Run in a dedicated interpreter. The suite changes auto_path, clears argv and argc, and
+#    imports ::tcltest::test. Serialized bytes are native data for the selected build and
+#    layout. Snapshots are separate binding-owned state. Observed byte counts and bounds do not
+#    prove model identity, interior continuity, portable file format or restored sampler
+#    history.
+#
+# ========================================================================
 
+# --- P1. Select the package and initialize Tcltest
 set packageDir [file normalize [expr {$argc ? [lindex $argv 0] : "build/local"}]]
 set argv {}
 set argc 0
@@ -17,18 +66,71 @@ namespace import ::tcltest::test
 lappend auto_path $packageDir
 package require tclllama 0.1.0
 
+# Model cases run only when the selected fixture is an existing file.
 ::tcltest::testConstraint model [expr {
     [info exists ::env(TCLLLAMA_TEST_MODEL)] &&
     [file isfile $::env(TCLLLAMA_TEST_MODEL)]
 }]
 
-# Creates a single-sequence legacy handle for testing the unchanged init/free API.
+##########
+# ::nativeStateLegacyHandle
+#
+# Description:
+#    Create a live context for this suite.
+#
+# Syntax:
+#    ::nativeStateLegacyHandle
+#
+# Arguments:
+#    None.
+#
+# Returns:
+#    The live handle. The caller owns it and frees it with llama::free.
+#
+# Errors:
+#    Environment, option, model and native context errors propagate.
+#
+# Side effects:
+#    Loads the decoder and creates a 512-token context. Uses legacy single-sequence mode and two
+#        threads.
+#
+# Dependencies:
+#    llama::init.
+#
+# Preconditions:
+#    TCLLLAMA_TEST_MODEL supplies the compatible local decoder.
 proc nativeStateLegacyHandle {} {
     return [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 \
         -options {n_threads 2 n_threads_batch 2}]
 }
 
-# Creates a new unique temporary path; llama.cpp owns session-file contents.
+##########
+# ::nativeStateTempPath
+#
+# Description:
+#    Choose a fresh path for a native session file.
+#
+# Syntax:
+#    ::nativeStateTempPath
+#
+# Arguments:
+#    None.
+#
+# Returns:
+#    Path of the temporary file after deletion.
+#
+# Errors:
+#    Creation, close or deletion errors propagate.
+#
+# Side effects:
+#    Creates a file with Tcl file tempfile, closes its channel and deletes it. The caller manages
+#        the session contents and later cleanup.
+#
+# Dependencies:
+#    Tcl filesystem commands.
+#
+# Preconditions:
+#    The runner supplies a private, writable temporary directory.
 proc nativeStateTempPath {} {
     set channel [file tempfile path]
     close $channel
@@ -36,13 +138,44 @@ proc nativeStateTempPath {} {
     return $path
 }
 
-# Callback probe verifies that native state reads obey the normal busy guard.
+##########
+# ::nativeStateBusyCallback
+#
+# Description:
+#    Probe the active-handle guard by attempting native context export.
+#
+# Syntax:
+#    ::nativeStateBusyCallback fragment
+#
+# Arguments:
+#    fragment - Delivered output fragment, ignored.
+#
+# Returns:
+#    The Tcl catch status.
+#
+# Errors:
+#    The binding result or error is caught.
+#
+# Side effects:
+#    Stores the status in nativeStateBusy. Captures the Tcl result in nativeStateBusyMessage.
+#
+# Dependencies:
+#    llama::generate and the probed binding command.
+#
+# Preconditions:
+#    The case sets nativeStateBusyHandle to the active handle before generation.
+#
+# Execution cycle:
+#    The generate call invokes this callback inline in the owning interpreter when it delivers a
+#        fragment. The active context is busy until the enclosing call unwinds.
 proc nativeStateBusyCallback {fragment} {
     set ::nativeStateBusy [catch {
         llama::state_get $::nativeStateBusyHandle
     } ::nativeStateBusyMessage]
 }
 
+# --- P2. Execute the case declarations
+# Check registration of the ten context and sequence state commands without loading a model.
 test native-state-api-1.1 {Context and sequence state commands are registered} -body {
     set names {
         state_size state_get state_set state_save_file state_load_file
@@ -56,6 +189,7 @@ test native-state-api-1.1 {Context and sequence state commands are registered} -
     set available
 } -result {1 1 1 1 1 1 1 1 1 1}
 
+# Compare native size with byte length, check equality after a hex round trip, and require NUL.
 test native-state-context-1.1 {Context state is a bytearray with exact native size} \
         -constraints model -body {
     set h [nativeStateLegacyHandle]
@@ -67,9 +201,13 @@ test native-state-context-1.1 {Context state is a bytearray with exact native si
         list [expr {[string length $bytes] == $size}] \
             [expr {[binary decode hex [binary encode hex $bytes]] eq $bytes}] \
             [expr {[string first \x00 $bytes] >= 0}]
-    } finally {llama::free $h}
+    } finally {
+        llama::free $h
+    }
 } -result {1 1 1}
 
+# Import into another context using the same model. Check consumed bytes, changed destination
+# bound and new generation, with the source position intact.
 test native-state-context-1.2 {Context state restores and accepts a new prompt in a shared-model context} \
         -constraints model -body {
     set model [llama::model_load $::env(TCLLLAMA_TEST_MODEL)]
@@ -99,6 +237,8 @@ test native-state-context-1.2 {Context state restores and accepts a new prompt i
     }
 } -result {1 1 1 0 1 1}
 
+# Import a whole multisequence state and assert the native-only guard, then verify clear_cache
+# lifts it.
 test native-state-context-1.6 {Whole-context multisequence restores remain blocked without a registry snapshot} \
         -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 -options {
@@ -115,9 +255,13 @@ test native-state-context-1.6 {Whole-context multisequence restores remain block
         set nativeOnly [dict get [llama::info $h] native_state_only]
         llama::clear_cache $h
         list $nativeOnly $guarded [dict get [llama::info $h] native_state_only]
-    } finally {llama::free $h}
+    } finally {
+        llama::free $h
+    }
 } -result {1 1 0}
 
+# Restore legacy native bytes, check the synchronized position and run a new prompt with fresh
+# sampling.
 test native-state-context-1.5 {Legacy state_set synchronizes positions and starts with fresh sampling} \
         -constraints model -body {
     set h [nativeStateLegacyHandle]
@@ -132,9 +276,12 @@ test native-state-context-1.5 {Legacy state_set synchronizes positions and start
         llama::generate $h {append a new prompt after restoring} -max_tokens 1
         list [expr {$restored == $expected}] $nativeOnly \
             [expr {[llama::get_context $h] > $restored + 1}]
-    } finally {llama::free $h}
+    } finally {
+        llama::free $h
+    }
 } -result {1 0 1}
 
+# Reject a shortened bytearray and compare active memory info and position.
 test native-state-context-1.3 {Rejected short state leaves the active context untouched} \
         -constraints model -body {
     set h [nativeStateLegacyHandle]
@@ -143,12 +290,17 @@ test native-state-context-1.3 {Rejected short state leaves the active context un
         set before [llama::memory_info $h]
         set failed [catch {llama::state_set $h [binary format H* 00]} message]
         set after [llama::memory_info $h]
-        set canContinue [expr {[string length [llama::generate $h {and continue} -max_tokens 2]] >= 0}]
+        set canContinue \
+            [expr {[string length [llama::generate $h {and continue} -max_tokens 2]] >= 0}]
         list $failed [string match {*rejected or incompletely read*} $message] \
             [expr {$before eq $after}] $canContinue
-    } finally {llama::free $h}
+    } finally {
+        llama::free $h
+    }
 } -result {1 1 1 1}
 
+# Import legacy state and require successful prefill. Restore a binding snapshot and generate,
+# then reimport and clear. Check the flags after restore and clear and the final position.
 test native-state-context-1.4 {clear_cache exits native-only mode and snapshot restore recovers binding state} \
         -constraints model -body {
     set h [nativeStateLegacyHandle]
@@ -165,9 +317,13 @@ test native-state-context-1.4 {clear_cache exits native-only mode and snapshot r
         llama::clear_cache $h
         set cleared [dict get [llama::info $h] native_state_only]
         list $continued $restored $generated $cleared [llama::get_context $h]
-    } finally {llama::free $h}
+    } finally {
+        llama::free $h
+    }
 } -result {0 0 0 0 0}
 
+# Save a context session file, verify that state_save_file reports token count, compare the
+# returned tokens and position, then exercise new generation.
 test native-state-file-1.1 {Native context session file round trips tokens and state} \
         -constraints model -body {
     set model [llama::model_load $::env(TCLLLAMA_TEST_MODEL)]
@@ -195,6 +351,7 @@ test native-state-file-1.1 {Native context session file round trips tokens and s
     }
 } -result {1 1 1 1 0 1}
 
+# Use an absent path and four malformed bytes. Check the load error and unchanged memory info.
 test native-state-file-1.2 {Missing and invalid session files preserve the active context} \
         -constraints model -body {
     set h [nativeStateLegacyHandle]
@@ -212,6 +369,8 @@ test native-state-file-1.2 {Missing and invalid session files preserve the activ
     } finally {catch {file delete $path}; llama::free $h}
 } -result {1 1 1 1}
 
+# Import sequence bytes at another ID, compare consumed bytes and sizes, and check that new prefill
+# advances the restored destination position.
 test native-state-sequence-1.1 {Sequence state can be restored into a different destination ID} \
         -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 \
@@ -232,9 +391,13 @@ test native-state-sequence-1.1 {Sequence state can be restored into a different 
             [dict get [llama::info $h] native_state_only] \
             [expr {$restoredPosition == [llength $ids]}] \
             [expr {[dict get [llama::sequence $h info 1] n_past] > $restoredPosition}]
-    } finally {llama::free $h}
+    } finally {
+        llama::free $h
+    }
 } -result {1 1 1 0 1 1}
 
+# Exercise partial_only and swa_only aliases, reject on_device, and check native-only guarding
+# after partial import.
 test native-state-sequence-1.2 {Extended partial-only state flags are exposed; device buffers are rejected} \
         -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 \
@@ -251,9 +414,13 @@ test native-state-sequence-1.2 {Extended partial-only state flags are exposed; d
         list [expr {$size > 0}] [expr {[string length $data] > 0}] \
             [expr {$badFlags && [string match {*use none or partial_only*} $message]}] \
             $nativeOnly $blocked
-    } finally {llama::free $h}
+    } finally {
+        llama::free $h
+    }
 } -result {1 1 1 1 1}
 
+# Save and load a sequence session under another ID. Check tokens, byte-count predicates,
+# position and resumed sampling after prefill.
 test native-state-sequence-file-1.1 {Sequence state file returns tokens and restores into a different ID} \
         -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 \
@@ -266,7 +433,8 @@ test native-state-sequence-file-1.1 {Sequence state file returns tokens and rest
         set written [llama::state_seq_save_file $h 0 $path $ids]
         set result [llama::state_seq_load_file $h 1 $path]
         set restoredPosition [dict get [llama::sequence $h info 1] n_past]
-        llama::sequence $h prefill 1 [llama::tokenize $h {append after native sequence file restore}]
+        llama::sequence $h prefill 1 \
+            [llama::tokenize $h {append after native sequence file restore}]
         llama::sequence $h generate 1 -max_tokens 1
         list [expr {$written > [llength $ids]}] \
             [expr {[dict get $result tokens] eq $ids}] \
@@ -279,6 +447,8 @@ test native-state-sequence-file-1.1 {Sequence state file returns tokens and rest
     } finally {catch {file delete $path}; llama::free $h}
 } -result {1 1 1 1 0 1 1 1}
 
+# Restore an independent sequence, check its sampling flag is reset, then prefill and generate
+# with the destination.
 test native-state-sequence-1.4 {Independent sequence restore resets its sampler and accepts new prefill} \
         -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 -options {
@@ -299,9 +469,13 @@ test native-state-sequence-1.4 {Independent sequence restore resets its sampler 
             [expr {[dict get $restored n_past] == [llength $ids]}] \
             [expr {[dict get $after sampling_started]}] \
             [expr {[dict get $after n_past] > [dict get $restored n_past]}]
-    } finally {llama::free $h}
+    } finally {
+        llama::free $h
+    }
 } -result {0 0 1 1 1}
 
+# Restore sequence zero on a legacy handle and require a matched position and accepted new
+# prompt.
 test native-state-sequence-1.5 {Single-sequence native restore accepts new prompt input} \
         -constraints model -body {
     set h [nativeStateLegacyHandle]
@@ -315,9 +489,13 @@ test native-state-sequence-1.5 {Single-sequence native restore accepts new promp
         llama::generate $h {append a new prompt after sequence restore} -max_tokens 1
         list [expr {$restored == [llength $ids]}] $nativeOnly \
             [expr {[llama::get_context $h] > $restored + 1}]
-    } finally {llama::free $h}
+    } finally {
+        llama::free $h
+    }
 } -result {1 0 1}
 
+# Reject an unregistered source ID and malformed destination bytes. Compare source info after
+# failure. This case does not compare the destination state.
 test native-state-sequence-1.3 {Invalid IDs and bytes fail before replacing active context state} \
         -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 \
@@ -330,9 +508,12 @@ test native-state-sequence-1.3 {Invalid IDs and bytes fail before replacing acti
         set badState [catch {llama::state_seq_set $h 1 [binary format H* 01]} message]
         list $badId $badState [string match {*rejected or incompletely read*} $message] \
             [expr {$before eq [llama::sequence $h info 0]}]
-    } finally {llama::free $h}
+    } finally {
+        llama::free $h
+    }
 } -result {1 1 1 1}
 
+# Try native state export during an output callback and require the busy diagnostic.
 test native-state-busy-1.1 {Native state methods reject callback re-entry} -constraints model -body {
     set h [nativeStateLegacyHandle]
     set ::nativeStateBusyHandle $h
@@ -340,9 +521,12 @@ test native-state-busy-1.1 {Native state methods reject callback re-entry} -cons
     try {
         llama::generate $h {callback state guard} -max_tokens 2 -callback nativeStateBusyCallback
         list $::nativeStateBusy $::nativeStateBusyMessage
-    } finally {llama::free $h}
+    } finally {
+        llama::free $h
+    }
 } -result {1 {Handle is busy}}
 
+# --- P3. Report outcomes and exit with the captured failure status
 set failed $::tcltest::numTests(Failed)
 ::tcltest::cleanupTests
 exit [expr {$failed > 0}]

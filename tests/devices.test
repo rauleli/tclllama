@@ -1,12 +1,58 @@
 #!/usr/bin/env tclsh
-# -------------------------------------------------------------------------
-# devices.test -- Enumeración de dispositivos y registros de backend.
+# ========================================================================
+# devices.test -- Device and backend discovery
+# Project: Tcl-Llama
+# Module: Binding regression tests
+# License: MIT (repository LICENSE).
 #
-# Uso: tclsh tests/devices.test ?directorio-del-paquete?
-# Requiere Tcl 8.6, tcltest y la extensión compilada; no requiere un GGUF.
-# Las pruebas comprueban estructura sin exigir GPU ni fabricante específicos.
-# -------------------------------------------------------------------------
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Check the public structure of device and backend records and extra-argument handling.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest suite. Prints case diagnostics and summary.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest 2 and a host-compatible tclllama 0.1.0 build.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    No model or output files.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    The first argument selects the package directory (default build/local). Loads only the
+#    package and requires at least one registered CPU device. A GGUF is unnecessary.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh tests/devices.test ?package-directory?
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    P1 selects and loads the package and prepares the suite. P2 runs fixture-dependent and
+#    unconditional cases. P3 reports outcomes. The script exits 1 if Tcltest counted failures,
+#    otherwise 0.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Run in a dedicated interpreter. The suite clears argv and argc and imports ::tcltest::test.
+#    The index is a process-local selector. Discovery and capability flags provide inventory,
+#    without selecting a device or observing an inference workload.
+#
+# ========================================================================
 
+# --- P1. Select the package and initialize Tcltest
 set packageDir [file normalize [expr {$argc ? [lindex $argv 0] : "build/local"}]]
 set argv {}
 set argc 0
@@ -15,7 +61,9 @@ namespace import ::tcltest::test
 lappend auto_path $packageDir
 package require tclllama 0.1.0
 
-# Verifica los datos reportados por cada dispositivo registrado.
+# --- P2. Execute the case declarations
+# Check device type, nonnegative wide index, all listed boolean capabilities and optional
+# nonnegative memory fields.
 test devices-1.1 {Device attributes and capabilities have valid types} -body {
     set valid 1
     set devices [llama::devices]
@@ -47,7 +95,8 @@ test devices-1.1 {Device attributes and capabilities have valid types} -body {
     set valid
 } -result 1
 
-# Verifica la estructura de cada backend sin inferir capacidades de hardware.
+# Check mmap, mlock, gpu_offload and rpc boolean fields and that each reported backend features
+# value is a dict.
 test devices-1.2 {Backend metadata and support flags are queryable} -body {
     set info [llama::backend_info]
     set valid 1
@@ -65,7 +114,7 @@ test devices-1.2 {Backend metadata and support flags are queryable} -body {
     set valid
 } -result 1
 
-# En un build CPU, la lista contiene un dispositivo CPU; GPU es opcional.
+# Require a registered CPU without imposing any GPU vendor or count.
 test devices-1.3 {CPU device is present without requiring a GPU} -body {
     set cpu 0
     foreach device [llama::devices] {
@@ -76,11 +125,12 @@ test devices-1.3 {CPU device is present without requiring a GPU} -body {
     set cpu
 } -result 1
 
-# Los comandos no aceptan argumentos adicionales.
+# Reject extra arguments on devices and backend_info.
 test devices-1.4 {Argument validation} -body {
     list [catch {llama::devices extra}] [catch {llama::backend_info extra}]
 } -result {1 1}
 
+# --- P3. Release suite resources and report outcomes
 set failed $::tcltest::numTests(Failed)
 ::tcltest::cleanupTests
 exit [expr {$failed > 0}]

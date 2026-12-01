@@ -1,10 +1,60 @@
 #!/usr/bin/env tclsh
-# -----------------------------------------------------------------------------
-# strategies.test -- Public contracts for native llama.cpp sampling strategies.
-# Usage: TCLLLAMA_TEST_MODEL=/path/model.gguf tclsh tests/strategies.test build/local
-# Requires Tcl 8.6, tcltest, tclllama, and a local GGUF for model checks.
-# -----------------------------------------------------------------------------
+# ========================================================================
+# strategies.test -- Native sampler strategies and configuration scope
+# Project: Tcl-Llama
+# Module: Binding regression tests
+# License: MIT (repository LICENSE).
+#
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Check typical sampling, DRY, XTC, dynamic temperature, Top-n-sigma and Adaptive-P defaults,
+#    validation and state behavior.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest suite. Prints case diagnostics and summary.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest 2 and a host-compatible tclllama 0.1.0 build.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Reads the caller-selected GGUF. Allocates contexts and transient inference data in memory.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    The first argument selects a package directory (default build/local). TCLLLAMA_TEST_MODEL
+#    selects the fixture. Model cases require a local generative GGUF. The two chat cases also
+#    require TCLLLAMA_TEST_CHAT=1 and a compatible model template.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh tests/strategies.test ?package-directory?
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    P1 consumes CLI arguments and loads Tcltest and the binding. P2 executes the constrained
+#    cases and any unconditional checks. P3 reports results and exits 1 for recorded failures or
+#    0 otherwise.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Run in a dedicated interpreter. The suite changes auto_path, clears argv and argc and
+#    imports ::tcltest::test. Tests exercise sampling paths and stored options on fixed prompts
+#    and seeds. Snapshot and RNG comparisons concern replay under the same fixture.
+#
+# ========================================================================
 
+# --- P1. Select the package and initialize Tcltest
 set packageDir [file normalize [expr {$argc ? [lindex $argv 0] : "build/local"}]]
 set argv {}
 set argc 0
@@ -12,10 +62,12 @@ package require tcltest 2
 namespace import ::tcltest::test
 lappend auto_path $packageDir
 package require tclllama 0.1.0
+# Enable model cases only when TCLLLAMA_TEST_MODEL names an existing file.
 ::tcltest::testConstraint model [expr {
     [info exists ::env(TCLLLAMA_TEST_MODEL)] &&
     [file isfile $::env(TCLLLAMA_TEST_MODEL)]
 }]
+# Chat opt-in is separate from the model constraint and does not inspect the template.
 ::tcltest::testConstraint chat [expr {
     [info exists ::env(TCLLLAMA_TEST_CHAT)] && $::env(TCLLLAMA_TEST_CHAT) eq "1"
 }]
@@ -24,6 +76,9 @@ package require tclllama 0.1.0
 # Default configuration, enabled strategies, persistence, and snapshots.
 # -----------------------------------------------------------------------------
 
+# --- P2. Execute the case declarations
+# Check disabled typical, DRY and XTC defaults and their companion values, including the exact
+# default breaker list.
 test strategies-1.1 {Defaults disable all three strategies} -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 \
         -options {n_threads 2 n_threads_batch 2}]
@@ -42,6 +97,8 @@ test strategies-1.1 {Defaults disable all three strategies} -constraints model -
     }
 } -result {1 1 1.75 2 64 1 1 1}
 
+# Compare continuation across snapshot restore with typical, DRY and XTC active. Check that
+# their configured values persist.
 test strategies-1.2 {Typical, DRY, and XTC continue deterministically after snapshot restore} \
         -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 \
@@ -66,6 +123,8 @@ test strategies-1.2 {Typical, DRY, and XTC continue deterministically after snap
     }
 } -result {1 1 1 1}
 
+# Combine selected strategies and bias with exact GBNF and nonempty schema output. Check that
+# every invalid option set leaves the sampling dict unchanged.
 test strategies-1.3 {Typical and XTC work with constrained generation; invalid combinations are atomic} \
         -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 \
@@ -110,6 +169,7 @@ test strategies-1.3 {Typical and XTC work with constrained generation; invalid c
     }
 } -result {1 1 1 1}
 
+# Require nonempty chat text with typical, DRY and XTC enabled.
 test strategies-1.4 {Typical, DRY, and XTC work with chat} \
         -constraints {model chat} -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 \
@@ -125,6 +185,7 @@ test strategies-1.4 {Typical, DRY, and XTC work with chat} \
     }
 } -result 1
 
+# Require nonempty chat text with dynamic temperature, Top-n-sigma and Adaptive-P configured.
 test strategies-1.13 {dynamic temperature, Top-n-sigma and Adaptive-P work with chat} \
         -constraints {model chat} -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 \
@@ -146,6 +207,8 @@ test strategies-1.13 {dynamic temperature, Top-n-sigma and Adaptive-P work with 
 # Dynamic temperature, Top-n-sigma and Adaptive-P.
 # -----------------------------------------------------------------------------
 
+# Check disabled defaults and companion values for dynamic temperature, Top-n-sigma and
+# Adaptive-P.
 test strategies-1.5 {new native sampler defaults are disabled and visible} \
         -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 \
@@ -162,6 +225,8 @@ test strategies-1.5 {new native sampler defaults are disabled and visible} \
     }
 } -result {1 1 1 -1.0 1}
 
+# Compare continuation across restore with dynamic temperature and Top-n-sigma active, and check
+# the configured parameter values.
 test strategies-1.6 {new samplers run and persist through snapshot restore} \
         -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 \
@@ -185,6 +250,8 @@ test strategies-1.6 {new samplers run and persist through snapshot restore} \
     }
 } -result {1 1 1 1}
 
+# Sample independently on two prefixed sequences with Adaptive-P. Assert each meets the cap and
+# has started sampling.
 test strategies-1.7 {Adaptive-P is a terminal selector and works on an independent sequence} \
         -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 -options {
@@ -206,6 +273,8 @@ test strategies-1.7 {Adaptive-P is a terminal selector and works on an independe
     }
 } -result {1 1 1 1}
 
+# Reject invalid dynamic, sigma and adaptive options and combinations while preserving the
+# selected default configuration.
 test strategies-1.8 {new option errors preserve configured values and reject unsupported combinations} \
         -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 \
@@ -239,6 +308,8 @@ test strategies-1.8 {new option errors preserve configured values and reject uns
     }
 } -result {1 0.0 0.0 -1.0}
 
+# Start Adaptive-P on one sequence, reject a changed target and check the frozen-configuration
+# diagnostic and sampling flag.
 test strategies-1.9 {changing adaptive configuration after sampling starts is rejected per sequence} \
         -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 -options {
@@ -257,6 +328,8 @@ test strategies-1.9 {changing adaptive configuration after sampling starts is re
     }
 } -result {1 1}
 
+# Reject a batch step requiring an Adaptive-P clone before sequence mutation. After sampling,
+# reject snapshot and fork with the RNG diagnostic and retain source info.
 test strategies-1.10 {Adaptive-P clone limitations reject batch rounds, snapshots, and post-sampling fork before mutation} \
         -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 -options {
@@ -289,6 +362,8 @@ test strategies-1.10 {Adaptive-P clone limitations reject batch rounds, snapshot
     }
 } -result {1 1 1 1 1 1 1 1}
 
+# Generate with different settings on two contexts sharing a model and check that the selected
+# values stay context-local.
 test strategies-1.11 {sampling options remain independent across contexts sharing one model} \
         -constraints model -body {
     set model [llama::model_load $::env(TCLLLAMA_TEST_MODEL)]
@@ -321,6 +396,8 @@ test strategies-1.11 {sampling options remain independent across contexts sharin
     }
 } -result {1 1 1 1}
 
+# Compare seeded peer continuations while changing only inactive parameters in one context.
+# Require equal output and persisted new values.
 test strategies-1.12 {inactive dynamic sampler parameters do not reset active RNG state} \
         -constraints model -body {
     set a [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 \
@@ -344,6 +421,7 @@ test strategies-1.12 {inactive dynamic sampler parameters do not reset active RN
     }
 } -result {1 2.5 0.25}
 
+# --- P3. Capture failures before cleanupTests and return the process status
 set failed $::tcltest::numTests(Failed)
 ::tcltest::cleanupTests
 exit [expr {$failed > 0}]

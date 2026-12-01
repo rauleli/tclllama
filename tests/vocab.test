@@ -1,18 +1,72 @@
 #!/usr/bin/env tclsh
-# -----------------------------------------------------------------------------
-# vocab.test -- Public llama.cpp vocabulary metadata queries.
-# Checks copied Tcl values, special-token sentinels and tokenizer compatibility.
-# Requires Tcl 8.6, tcltest, built tclllama and TCLLLAMA_TEST_MODEL.
-# Usage: tclsh tests/vocab.test build/local
-# -----------------------------------------------------------------------------
+# ========================================================================
+# vocab.test -- Vocabulary metadata and tokenizer queries
+# Project: Tcl-Llama
+# Module: Binding regression tests
+# License: MIT (repository LICENSE).
+#
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Verify selected scalar types, consistency with model info, and representative invalid
+#    inputs.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest suite. Prints case diagnostics and summary.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest 2 and a host-compatible tclllama 0.1.0 build.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Reads the caller-selected GGUF. Allocates contexts and transient inference data in memory.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    The first argument selects a package directory (default build/local). TCLLLAMA_TEST_MODEL
+#    selects the fixture. Requires a local GGUF defining the queried vocabulary and compatible
+#    tokenization for the fixture word.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh tests/vocab.test ?package-directory?
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    P1 consumes CLI arguments and loads Tcltest and the binding. P2 executes the constrained
+#    cases and any unconditional checks. P3 reports results and exits 1 for recorded failures or
+#    0 otherwise.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Run in a dedicated interpreter. The suite changes auto_path, clears argv and argc and
+#    imports ::tcltest::test. Checks selected copied Tcl values and call success. The suppress
+#    query is exercised without asserting list contents.
+#
+# ========================================================================
+
+# --- P1. Select the package and initialize Tcltest
 set packageDir [file normalize [expr {$argc ? [lindex $argv 0] : "build/local"}]]
 set argv {}; set argc 0
 package require tcltest 2
 namespace import ::tcltest::test
 lappend auto_path $packageDir
 package require tclllama 0.1.0
+# The model constraint checks variable presence only. Supply a readable model.
 ::tcltest::testConstraint model [info exists ::env(TCLLLAMA_TEST_MODEL)]
 
+# --- P2. Execute the case declarations
+# Compare a token ID and score/attribute/EOG types. Cross-check BOS and vocabulary size with
+# llama::info.
 test vocab-1.1 {Token metadata has native types and matches special IDs} -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 -options {n_threads 2 n_threads_batch 2}]
     try {
@@ -25,18 +79,25 @@ test vocab-1.1 {Token metadata has native types and matches special IDs} -constr
             [expr {[dict get $token eog] in {0 1}}] \
             [expr {[dict get $special bos] == [dict get [llama::info $h] model token_bos]}] \
             [expr {[dict get $info n_vocab] == [dict get [llama::info $h] n_vocab]}]
-    } finally {llama::free $h}
+    } finally {
+        llama::free $h
+    }
 } -result {1 1 1 1 1 1}
 
+# Reject a negative ID, the first ID beyond the vocabulary, and a foreign handle.
 test vocab-1.2 {Invalid token IDs and handles reject cleanly} -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512]
     try {
         list [catch {llama::vocab $h token -1}] \
             [catch {llama::vocab $h token [dict get [llama::vocab $h info] n_vocab]}] \
             [catch {llama::vocab bad info}]
-    } finally {llama::free $h}
+    } finally {
+        llama::free $h
+    }
 } -result {1 1 1}
 
+# Check integer type of the newline sentinel, nonempty tokenization, a trimmed text round trip
+# and successful suppression queries.
 test vocab-1.3 {Suppressed IDs are a Tcl list and tokenization remains intact} -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512]
     try {
@@ -46,9 +107,12 @@ test vocab-1.3 {Suppressed IDs are a Tcl list and tokenization remains intact} -
             [expr {[llength $ids] > 0}] \
             [expr {[string trim [llama::detokenize $h $ids]] eq "hello"}] \
             [expr {![catch {llama::vocab $h suppress}]}]
-    } finally {llama::free $h}
+    } finally {
+        llama::free $h
+    }
 } -result {1 1 1 1}
 
+# --- P3. Capture failures before cleanupTests and return the process status
 set failed $::tcltest::numTests(Failed)
 ::tcltest::cleanupTests
 exit [expr {$failed > 0}]

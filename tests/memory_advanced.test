@@ -1,30 +1,139 @@
 #!/usr/bin/env tclsh
-# memory_advanced.test -- Native sequence-memory edits and inference recovery.
-# Covers sequence memory rm/cp/keep/add/div and compatibility with snapshots.
-# Requires Tcl 8.6, tcltest, tclllama 0.1.0 and TCLLLAMA_TEST_MODEL for GGUF cases.
+# ========================================================================
+# memory_advanced.test -- Native memory edits and synchronization guards
+# Project: Tcl-Llama
+# Module: Binding regression tests
+# License: MIT (repository LICENSE).
+#
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Exercise sequence memory rm, cp, keep, add and div with native bounds, synchronization, and
+#    binding snapshots.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest suite. Prints case diagnostics and summary.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest 2 and a host-compatible tclllama 0.1.0 build.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Reads the selected GGUF and creates contexts and inference state in memory.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    The first argument selects the package directory (default build/local). TCLLLAMA_TEST_MODEL
+#    selects the fixture. Requires a causal decoder with the tested native KV edits, including
+#    unified and separate stream configurations. The model constraint checks variable presence
+#    only. The caller supplies a readable GGUF.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh tests/memory_advanced.test ?package-directory?
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    P1 consumes the package argument and loads Tcltest and the binding. P2 runs the fixture
+#    cases and any unconditional validation. P3 reports results. Read Failed in the Tcltest
+#    summary for the suite outcome. This script ends at cleanupTests.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Run in a dedicated interpreter. The suite changes auto_path, clears argv and argc, and
+#    imports ::tcltest::test. Known edits are checked through bounds, sizes, flags and
+#    continuation. These oracles do not establish general proof of interior continuity, original
+#    sampler history or physical KV sharing.
+#
+# ========================================================================
+
+# --- P1. Select the package and initialize Tcltest
 set packageDir [file normalize [expr {$argc ? [lindex $argv 0] : "build/local"}]]
 set argv {}; set argc 0
 package require tcltest 2
 namespace import ::tcltest::test
 lappend auto_path $packageDir
 package require tclllama 0.1.0
+# The constraint checks variable presence only.
 ::tcltest::testConstraint model [info exists ::env(TCLLLAMA_TEST_MODEL)]
 
-# Creates an independent-sampling context; unified selects native stream layout.
-# The caller owns the returned handle and must free it even on Tcl errors.
+##########
+# ::memoryHandle
+#
+# Description:
+#    Create a live context for this suite.
+#
+# Syntax:
+#    ::memoryHandle ?unified?
+#
+# Arguments:
+#    unified - Tcl boolean selecting unified KV. Defaults to false.
+#
+# Returns:
+#    The live handle. The caller owns it and frees it with llama::free.
+#
+# Errors:
+#    Environment, option, model and native context errors propagate.
+#
+# Side effects:
+#    Loads the decoder and creates a 512-token context. Requests three sequences, independent
+#        sampling, n_batch 32 and two threads.
+#
+# Dependencies:
+#    llama::init.
+#
+# Preconditions:
+#    TCLLLAMA_TEST_MODEL supplies the compatible local decoder.
 proc memoryHandle {{unified false}} {
     llama::init $::env(TCLLLAMA_TEST_MODEL) 512 -options [list \
         n_seq_max 3 sequence_sampling true n_batch 32 n_threads 2 n_threads_batch 2 kv_unified $unified]
 }
 
-# Finds the native position dictionary for id in an edit/query result.
+##########
+# ::memoryPosition
+#
+# Description:
+#    Find the reported position entry for one sequence ID.
+#
+# Syntax:
+#    ::memoryPosition result id
+#
+# Arguments:
+#    result - Dictionary from a sequence memory query or edit.
+#    id - Numeric sequence ID.
+#
+# Returns:
+#    Matching sequence entry, including the position fields reported by the binding.
+#
+# Errors:
+#    Malformed data or a missing sequence raises a Tcl error.
+#
+# Side effects:
+#    None.
+#
+# Dependencies:
+#    Tcl dict and integer comparison.
 proc memoryPosition {result id} {
     foreach item [dict get $result sequences] {
-        if {[dict get $item sequence] == $id} {return $item}
+        if {[dict get $item sequence] == $id} {
+            return $item
+        }
     }
     error "sequence missing from memory result"
 }
 
+# --- P2. Execute the case declarations
+# Remove a suffix, require fresh prefill before generation, restore a snapshot and check full
+# removal with an empty maximum.
 test memory-advanced-1.1 {Suffix/full removal preserves continuation with fresh sampling} -constraints model -body {
     set h [memoryHandle]
     try {
@@ -40,9 +149,13 @@ test memory-advanced-1.1 {Suffix/full removal preserves continuation with fresh 
         llama::sequence $h prefill 0 {1 2}
         list [dict get $edited native_return] [dict get [memoryPosition $edited 0] next_position] \
             $requiresPrefill [dict get $restored n_past] [dict get [memoryPosition $empty 0] pos_max]
-    } finally {llama::free $h}
+    } finally {
+        llama::free $h
+    }
 } -result {1 3 1 6 -1}
 
+# Remove a known interior range, check unchanged outer bounds, a smaller nonempty native state
+# and blocked prefill, then restore the binding snapshot.
 test memory-advanced-1.2 {Interior deletion exposes a hole without pretending continuity} -constraints model -body {
     set h [memoryHandle]
     try {
@@ -52,14 +165,19 @@ test memory-advanced-1.2 {Interior deletion exposes a hole without pretending co
         set edited [llama::sequence $h memory rm 0 2 4]
         set query [llama::sequence $h memory info 0]
         set blocked [catch {llama::sequence $h prefill 0 {7}}]
-        set preserved [expr {0 < [llama::state_seq_size $h 0] && [llama::state_seq_size $h 0] < $fullSize}]
+        set preserved \
+            [expr {0 < [llama::state_seq_size $h 0] && [llama::state_seq_size $h 0] < $fullSize}]
         llama::snapshot_restore $h
         list [dict get $edited synchronized] [dict get [memoryPosition $query 0] pos_min] \
             [dict get [memoryPosition $query 0] pos_max] $blocked $preserved \
             [dict get [llama::sequence $h info 0] n_past]
-    } finally {llama::free $h}
+    } finally {
+        llama::free $h
+    }
 } -result {0 0 5 1 1 6}
 
+# Copy whole native memory, reject snapshot while pending and prefill the destination before
+# generation. Check keep and snapshot restore via positions.
 test memory-advanced-1.3 {Whole native KV copy is independent from sampling fork} -constraints model -body {
     set h [memoryHandle]
     try {
@@ -77,9 +195,13 @@ test memory-advanced-1.3 {Whole native KV copy is independent from sampling fork
         list [dict get [memoryPosition $copied 1] next_position] $pendingSnapshot \
             [dict get $source n_past] [dict get [memoryPosition $kept 0] pos_max] \
             [dict get [llama::sequence $h info 0] n_past]
-    } finally {llama::free $h}
+    } finally {
+        llama::free $h
+    }
 } -result {4 1 4 -1 4}
 
+# Shift the whole sequence by a negative offset, check pending and next position, and verify
+# prefill and snapshot after materialization.
 test memory-advanced-1.4 {Negative whole-sequence shift removes leading positions and continues} -constraints model -body {
     set h [memoryHandle]
     try {
@@ -93,9 +215,13 @@ test memory-advanced-1.4 {Negative whole-sequence shift removes leading position
         list [dict get $moved synchronized] [dict get $moved pending] \
             [dict get [memoryPosition $moved 0] next_position] $blocked \
             [expr {[dict get [llama::sequence $h info 0] n_past] >= 5}]
-    } finally {llama::free $h}
+    } finally {
+        llama::free $h
+    }
 } -result {1 1 4 1 1}
 
+# Divide the positions, prefill and generate again, then compare next position and resumed
+# progress after restore.
 test memory-advanced-1.5 {Native position division supports new prefill, not exact old sampling} -constraints model -body {
     set h [memoryHandle]
     try {
@@ -107,9 +233,13 @@ test memory-advanced-1.5 {Native position division supports new prefill, not exa
         llama::snapshot_restore $h
         list [dict get [memoryPosition $divided 0] next_position] \
             [expr {[dict get [llama::sequence $h info 0] n_past] >= 4}]
-    } finally {llama::free $h}
+    } finally {
+        llama::free $h
+    }
 } -result {3 1}
 
+# Reject malformed ranges or IDs on one context, then perform a valid edit. Check the sibling
+# position remains unchanged.
 test memory-advanced-1.6 {Range/ID validation leaves shared contexts unchanged} -constraints model -body {
     set m [llama::model_load $::env(TCLLLAMA_TEST_MODEL)]
     set a [llama::context_create $m 512 -options {n_threads 2 n_threads_batch 2}]
@@ -132,11 +262,42 @@ test memory-advanced-1.6 {Range/ID validation leaves shared contexts unchanged} 
     } finally {llama::context_free $a; llama::context_free $b; llama::model_free $m}
 } -result {{1 1 1 1 1} 3 1}
 
-# Called by ordinary streaming; memory edits must respect the occupied handle.
+##########
+# ::memoryBusy
+#
+# Description:
+#    Probe the active-handle guard by attempting sequence memory removal.
+#
+# Syntax:
+#    ::memoryBusy text
+#
+# Arguments:
+#    text - Delivered output fragment, ignored.
+#
+# Returns:
+#    The Tcl catch status.
+#
+# Errors:
+#    The binding result or error is caught.
+#
+# Side effects:
+#    Stores the status in memoryBusyResult. Captures the Tcl status only.
+#
+# Dependencies:
+#    llama::generate and the probed binding command.
+#
+# Preconditions:
+#    The case sets memoryBusyHandle to the active handle before generation.
+#
+# Execution cycle:
+#    The generate call invokes this callback inline in the owning interpreter when it delivers a
+#        fragment. The active context is busy until the enclosing call unwinds.
 proc memoryBusy {text} {
     set ::memoryBusyResult [catch {llama::sequence $::memoryBusyHandle memory rm 0 0 -1}]
 }
 
+# Check pending legacy guards for snapshot, truncation, export and empty generation, then
+# materialize with prefill and reject callback reentry.
 test memory-advanced-1.7 {Legacy shifts block serialization/truncation until prefill} -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 -options {n_threads 2 n_threads_batch 2}]
     try {
@@ -152,11 +313,17 @@ test memory-advanced-1.7 {Legacy shifts block serialization/truncation until pre
         llama::snapshot_restore $h
         set ::memoryBusyHandle $h
         set ::memoryBusyResult 0
-        llama::generate $h hello -max_tokens 1 -options {grammar {root ::= "a"}} -callback memoryBusy
-        list $snapshotBlocked $truncateBlocked $exportBlocked $emptyBlocked $kept $::memoryBusyResult
-    } finally {llama::free $h}
+        llama::generate $h hello -max_tokens 1 -options {grammar {root ::= "a"}} -callback \
+            memoryBusy
+        list $snapshotBlocked $truncateBlocked $exportBlocked $emptyBlocked $kept \
+            $::memoryBusyResult
+    } finally {
+        llama::free $h
+    }
 } -result {1 1 1 1 3 1}
 
+# Partially copy in unified KV, reject keep while pending and a transform on shared cells, then
+# clear both registered sequences with wildcard rm.
 test memory-advanced-1.8 {Partial copies require unified memory; wildcard rm and rejected shifts preserve state} -constraints model -body {
     set h [memoryHandle true]
     try {
@@ -172,9 +339,13 @@ test memory-advanced-1.8 {Partial copies require unified memory; wildcard rm and
         llama::sequence $h prefill 1 {1}
         list [dict get [memoryPosition $copy 1] next_position] $pending $transform \
             [dict get $first pos_max] [dict get $second pos_max]
-    } finally {llama::free $h}
+    } finally {
+        llama::free $h
+    }
 } -result {2 1 1 -1 -1}
 
+# Reject ranged cross-stream copy and a copy to an unregistered ID, preserving both tracked
+# positions.
 test memory-advanced-1.9 {Cross-stream ranged copies and unregistered IDs are rejected before mutation} -constraints model -body {
     set h [memoryHandle false]
     try {
@@ -184,7 +355,10 @@ test memory-advanced-1.9 {Cross-stream ranged copies and unregistered IDs are re
             [catch {llama::sequence $h memory cp 0 2 -1 -1}] \
             [dict get [llama::sequence $h info 0] n_past] \
             [dict get [llama::sequence $h info 1] n_past]
-    } finally {llama::free $h}
+    } finally {
+        llama::free $h
+    }
 } -result {1 1 4 0}
 
+# --- P3. Report Tcltest outcomes
 ::tcltest::cleanupTests

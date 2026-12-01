@@ -1,27 +1,109 @@
-# retrieve.test -- Synthetic source and threshold tests for shared retrieval.
+# ========================================================================
+# retrieve.test
+# Project: Tcl-Llama
+# Module: RAG retrieval tests
+# Description: Verify score filtering, source metadata and rejections in the shared retrieval
+#    pipeline.
+# Public API: Tcltest suite.
+# Dependencies: Tcl 8.6, Tcltest, rl_json 0.15.7 and the retrieval library. Test doubles supply
+#    the store and embedding commands.
+# Usage: tclsh retrieve.test prints Tcltest counts and exits 1 if a case fails.
+# Lifecycle: Source the retrieval library, install in-memory doubles, run the cases and report
+#    results through cleanupTests.
+# Restrictions: Run in a fresh interpreter. Uses no real database, model or files other than
+#    source libraries.
+# ========================================================================
+
 package require Tcl 8.6
 package require tcltest
 set lib [file join [file dirname [info script]] .. .. lib]
 source [file join $lib retrieve.tcl]
+
+
+##########
+##########
+## Namespace: ::llama
+## Description: Scope the deterministic query embedding double.
+## Public API: None outside the suite.
+## Internal groups: Embedding double.
+## State: None.
+## Dependencies: Tcl.
+## Lifecycle: Defined for the test interpreter.
+## Restrictions: Use without a loaded native binding.
 namespace eval ::llama {}
+
+
+##########
+##########
+## Namespace: ::rag::sqlite
+## Description: Scope the query and configuration checks supplied by the synthetic store.
+## Public API: None outside the suite.
+## Internal groups: Store doubles.
+## State: None.
+## Dependencies: Tcl.
+## Lifecycle: Defined for the test interpreter. No connection is opened.
+## Restrictions: Use without the real SQLite store library.
 namespace eval ::rag::sqlite {}
-# Simulate one successful query embedding with no native inference.
-proc ::llama::embed {context text args} {return bytes}
-# Supply two valid synthetic records and known scores.
-proc ::rag::sqlite::check_config {corpus expected} {if {$expected ne "correct"} {error "configuration mismatch"}}
+
+##########
+# ::llama::embed
+#
+# Description: Supply a fixed placeholder query embedding.
+# Syntax: ::llama::embed context text ?arg ...?
+# Arguments: context, text, args - Ignored embedding arguments and option words.
+# Returns: The fixed Tcl string bytes for the search double.
+# Errors: None expected for a valid invocation.
+# Side effects: None.
+proc ::llama::embed {context text args} {
+    return bytes
+}
+
+##########
+# ::rag::sqlite::check_config
+#
+# Description: Accept only the fixture's configured value.
+# Syntax: ::rag::sqlite::check_config corpus expected
+# Arguments: corpus - Ignored fixture corpus identifier. expected - Configuration string to
+#    compare with correct.
+# Returns: Empty result when the configuration matches.
+# Errors: Raises configuration mismatch for any other value.
+# Side effects: None.
+proc ::rag::sqlite::check_config {corpus expected} {if {$expected ne "correct"} {
+    error "configuration mismatch"
+}}
+
+##########
+# ::rag::sqlite::search
+#
+# Description: Supply two ranked records with scores on opposite sides of the fixture threshold.
+# Syntax: ::rag::sqlite::search corpus vector topk
+# Arguments: corpus, vector, topk - Ignored query arguments.
+# Returns: List of two triples containing sequence, ASCII JSON record text and scores 0.9 and
+#    0.2.
+# Errors: None expected for a valid invocation.
+# Side effects: None.
 proc ::rag::sqlite::search {corpus vector topk} {
     return [list [list 0 {{"text":"alpha","conversation_id":"c1","message_id":"m1","fragment_index":0}} 0.9] [list 1 {{"text":"beta","conversation_id":"c2","message_id":"m2","fragment_index":0}} 0.2]]
 }
+
+# Filter at 0.5 and check the sole retained row's text and exact provenance, including its
+# original score.
 ::tcltest::test retrieve-threshold-1 {filter and return original source} -body {
     set result [::rag::retrieve::query sqlite corpus correct ctx {} 0.5 test 2]
     list [llength $result] [dict get [lindex $result 0] text] [dict get [lindex $result 0] source]
 } -result {1 alpha {conversation c1 message m1 fragment 0 sequence 0 score 0.9}}
+
+# Require a NaN threshold to produce an error.
 ::tcltest::test retrieve-invalid-1 {reject invalid threshold} -body {
     catch {::rag::retrieve::query sqlite corpus correct ctx {} NaN test 2}
 } -result 1
+
+# Request a mismatched configuration and require the store double's rejection.
 ::tcltest::test retrieve-config-1 {reject mismatched configuration} -body {
     catch {::rag::retrieve::query sqlite corpus wrong ctx {} 0.5 test 2}
 } -result 1
 set failed $::tcltest::numTests(Failed)
 ::tcltest::cleanupTests
-if {$failed} {exit 1}
+if {$failed} {
+    exit 1
+}

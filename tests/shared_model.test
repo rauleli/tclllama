@@ -1,16 +1,61 @@
 #!/usr/bin/env tclsh
-# -----------------------------------------------------------------------------
-# shared_model.test — Shared native model and independent Tcl contexts
+# ========================================================================
+# shared_model.test -- Shared native models and independent contexts
+# Project: Tcl-Llama
+# Module: Binding regression tests
+# License: MIT (repository LICENSE).
 #
-# Purpose: verify model/context ownership, serial inference isolation, and the
-# additive API that wraps llama_model_load_from_file and llama_init_from_model.
-# Public test entry point: run this file with tclsh and a build directory.
-# Requirements: Tcl 8.6, tcltest, tclllama 0.1.0, and an optional GGUF selected by
-# TCLLLAMA_TEST_MODEL. Native pointer identity is checked in TCLLLAMA_TESTING
-# builds through ::tclllama::test::same_model.
-# Version follows the package's historical code progression; project license.
-# -----------------------------------------------------------------------------
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Exercise command registration, explicit retained model ownership, serial independence and
+#    interpreter isolation.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest suite. Prints case and summary results.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest 2 and a host-compatible tclllama 0.1.0 build.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Reads a local generative model and allocates context-local state, snapshots and child
+#    interpreters.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    The first argument selects the package directory (default build/local, relative to the
+#    working directory). The model constraint requires an existing TCLLLAMA_TEST_MODEL file.
+#    modelIdentity additionally requires the testing-only same_model command.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh tests/shared_model.test ?package-directory?
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    P1 resolves the package, consumes command-line arguments and loads Tcltest and the binding.
+#    P2 runs constrained and unconditional cases. P3 reports the results. Exits 1 if Tcltest
+#    counted failures, otherwise 0.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Run in a dedicated Tcl interpreter; the suite changes auto_path, clears argv and argc and
+#    imports the test command. Interleaving and callback reentry are synchronous on one thread.
+#    Only the identity test compares the native llama_model pointers.
+#
+# ========================================================================
 
+# --- P1. Resolve test inputs and load the package
 set packageDir [file normalize [expr {$argc ? [lindex $argv 0] : "build/local"}]]
 set argv {}
 set argc 0
@@ -19,31 +64,105 @@ namespace import ::tcltest::test
 lappend auto_path $packageDir
 package require tclllama 0.1.0
 
+# Model cases require the environment path to name an existing file.
 ::tcltest::testConstraint model [expr {
     [info exists ::env(TCLLLAMA_TEST_MODEL)] &&
     [file isfile $::env(TCLLLAMA_TEST_MODEL)]
 }]
+# The native pointer comparison requires the build-only same_model hook.
 ::tcltest::testConstraint modelIdentity [expr {
     [llength [info commands ::tclllama::test::same_model]] == 1
 }]
 
-# Test helper: report whether a Tcl handle command is still registered.
+##########
+# ::llamaHandleExists
+#
+# Description:
+#    Check whether a name matches exactly one registered Tcl command.
+#
+# Syntax:
+#    ::llamaHandleExists handle
+#
+# Arguments:
+#    handle - Tcl command name supplied by the test.
+#
+# Returns:
+#    1 if info commands matches exactly one command, otherwise 0.
+#
+# Errors:
+#    None expected.
+#
+# Side effects:
+#    None. This checks Tcl registration without verifying native ownership.
+#
+# Preconditions:
+#    The fixture supplies an exact handle name without glob metacharacters.
 proc llamaHandleExists {handle} {
     return [expr {[llength [info commands $handle]] == 1}]
 }
 
-# Deterministic options make the same context-operation sequence comparable.
+##########
+# ::sharedModelGreedyOptions
+#
+# Description:
+#    Supply common greedy options for the serial comparisons.
+#
+# Syntax:
+#    ::sharedModelGreedyOptions
+#
+# Arguments:
+#    None.
+#
+# Returns:
+#    Option list with temperature 0, top_k 1 and seed 4242.
+#
+# Errors:
+#    None expected.
+#
+# Side effects:
+#    None.
 proc sharedModelGreedyOptions {} {
     return {temperature 0 top_k 1 seed 4242}
 }
 
-# Callback reentry must fail before a sibling context touches the shared model.
+##########
+# ::sharedModelTrySibling
+#
+# Description:
+#    Attempt generation on the sibling and capture the result.
+#
+# Syntax:
+#    ::sharedModelTrySibling text
+#
+# Arguments:
+#    text - Output fragment from the primary context, ignored.
+#
+# Returns:
+#    Tcl catch status for the sibling call.
+#
+# Errors:
+#    The sibling result or error is captured in sharedModelReentryMessage.
+#
+# Side effects:
+#    Updates the global status and message used by the case.
+#
+# Dependencies:
+#    llama::generate.
+#
+# Preconditions:
+#    sharedModelSibling must identify another context retaining the active model.
+#
+# Execution cycle:
+#    Called inline by primary-context generation on output delivery in the owning interpreter. The
+#        fixture expects rejection while that context holds the model guard.
 proc sharedModelTrySibling {text} {
     set ::sharedModelReentry [catch {
         llama::generate $::sharedModelSibling "reentrant call" -max_tokens 1
     } ::sharedModelReentryMessage]
 }
 
+# --- P2. Run the case declarations
+# Check registration of model load/free and context create/free.
 test shared-model-api-1.1 {New model and context commands are registered} -body {
     list \
         [expr {[llength [info commands ::llama::model_load]] == 1}] \
@@ -52,6 +171,8 @@ test shared-model-api-1.1 {New model and context commands are registered} -body 
         [expr {[llength [info commands ::llama::context_free]] == 1}]
 } -result {1 1 1 1}
 
+# Reject a context-only load option and an invalid model handle. The latter check does not reach
+# context-option validation.
 test shared-model-api-1.2 {Model and context options reject fields owned by the other layer} -body {
     set modelError [catch {llama::model_load unused.gguf -options {n_threads 2}} modelMessage]
     set contextError [catch {llama::context_create bogus -options {n_gpu_layers 1}} contextMessage]
@@ -59,6 +180,7 @@ test shared-model-api-1.2 {Model and context options reject fields owned by the 
         $contextError $contextMessage
 } -result {1 1 1 {Invalid model handle}}
 
+# Create three contexts and require the model reference guard to reject early free.
 test shared-model-1.1 {One model creates multiple independent context handles} \
     -constraints model -body {
         set model [llama::model_load $::env(TCLLLAMA_TEST_MODEL)]
@@ -71,26 +193,35 @@ test shared-model-1.1 {One model creates multiple independent context handles} \
             list [llength $contexts] $prematureFree \
                 [string match {*contexts or adapters still reference it*} $message]
         } finally {
-            foreach context $contexts {llama::context_free $context}
+            foreach context $contexts {
+                llama::context_free $context
+            }
             llama::model_free $model
         }
     } -result {3 1 1}
 
+# Use the testing hook to compare the exact model pointer across three retained contexts.
 test shared-model-identity-1.1 {Contexts retain the exact same native llama_model pointer} \
     -constraints {model modelIdentity} -body {
         set model [llama::model_load $::env(TCLLLAMA_TEST_MODEL)]
         set contexts {}
         try {
-            foreach name {A B C} {lappend contexts [llama::context_create $model 512]}
+            foreach name {A B C} {
+                lappend contexts [llama::context_create $model 512]
+            }
             list \
                 [::tclllama::test::same_model [lindex $contexts 0] [lindex $contexts 1]] \
                 [::tclllama::test::same_model [lindex $contexts 1] [lindex $contexts 2]]
         } finally {
-            foreach context $contexts {llama::context_free $context}
+            foreach context $contexts {
+                llama::context_free $context
+            }
             llama::model_free $model
         }
     } -result {1 1}
 
+# Compare A and B interleaved continuations against serial references under greedy settings, and
+# require a separate context to generate.
 test shared-model-1.2 {Interleaved contexts preserve deterministic independent continuations} \
     -constraints model -body {
         set model [llama::model_load $::env(TCLLLAMA_TEST_MODEL)]
@@ -114,18 +245,23 @@ test shared-model-1.2 {Interleaved contexts preserve deterministic independent c
             set aNextRef [llama::generate $aRef "Continue the same answer." -max_tokens 4]
             set bFirstRef [llama::generate $bRef "B starts with a different private fact: 47." \
                 -options $opts -max_tokens 4]
-            set bNextRef [llama::generate $bRef "Continue the same answer." -options $opts -max_tokens 4]
+            set bNextRef \
+                [llama::generate $bRef "Continue the same answer." -options $opts -max_tokens 4]
             list \
                 [expr {$aFirst eq $aFirstRef && $aNext eq $aNextRef}] \
                 [expr {$bFirst eq $bFirstRef && $bNext eq $bNextRef}] \
                 [expr {$cFirst ne ""}] \
                 [expr {[llama::get_context $a] > 0 && [llama::get_context $b] > 0}]
         } finally {
-            foreach context $contexts {llama::context_free $context}
+            foreach context $contexts {
+                llama::context_free $context
+            }
             llama::model_free $model
         }
     } -result {1 1 1 1}
 
+# Free a sibling, create another, and check that both surviving contexts and the replacement
+# generate.
 test shared-model-1.3 {Destroying one context leaves siblings and new contexts usable} \
     -constraints model -body {
         set model [llama::model_load $::env(TCLLLAMA_TEST_MODEL)]
@@ -156,6 +292,7 @@ test shared-model-1.3 {Destroying one context leaves siblings and new contexts u
         }
     } -result {1 1 1}
 
+# Delete the public model command and generate through its retained context.
 test shared-model-1.4 {Deleting the model command does not invalidate retained contexts} \
     -constraints model -body {
         set model [llama::model_load $::env(TCLLLAMA_TEST_MODEL)]
@@ -169,6 +306,8 @@ test shared-model-1.4 {Deleting the model command does not invalidate retained c
         }
     } -result 1
 
+# Attempt sibling generation from the active context callback and require the shared-model busy
+# message.
 test shared-model-1.5 {An active context prevents reentrant inference on a sibling context} \
     -constraints model -body {
         set model [llama::model_load $::env(TCLLLAMA_TEST_MODEL)]
@@ -190,6 +329,7 @@ test shared-model-1.5 {An active context prevents reentrant inference on a sibli
         }
     } -result {1 1}
 
+# Verify nonempty generation using legacy init/free.
 test shared-model-1.6 {Traditional init and free remain usable} -constraints model -body {
     set context [llama::init $::env(TCLLLAMA_TEST_MODEL) 512]
     try {
@@ -200,6 +340,8 @@ test shared-model-1.6 {Traditional init and free remain usable} -constraints mod
     }
 } -result 1
 
+# Check snapshot restoration on one multisequence context and observe the other remains empty
+# with no sequence 1.
 test shared-model-1.7 {Contexts keep snapshots and sequence state local to each context} \
     -constraints model -body {
         set model [llama::model_load $::env(TCLLLAMA_TEST_MODEL)]
@@ -224,6 +366,7 @@ test shared-model-1.7 {Contexts keep snapshots and sequence state local to each 
         }
     } -result {1 1 1}
 
+# Try a parent model handle from a child interpreter and check its rejection.
 test shared-model-1.8 {Model handles cannot be used from another Tcl interpreter} \
     -constraints model -body {
         set model [llama::model_load $::env(TCLLLAMA_TEST_MODEL)]
@@ -241,6 +384,7 @@ test shared-model-1.8 {Model handles cannot be used from another Tcl interpreter
         }
     } -result {1 {Invalid model handle}}
 
+# Create model and context in a child, check its context command name and tear down the child.
 test shared-model-1.9 {Interpreter teardown releases model and context handles} \
     -constraints model -body {
         set child [interp create]
@@ -256,6 +400,7 @@ test shared-model-1.9 {Interpreter teardown releases model and context handles} 
         }
     } -result 1
 
+# --- P3. Write Tcltest results and exit with the captured failure status
 set failed $::tcltest::numTests(Failed)
 ::tcltest::cleanupTests
 exit [expr {$failed > 0}]

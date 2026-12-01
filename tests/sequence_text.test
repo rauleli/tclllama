@@ -1,18 +1,61 @@
 #!/usr/bin/env tclsh
-# -----------------------------------------------------------------------------
-# sequence_text.test -- Text and UTF-8 output for independent sequence sampling.
+# ========================================================================
+# sequence_text.test -- Independent sequence text and UTF-8 output
+# Project: Tcl-Llama
+# Module: Binding regression tests
+# License: MIT (repository LICENSE).
 #
-# Purpose: verify text conversion, callbacks, stop behavior and error recovery
-#          for llama::sequence ... generate_text.
-# Public API exercised: llama::init, llama::sequence, llama::tokenize,
-#                       llama::detokenize and llama::free.
-# Requirements: Tcl 8.6, tcltest, a built tclllama package and a local GGUF set
-#               in TCLLLAMA_TEST_MODEL. No backend-specific assumptions.
-# Usage: TCLLLAMA_TEST_MODEL=/path/model.gguf \
-#        tclsh tests/sequence_text.test build/local
-# License: same as the tclllama project.
-# -----------------------------------------------------------------------------
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Exercise text generation, synchronous output callbacks, stop IDs and error paths against
+#    raw-token generation.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest suite. Prints case diagnostics and summary.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest 2 and a host-compatible tclllama 0.1.0 build.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Reads the selected GGUF and creates contexts and inference state in memory.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    The first argument selects the package directory (default build/local). TCLLLAMA_TEST_MODEL
+#    selects the fixture. Use an independent-sampling decoder whose tokenizer can emit the
+#    grammar literals and split the UTF-8 fixture across tokens.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh tests/sequence_text.test ?package-directory?
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    P1 consumes the package argument and loads Tcltest and the binding. P2 runs the fixture
+#    cases and any unconditional validation. P3 reports results. The script exits 1 if Tcltest
+#    counted failures, otherwise 0.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Run in a dedicated interpreter. The suite changes auto_path, clears argv and argc, and
+#    imports ::tcltest::test. Text equality is against explicit literals, collected fragments
+#    and decoded raw IDs. Counts alone do not prove a boundary inside a code point for all
+#    tokenizers.
+#
+# ========================================================================
 
+# --- P1. Select the package and initialize Tcltest
 set packageDir [file normalize [expr {$argc ? [lindex $argv 0] : "build/local"}]]
 set argv {}
 set argc 0
@@ -20,6 +63,7 @@ package require tcltest 2
 namespace import ::tcltest::test
 lappend auto_path $packageDir
 package require tclllama 0.1.0
+# Model cases run only when the selected fixture is an existing file.
 ::tcltest::testConstraint model [expr {
     [info exists ::env(TCLLLAMA_TEST_MODEL)] &&
     [file isfile $::env(TCLLLAMA_TEST_MODEL)]
@@ -34,7 +78,33 @@ package require tclllama 0.1.0
 # explicitly supplied handle and callback variables.
 # -----------------------------------------------------------------------------
 
-# Create a local independent-sampling handle with a small CPU-neutral context.
+##########
+# ::sequenceTextHandle
+#
+# Description:
+#    Create a live context for this suite.
+#
+# Syntax:
+#    ::sequenceTextHandle
+#
+# Arguments:
+#    None.
+#
+# Returns:
+#    The live handle. The caller owns it and frees it with llama::free.
+#
+# Errors:
+#    Environment, option, model and native context errors propagate.
+#
+# Side effects:
+#    Loads the decoder and creates a 512-token context. Enables independent sampling with two
+#        sequences, n_batch 32 and two threads.
+#
+# Dependencies:
+#    llama::init.
+#
+# Preconditions:
+#    TCLLLAMA_TEST_MODEL supplies the compatible local decoder.
 proc sequenceTextHandle {} {
     return [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 -options {
         n_seq_max 2 sequence_sampling true n_threads 2
@@ -42,7 +112,34 @@ proc sequenceTextHandle {} {
     }]
 }
 
-# Register sequence 1 and prefill sequences 0 and 1 with the same prompt.
+##########
+# ::sequenceTextPrefill
+#
+# Description:
+#    Register sequence one and prefill both branches with the same prompt.
+#
+# Syntax:
+#    ::sequenceTextPrefill handle
+#
+# Arguments:
+#    handle - Empty context containing the default sequence zero.
+#
+# Returns:
+#    The token ID list for one prompt.
+#
+# Errors:
+#    Registration, tokenization and prefill errors propagate. An error after registration can leave
+#        fixture state changed.
+#
+# Side effects:
+#    Registers sequence one and submits tokens for Hello. Two sequence prefill calls submit the
+#        lists separately. The caller still owns the handle.
+#
+# Dependencies:
+#    llama::sequence, llama::tokenize.
+#
+# Preconditions:
+#    The prompt must fit each independent prefill.
 proc sequenceTextPrefill {handle} {
     llama::sequence $handle create 1
     set tokens [llama::tokenize $handle Hello]
@@ -51,12 +148,67 @@ proc sequenceTextPrefill {handle} {
     return $tokens
 }
 
-# Append a streaming fragment to the output collected by the current test.
+##########
+# ::sequenceTextCollect
+#
+# Description:
+#    Append a delivered fragment to the test accumulator.
+#
+# Syntax:
+#    ::sequenceTextCollect fragment
+#
+# Arguments:
+#    fragment - A Tcl text fragment from generate_text.
+#
+# Returns:
+#    The updated sequenceTextOutput value.
+#
+# Errors:
+#    Append errors propagate.
+#
+# Side effects:
+#    Updates global sequenceTextOutput.
+#
+# Dependencies:
+#    llama::sequence generate_text.
+#
+# Preconditions:
+#    The test initializes the accumulator.
+#
+# Execution cycle:
+#    The generate_text call invokes this callback inline in the owning interpreter when it delivers
+#        a fragment. The active context is busy until the enclosing call unwinds.
 proc sequenceTextCollect {fragment} {
     append ::sequenceTextOutput $fragment
 }
 
-# Fail from a streaming callback to verify the binding's shared-context reset.
+##########
+# ::sequenceTextInterrupt
+#
+# Description:
+#    Inject an output callback error.
+#
+# Syntax:
+#    ::sequenceTextInterrupt fragment
+#
+# Arguments:
+#    fragment - A delivered text fragment, ignored.
+#
+# Returns:
+#    No successful result.
+#
+# Errors:
+#    Raises TCL_ERROR with sequence text interrupted.
+#
+# Side effects:
+#    None.
+#
+# Dependencies:
+#    llama::sequence generate_text.
+#
+# Execution cycle:
+#    The generate_text call invokes this callback inline in the owning interpreter when it delivers
+#        a fragment. The active context is busy until the enclosing call unwinds.
 proc sequenceTextInterrupt {fragment} {
     error "sequence text interrupted"
 }
@@ -65,6 +217,8 @@ proc sequenceTextInterrupt {fragment} {
 # Public behavior tests
 # -----------------------------------------------------------------------------
 
+# --- P2. Execute the case declarations
+# Compare exact text, callback reconstruction and detokenized raw output from another sequence.
 test sequence-text-1.1 {Text output, callback reconstruction and raw-token compatibility} \
         -constraints model -body {
     set handle [sequenceTextHandle]
@@ -84,6 +238,8 @@ test sequence-text-1.1 {Text output, callback reconstruction and raw-token compa
     }
 } -result {hello 1 1 1}
 
+# Require multiple raw IDs for the accented literal, then compare the exact text and raw-token
+# detokenization.
 test sequence-text-1.2 {UTF-8 text split across token pieces is reconstructed} \
         -constraints model -body {
     set handle [sequenceTextHandle]
@@ -100,6 +256,7 @@ test sequence-text-1.2 {UTF-8 text split across token pieces is reconstructed} \
     }
 } -result {1 ¿sí? 1}
 
+# Require the literal stop-marker spelling with grammar enabled.
 test sequence-text-1.3 {Grammar preserves literal stop-marker text} \
         -constraints model -body {
     set handle [sequenceTextHandle]
@@ -114,6 +271,8 @@ test sequence-text-1.3 {Grammar preserves literal stop-marker text} \
     }
 } -result {<|im_end|>}
 
+# Use a selected stop token from the peer. Require empty text, unchanged position and no
+# finished flag.
 test sequence-text-1.4 {Stop IDs stop this call without decoding the selected token} \
         -constraints model -body {
     set handle [sequenceTextHandle]
@@ -134,6 +293,8 @@ test sequence-text-1.4 {Stop IDs stop this call without decoding the selected to
     }
 } -result {{} 1 0}
 
+# Reject malformed grammar without changing observed info, then propagate a streaming exception
+# and require both positions reset.
 test sequence-text-1.5 {Validation preserves state and callback failure resets all sequences} \
         -constraints model -body {
     set handle [sequenceTextHandle]
@@ -156,6 +317,7 @@ test sequence-text-1.5 {Validation preserves state and callback failure resets a
     }
 } -result {1 1 1 {sequence text interrupted} 1}
 
+# Require the raw-token command to reject a text callback option.
 test sequence-text-1.6 {Text callback option is rejected by raw-token generation} \
         -constraints model -body {
     set handle [sequenceTextHandle]
@@ -168,6 +330,7 @@ test sequence-text-1.6 {Text callback option is rejected by raw-token generation
     }
 } -match glob -result {*Unknown or duplicate sequence generation option*}
 
+# --- P3. Report outcomes and exit with the captured failure status
 set failed $::tcltest::numTests(Failed)
 ::tcltest::cleanupTests
 exit [expr {$failed > 0}]

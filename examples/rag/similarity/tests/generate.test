@@ -1,54 +1,221 @@
-# generate.test -- Synthetic Ollama HTTP response and native callback checks.
+# ========================================================================
+# generate.test
+# Project: Tcl-Llama
+# Module: RAG generation adapter tests
+#
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Exercise Ollama request/response handling and native chat forwarding with synthetic
+#    runtimes.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Tcltest suite invoked as a script.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest, Tcl http, json::write, rl_json 0.15.7 and the generation library.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh generate.test
+#    Tcltest reports case counts. Failed cases produce exit status 1.
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    Save five original HTTP commands, install doubles and run the cases in declaration order.
+#    Restore those commands before cleanupTests on the normal path. The fake llama::chat is
+#    scoped to the test interpreter.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Use a fresh interpreter. Cases share mutable fixture state and the second case inspects the
+#    preceding request. No server, network traffic or model is needed.
+# ========================================================================
+
 package require Tcl 8.6
 package require tcltest
 package require http
 source [file join [file dirname [info script]] .. .. lib generate.tcl]
-namespace eval ::fixture {variable response {{"done":true,"done_reason":"stop","message":{"content":"synthetic answer"}}}; variable status ok; variable code 200; variable request {}}
-foreach name {geturl status ncode data cleanup} {rename ::http::$name ::http::original_$name}
-# Stub a local HTTP request and save its bytes for assertions.
+
+
+##########
+##########
+## Namespace: ::fixture
+## Description: Store simulated HTTP response state and the captured request.
+## Public API: None outside the suite.
+## Internal groups: Response fixtures and request capture.
+## State: response is response text, status is a transport status, code is an HTTP status number
+##    and request holds the URL plus option words.
+## Dependencies: Tcl and the HTTP doubles.
+## Lifecycle: Tests update state before invoking the generator. The interpreter owns the
+##    variables.
+## Restrictions: Sequential use in the test interpreter.
+namespace eval ::fixture \
+    {variable response {{"done":true,"done_reason":"stop","message":{"content":"synthetic answer"}}}; variable status ok; variable code 200; variable request {}}
+foreach name {geturl status ncode data cleanup} {
+    rename ::http::$name ::http::original_$name
+}
+
+##########
+# ::http::geturl
+#
+# Description: Capture the outgoing HTTP request and return a fake token.
+# Syntax: ::http::geturl url ?arg ...?
+# Arguments: url - Request URL. args - Remaining HTTP option words, including the UTF-8 query
+#    bytes.
+# Returns: The fixed mock token.
+# Errors: None expected for a valid invocation.
+# Side effects: Replaces ::fixture::request with a list of the URL and options. No socket is
+#    opened.
 proc ::http::geturl {url args} {set ::fixture::request [list $url {*}$args]; return mock}
-proc ::http::status {token} {return $::fixture::status}
-proc ::http::ncode {token} {return $::fixture::code}
-proc ::http::data {token} {return $::fixture::response}
-proc ::http::cleanup {token} {return}
+
+##########
+# ::http::status
+#
+# Description: Return the configured transport state for a synthetic request.
+# Syntax: ::http::status token
+# Arguments: token - Ignored fake HTTP token.
+# Returns: Current ::fixture::status, such as ok or timeout.
+# Errors: A missing fixture variable propagates.
+# Side effects: Reads fixture state.
+proc ::http::status {token} {
+    return $::fixture::status
+}
+
+##########
+# ::http::ncode
+#
+# Description: Report the simulated HTTP status code.
+# Syntax: ::http::ncode token
+# Arguments: token - Ignored fake HTTP token.
+# Returns: Current ::fixture::code.
+# Errors: A missing fixture variable propagates.
+# Side effects: Reads fixture state.
+proc ::http::ncode {token} {
+    return $::fixture::code
+}
+
+##########
+# ::http::data
+#
+# Description: Supply the configured response body for decoding by the adapter.
+# Syntax: ::http::data token
+# Arguments: token - Ignored fake HTTP token.
+# Returns: Current ::fixture::response as the fixture's ASCII response bytes.
+# Errors: A missing fixture variable propagates.
+# Side effects: Reads fixture state.
+proc ::http::data {token} {
+    return $::fixture::response
+}
+
+##########
+# ::http::cleanup
+#
+# Description: Accept disposal of the synthetic token.
+# Syntax: ::http::cleanup token
+# Arguments: token - Ignored fake HTTP token.
+# Returns: Empty result.
+# Errors: None expected for a valid invocation.
+# Side effects: None. The fake token owns no HTTP resources.
+proc ::http::cleanup {token} {
+    return
+}
 set messages [list [dict create role user content {synthetic question}]]
+
+# Return content from the configured completed response.
 ::tcltest::test generate-ollama-1 {valid completed response} -body {
     ::rag::generate::ollama 11434 model 1000 16 $messages
 } -result {synthetic answer}
+
+# Inspect the preceding request for the loopback chat endpoint and disabled streaming.
 ::tcltest::test generate-ollama-2 {loopback chat only} -body {
     set request $::fixture::request
-    set body [encoding convertfrom utf-8 [lindex $request [expr {[lsearch -exact $request -query] + 1}]]]
-    list [lindex $request 0] [expr {[string first {/api/embed} $request] < 0}] [expr {![::rl_json::json get $body stream]}]
+    set body \
+        [encoding convertfrom utf-8 [lindex $request [expr {[lsearch -exact $request -query] + 1}]]]
+    list [lindex $request 0] [expr {[string first {/api/embed} $request] < 0}] \
+        [expr {![::rl_json::json get $body stream]}]
 } -result {http://127.0.0.1:11434/api/chat 1 1}
+
+# Use done=false and require the adapter to reject the partial response.
 ::tcltest::test generate-ollama-3 {incomplete response rejected} -body {
     set ::fixture::response {{"done":false,"message":{"content":"partial"}}}
     catch {::rag::generate::ollama 11434 model 1000 16 $messages}
 } -result 1
+
+# Simulate HTTP 500 and require an error.
 ::tcltest::test generate-ollama-4 {HTTP error rejected} -body {
     set ::fixture::code 500
     catch {::rag::generate::ollama 11434 model 1000 16 $messages}
 } -result 1
+
+# Simulate a non-ok transport status for timeout and require an error.
 ::tcltest::test generate-ollama-5 {timeout rejected} -body {
     set ::fixture::status timeout
     catch {::rag::generate::ollama 11434 model 1000 16 $messages}
 } -result 1
+
+# Restore ok status and HTTP 200, then require malformed JSON to fail.
 ::tcltest::test generate-ollama-6 {invalid JSON rejected} -body {
     set ::fixture::status ok
     set ::fixture::code 200
     set ::fixture::response {not-json}
     catch {::rag::generate::ollama 11434 model 1000 16 $messages}
 } -result 1
+
+
+##########
+##########
+## Namespace: ::llama
+## Description: Host the synthetic native generation command.
+## Public API: None outside the suite.
+## Internal groups: Native chat double.
+## State: None.
+## Dependencies: Tcl.
+## Lifecycle: Created for the native adapter case and retained until the interpreter exits.
+## Restrictions: Run without a real binding defining the same command.
 namespace eval ::llama {}
-proc ::llama::chat {context messages args} {return [dict create output [list $context $messages $args] reason eog]}
+
+##########
+# ::llama::chat
+#
+# Description: Echo the forwarded native inputs in the detailed result shape.
+# Syntax: ::llama::chat context messages ?arg ...?
+# Arguments: context - Fixture handle word. messages - Test message list. args - Forwarded
+#    option words.
+# Returns: Dictionary with output containing context, messages and args as a list, and reason
+#    eog.
+# Errors: None expected for a valid invocation.
+# Side effects: None. No generation context or model is used.
+proc ::llama::chat {context messages args} {
+    return [dict create output [list $context $messages $args] reason eog]
+}
+
+# Check exact forwarding of the context, message list, sampling options, token limit and details
+# flag.
 ::tcltest::test generate-native-1 {complete history reaches native chat} -body {
     set result [::rag::generate::native handle {temperature 0} 16 $messages]
     list [lindex $result 0] [lindex $result 1] [lindex $result 2]
 } -result [list handle $messages {-options {temperature 0} -max_tokens 16 -details true}]
+
+# Use a completed response with reason length and require the token-limit annotation.
 ::tcltest::test generate-ollama-7 {token limit is shown explicitly} -body {
     set ::fixture::response {{"done":true,"done_reason":"length","message":{"content":"partial"}}}
-    string match {*Response incomplete: token limit*} [::rag::generate::ollama 11434 model 1000 16 $messages]
+    string match {*Response incomplete: token limit*} \
+        [::rag::generate::ollama 11434 model 1000 16 $messages]
 } -result 1
-foreach name {geturl status ncode data cleanup} {rename ::http::$name {}; rename ::http::original_$name ::http::$name}
+
+# Restore HTTP commands before reporting the Tcltest result.
+foreach name {geturl status ncode data cleanup} \
+    {rename ::http::$name {}; rename ::http::original_$name ::http::$name}
 set failed $::tcltest::numTests(Failed)
 ::tcltest::cleanupTests
-if {$failed} {exit 1}
+if {$failed} {
+    exit 1
+}

@@ -1,7 +1,61 @@
 #!/usr/bin/env tclsh
-# fork.test -- Native KV fork and independent continuation.
-# Usage: TCLLLAMA_TEST_MODEL=/path/model.gguf tclsh tests/fork.test build/local
-# Requires Tcl 8.6, tcltest, a built tclllama and a compatible local GGUF.
+# ========================================================================
+# fork.test -- Sequence fork, continuation and ownership
+# Project: Tcl-Llama
+# Module: Binding regression tests
+# License: MIT (repository LICENSE).
+#
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Exercise prefix copying and sampler inheritance, cleanup of branches, and continuation
+#    across binding snapshots.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest suite. Prints case diagnostics and summary.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest 2 and a host-compatible tclllama 0.1.0 build.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Reads the selected GGUF and creates contexts and inference state in memory.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    The first argument selects the package directory (default build/local). TCLLLAMA_TEST_MODEL
+#    selects the fixture. Use a causal decoder with native KV copy, compatible independent
+#    sequence sampling and fixture prompts fitting n_batch=32 where selected.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh tests/fork.test ?package-directory?
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    P1 consumes the package argument and loads Tcltest and the binding. P2 runs the fixture
+#    cases and any unconditional validation. P3 reports results. The script exits 1 if Tcltest
+#    counted failures, otherwise 0.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Run in a dedicated interpreter. The suite changes auto_path, clears argv and argc, and
+#    imports ::tcltest::test. Checks positions, result flags, errors and sampled continuation.
+#    Fork equality is judged through generation and selected info, without inspecting native KV
+#    cells.
+#
+# ========================================================================
+
+# --- P1. Select the package and initialize Tcltest
 set packageDir [file normalize [expr {$argc ? [lindex $argv 0] : "build/local"}]]
 set argv {}
 set argc 0
@@ -9,16 +63,49 @@ package require tcltest 2
 namespace import ::tcltest::test
 lappend auto_path $packageDir
 package require tclllama 0.1.0
-::tcltest::testConstraint model [expr {[info exists ::env(TCLLLAMA_TEST_MODEL)] && [file isfile $::env(TCLLLAMA_TEST_MODEL)]}]
+# Model cases run only when the selected fixture is an existing file.
+::tcltest::testConstraint model \
+    [expr {[info exists ::env(TCLLLAMA_TEST_MODEL)] && [file isfile $::env(TCLLLAMA_TEST_MODEL)]}]
 
-# Invoked by legacy streaming with a text fragment; records whether reentry
-# was rejected. The generator ignores this callback's ordinary return value.
+##########
+# ::forkBusyCallback
+#
+# Description:
+#    Probe the active-handle guard by attempting fork from ID zero to ID one.
+#
+# Syntax:
+#    ::forkBusyCallback fragment
+#
+# Arguments:
+#    fragment - Delivered output fragment, ignored.
+#
+# Returns:
+#    The Tcl catch status.
+#
+# Errors:
+#    The binding result or error is caught.
+#
+# Side effects:
+#    Stores the status in forkBusy. Captures the Tcl result in forkBusyMessage.
+#
+# Dependencies:
+#    llama::generate and the probed binding command.
+#
+# Preconditions:
+#    The case sets forkHandle to the active handle before generation.
+#
+# Execution cycle:
+#    The generate call invokes this callback inline in the owning interpreter when it delivers a
+#        fragment. The active context is busy until the enclosing call unwinds.
 proc forkBusyCallback {fragment} {
     set ::forkBusy [catch {llama::sequence $::forkHandle fork 0 1} ::forkBusyMessage]
 }
 
+# --- P2. Execute the case declarations
+# Copy a prefilled prefix, generate independently and check branch positions and cleanup.
 test fork-1.1 {Native prefix copy, independent generation and cleanup} -constraints model -body {
-    set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 -options {n_seq_max 2 sequence_sampling true n_threads 2 n_threads_batch 2 n_batch 32}]
+    set h \
+        [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 -options {n_seq_max 2 sequence_sampling true n_threads 2 n_threads_batch 2 n_batch 32}]
     try {
         set tokens [llama::tokenize $h {Hello world}]
         set n [llama::sequence $h prefill 0 $tokens]
@@ -35,11 +122,15 @@ test fork-1.1 {Native prefix copy, independent generation and cleanup} -constrai
         llama::clear_cache $h
         list $f $pending [expr {[dict get $info n_past] == $n && [dict get $info pos_max] == $n-1}] \
             [expr {[llength $a] > 0 && $a eq $b}] $rejected $unaffected [llama::get_context $h]
-    } finally {llama::free $h}
+    } finally {
+        llama::free $h
+    }
 } -result {1 1 1 1 1 1 0}
 
+# Materialize the copy, delete the original branch and fork an active child again.
 test fork-1.2 {Source can be deleted after materialization and an active child can be forked again} -constraints model -body {
-    set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 -options {n_seq_max 3 sequence_sampling true n_threads 2 n_threads_batch 2 n_batch 32}]
+    set h \
+        [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 -options {n_seq_max 3 sequence_sampling true n_threads 2 n_threads_batch 2 n_batch 32}]
     try {
         llama::sequence $h create 1
         set t [llama::tokenize $h Hello]
@@ -54,20 +145,27 @@ test fork-1.2 {Source can be deleted after materialization and an active child c
         set inherited [llama::sequence $h info 1]
         list [expr {[llength $first] > 0 && $first eq $second}] $invalid $blocked \
             $blockedMessage [dict get $inherited sampling_started]
-    } finally {llama::free $h}
+    } finally {
+        llama::free $h
+    }
 } -result {1 1 0 1 1}
 
+# Reject invalid sources, destinations and an empty prefix.
 test fork-1.3 {Invalid sources, destinations and empty prefix} -constraints model -body {
-    set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 -options {n_seq_max 2 n_threads 2 n_threads_batch 2}]
+    set h \
+        [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 -options {n_seq_max 2 n_threads 2 n_threads_batch 2}]
     try {
         set errors {}
         foreach args {{0 1} {1 0} {-1 1} {0 -1} {0 2} {0 abc} {0 0}} {
             lappend errors [catch {llama::sequence $h fork {*}$args}]
         }
         list $errors [llama::get_context $h]
-    } finally {llama::free $h}
+    } finally {
+        llama::free $h
+    }
 } -result {{1 1 1 1 1 1 1} 0}
 
+# Attempt a fork from the active output callback and check the busy diagnostic.
 test fork-1.4 {Callback cannot reenter a busy handle} -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 -options {n_threads 2 n_threads_batch 2}]
     try {
@@ -75,11 +173,15 @@ test fork-1.4 {Callback cannot reenter a busy handle} -constraints model -body {
         set ::forkBusy 0
         llama::generate $h Hello -max_tokens 4 -callback forkBusyCallback
         list $::forkBusy $::forkBusyMessage
-    } finally {llama::free $h}
+    } finally {
+        llama::free $h
+    }
 } -result {1 {Handle is busy}}
 
+# Fork in prefill-only mode and check that separate prefill updates each position independently.
 test fork-1.5 {Prefill-only mode continues each branch independently} -constraints model -body {
-    set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 -options {n_seq_max 2 n_threads 2 n_threads_batch 2 n_batch 32}]
+    set h \
+        [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 -options {n_seq_max 2 n_threads 2 n_threads_batch 2 n_batch 32}]
     try {
         set n [llama::sequence $h prefill 0 [llama::tokenize $h Hello]]
         llama::sequence $h fork 0 1
@@ -91,11 +193,16 @@ test fork-1.5 {Prefill-only mode continues each branch independently} -constrain
             [expr {[dict get $second n_past] == $n+1}] \
             [expr {[dict get [llama::sequence $h info 0] n_past] == $n+2}] \
             [expr {$second eq [llama::sequence $h info 1]}]
-    } finally {llama::free $h}
+    } finally {
+        llama::free $h
+    }
 } -result {1 1 1 1}
 
+# Fork before sampling and compare initialized branch generation and inherited settings through
+# results.
 test fork-1.6 {Persistent options and cached logits are inherited before sampling} -constraints model -body {
-    set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 -options {n_seq_max 2 sequence_sampling true n_threads 2 n_threads_batch 2 n_batch 32}]
+    set h \
+        [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 -options {n_seq_max 2 sequence_sampling true n_threads 2 n_threads_batch 2 n_batch 32}]
     try {
         set tokens [llama::tokenize $h Hello]
         llama::sequence $h prefill 0 $tokens
@@ -107,9 +214,13 @@ test fork-1.6 {Persistent options and cached logits are inherited before samplin
         set a [llama::sequence $h generate 0 -max_tokens 3]
         set b [llama::sequence $h generate 1 -max_tokens 3]
         list [expr {[llength $a] > 0 && $a eq $b}] [regexp {^[0-9]+$} [llama::detokenize $h $b]]
-    } finally {llama::free $h}
+    } finally {
+        llama::free $h
+    }
 } -result {1 1}
 
+# Fork an active sampler, compare continuations and use a binding snapshot to replay both
+# branches.
 test fork-1.7 {Fork after sampling clones continuation state and survives snapshots} -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 -options {
         n_seq_max 3 sequence_sampling true n_threads 2 n_threads_batch 2 n_batch 32}]
@@ -153,9 +264,12 @@ test fork-1.7 {Fork after sampling clones continuation state and survives snapsh
             [expr {$expectedIndividual eq $actualIndividual}] \
             [expr {[dict get $roundExpected 0 token] == [dict get $roundActual 0 token] &&
                 [dict get $roundExpected 1 token] == [dict get $roundActual 1 token]}]
-    } finally {llama::free $h}
+    } finally {
+        llama::free $h
+    }
 } -result {1 1 1 1 1 1 1 1 1 1}
 
+# Reject a fork from a terminal sequence and verify that the destination remains unavailable.
 test fork-1.8 {A terminal sequence cannot create a permanently pending branch} -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 -options {
         n_seq_max 2 sequence_sampling true n_threads 2 n_threads_batch 2 n_batch 32}]
@@ -166,9 +280,13 @@ test fork-1.8 {A terminal sequence cannot create a permanently pending branch} -
         set failed [catch {llama::sequence $h fork 0 1} message]
         set unused [catch {llama::sequence $h info 1}]
         list $failed $message $unused [string equal $before [llama::sequence $h info 0]]
-    } finally {llama::free $h}
+    } finally {
+        llama::free $h
+    }
 } -result {1 {Cannot fork a finished sequence} 1 1}
 
+# Compare branch token IDs from a shared step before and after restoring a snapshot with Mirostat
+# and logit bias.
 test fork-1.9 {Fork preserves adaptive Mirostat state and logit bias through snapshot restore} -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 -options {
         n_seq_max 2 sequence_sampling true n_threads 2 n_threads_batch 2 n_batch 32}]
@@ -190,9 +308,13 @@ test fork-1.9 {Fork preserves adaptive Mirostat state and logit bias through sna
         list [expr {$saved > 0}] \
             [expr {[dict get $expectedSequences 0 token] == [dict get $actualSequences 0 token]}] \
             [expr {[dict get $expectedSequences 1 token] == [dict get $actualSequences 1 token]}]
-    } finally {llama::free $h}
+    } finally {
+        llama::free $h
+    }
 } -result {1 1 1}
 
+# Fork an active schema-constrained sampler. Check one-token continuation lengths and equal
+# positions, then save a snapshot.
 test fork-1.10 {Fork clones an active JSON Schema sampler and continues both branches} -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 -options {
         n_seq_max 2 sequence_sampling true n_threads 2 n_threads_batch 2 n_batch 32}]
@@ -216,9 +338,12 @@ test fork-1.10 {Fork clones an active JSON Schema sampler and continues both bra
             [expr {[llength $sourceNext] == 1 && [llength $destinationNext] == 1}] \
             [expr {[dict get $after0 n_past] == [dict get $after1 n_past]}] \
             [expr {$snapshot > 0}]
-    } finally {llama::free $h}
+    } finally {
+        llama::free $h
+    }
 } -result {1 1 1 1 1 1}
 
+# --- P3. Report outcomes and exit with the captured failure status
 set failed $::tcltest::numTests(Failed)
 ::tcltest::cleanupTests
 exit [expr {$failed > 0}]

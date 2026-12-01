@@ -1,22 +1,105 @@
 #!/usr/bin/env tclsh
-# context_configuration.test -- Native context options and model characteristics.
-# Tests requested/effective separation and replacement-context persistence.
-# Requires Tcl 8.6, tcltest, tclllama 0.1.0 and optional TCLLLAMA_TEST_MODEL.
+# ========================================================================
+# context_configuration.test -- Native context configuration and restoration
+# Project: Tcl-Llama
+# Module: Binding regression tests
+# License: MIT (repository LICENSE).
+#
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Check scalar validation, requested and effective context settings, and survival across
+#    state replacement.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest suite. Prints case and summary results.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest 2 and a host-compatible tclllama 0.1.0 build.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Uses a nonexistent path as a validation sentinel. Reads the GGUF and keeps native state
+#    bytes and snapshots in memory.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    The first argument selects the package directory (default build/local, relative to the
+#    working directory). The model constraint checks only that TCLLLAMA_TEST_MODEL is set. The
+#    caller supplies a compatible local causal GGUF with a chat template for the defaults case.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh tests/context_configuration.test ?package-directory?
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    P1 resolves the package, consumes command-line arguments and loads Tcltest and the binding.
+#    P2 runs constrained and unconditional cases. P3 reports the results. Finishes with
+#    cleanupTests; the Tcltest Failed count is the suite outcome.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Run in a dedicated Tcl interpreter; the suite changes auto_path, clears argv and argc and
+#    imports the test command. The suite samples selected native keys and restoration
+#    combinations on one model. It does not measure model quality, memory use or noncausal
+#    support.
+#
+# ========================================================================
+
+# --- P1. Resolve test inputs and load the package
 set packageDir [file normalize [expr {$argc ? [lindex $argv 0] : "build/local"}]]
 set argv {}; set argc 0
 package require tcltest 2
 namespace import ::tcltest::test
 lappend auto_path $packageDir
 package require tclllama 0.1.0
+# The model constraint checks presence only. The caller supplies a readable model.
 ::tcltest::testConstraint model [info exists ::env(TCLLLAMA_TEST_MODEL)]
 
-# options is a context-option list; returns true only for pre-load validation
-# rejection. A missing model-file error does not count as successful validation.
+##########
+# ::contextRejected
+#
+# Description:
+#    Classify a rejected option set using a nonexistent model path.
+#
+# Syntax:
+#    ::contextRejected options
+#
+# Arguments:
+#    options - Candidate option list for llama::init.
+#
+# Returns:
+#    1 if the call raises a Tcl error other than Failed to load model, otherwise 0.
+#
+# Errors:
+#    The binding error is caught.
+#
+# Side effects:
+#    Attempts initialization with a sentinel path.
+#
+# Dependencies:
+#    llama::init.
+#
+# Preconditions:
+#    The sentinel /nonexistent-model.gguf must remain absent.
 proc contextRejected {options} {
     set code [catch {llama::init /nonexistent-model.gguf 512 -options $options} message]
     expr {$code && $message ne "Failed to load model"}
 }
 
+# --- P2. Run the case declarations
+# Require early rejection for every invalid scalar or combination, excluding the ordinary load
+# failure from success.
 test context-configuration-1.1 {Invalid scalar inputs reject before model loading} -body {
     set results {}
     foreach options {
@@ -30,10 +113,14 @@ test context-configuration-1.1 {Invalid scalar inputs reject before model loadin
         {yarn_beta_fast 0} {yarn_attn_factor 0} {yarn_beta_slow Inf}
         {yarn_orig_ctx -1} {yarn_orig_ctx 2147483648}
         {type_k q4_0} {type_v invalid} {no_perf invalid}
-    } {lappend results [contextRejected $options]}
+    } {
+        lappend results [contextRejected $options]
+    }
     expr {[lsearch -exact $results 0] < 0}
 } -result 1
 
+# Check selected default requests, effective causal attention and context size, model numeric
+# fields and a nonempty chat template.
 test context-configuration-1.2 {Native defaults and model characteristics preserve existing keys} -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 -options {n_threads 2 n_threads_batch 2}]
     try {
@@ -43,7 +130,9 @@ test context-configuration-1.2 {Native defaults and model characteristics preser
         set m [dict get $info model]
         set numeric 1
         foreach key {n_embd_out n_layer_nextn n_head n_head_kv n_swa rope_type decoder_start_token} {
-            if {![string is integer -strict [dict get $m $key]]} {set numeric 0}
+            if {![string is integer -strict [dict get $m $key]]} {
+                set numeric 0
+            }
         }
         list [dict get $req n_outputs_max] [dict get $req n_outputs_max_per_seq] \
             [dict get $req type_k] [dict get $req rope_scaling_type] \
@@ -51,9 +140,14 @@ test context-configuration-1.2 {Native defaults and model characteristics preser
             [expr {[dict get $eff n_ctx] == [dict get $info n_ctx]}] $numeric \
             [string is double -strict [dict get $m rope_freq_scale_train]] \
             [expr {[string length [dict get $m chat_template]] > 0}]
-    } finally {llama::free $h}
+    } finally {
+        llama::free $h
+    }
 } -result {0 1 f16 -1 1 1 1 1 1 1}
 
+# Use two contexts on one model. Reject a YaRN request that would mutate training metadata and
+# reject incompatible cache bytes on the sibling. Check requested settings after state restore,
+# memory edit and snapshot replacement.
 test context-configuration-1.3 {Independent context settings survive native and snapshot restoration and memory edits} -constraints model -body {
     set m [llama::model_load $::env(TCLLLAMA_TEST_MODEL)]
     set a [llama::context_create $m 512 -options {
@@ -67,13 +161,18 @@ test context-configuration-1.3 {Independent context settings survive native and 
     set b [llama::context_create $m 512 -options {n_threads 2 n_threads_batch 2}]
     try {
         set trainingBefore [dict get [llama::info $b] model n_ctx_train]
-        set badYarn [catch {llama::context_create $m 512 -options {rope_scaling_type 2 rope_freq_scale 0.5}}]
-        if {!$badYarn || $trainingBefore != [dict get [llama::info $b] model n_ctx_train]} {error "YaRN changed shared model"}
+        set badYarn \
+            [catch {llama::context_create $m 512 -options {rope_scaling_type 2 rope_freq_scale 0.5}}]
+        if {!$badYarn || $trainingBefore != [dict get [llama::info $b] model n_ctx_train]} {
+            error "YaRN changed shared model"
+        }
         set requested [dict get [llama::info $a] context requested]
         llama::prefill $a {1 2 3 4}
         set bytes [llama::state_get $a]
         set incompatible [catch {llama::state_set $b $bytes}]
-        if {!$incompatible || [llama::get_context $b] != 0} {error "incompatible cache type changed destination context"}
+        if {!$incompatible || [llama::get_context $b] != 0} {
+            error "incompatible cache type changed destination context"
+        }
         llama::state_set $a $bytes
         llama::generate $a {new input} -max_tokens 1
         llama::snapshot_save $a
@@ -87,6 +186,8 @@ test context-configuration-1.3 {Independent context settings survive native and 
     } finally {llama::context_free $a; llama::context_free $b; llama::model_free $m}
 } -result {1 f16 0 0}
 
+# Exercise a compatible YaRN request through prefill, decoding and snapshot restoration, then
+# verify the request and advanced position.
 test context-configuration-1.4 {YaRN configuration executes through native decoding and state restoration} -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 -options {
         n_threads 2 n_threads_batch 2 rope_scaling_type 2 rope_freq_scale 0
@@ -101,6 +202,9 @@ test context-configuration-1.4 {YaRN configuration executes through native decod
         set request [dict get [llama::info $h] context requested]
         list [dict get $request rope_scaling_type] [dict get $request yarn_orig_ctx] \
             [expr {[llama::get_context $h] > 3}]
-    } finally {llama::free $h}
+    } finally {
+        llama::free $h
+    }
 } -result {2 512 1}
+# --- P3. Write Tcltest results
 ::tcltest::cleanupTests

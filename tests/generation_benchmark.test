@@ -1,20 +1,78 @@
 #!/usr/bin/env tclsh
-# -----------------------------------------------------------------------------
-# generation_benchmark.test -- Verify generated token accounting in benchmark TSV.
-# Uses a synthetic package whose generation stops early, without model inference.
-# Requires Tcl 8.6, tcltest, sha256sum, and the laboratory benchmark script.
-# -----------------------------------------------------------------------------
+# ========================================================================
+# generation_benchmark.test -- Synthetic generation accounting
+# Project: Tcl-Llama
+# Module: Laboratory regression tests
+# License: MIT (repository LICENSE).
+#
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Assert that generated and requested tokens occupy distinct TSV columns.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest suite. Prints Tcltest results.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest 2. Requires sha256sum and the benchmark script. The native extension is
+#    replaced by a Tcl package fixture.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Creates a scratch directory with a small text fixture named fixture.gguf, a mock package
+#    and pkgIndex.tcl.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    Clears incoming CLI arguments. The child gets the fixture TCLLIBPATH, restored in the
+#    parent afterward.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh tests/generation_benchmark.test from a disposable working directory.
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    P1 creates the synthetic model and package. P2 runs the benchmark in a child and checks the
+#    TSV. P3 removes the scratch directory and reports results.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    The mock returns predetermined counts. The test does not measure native throughput or infer
+#    hardware capability.
+#
+# ========================================================================
 
 set argv {}
 set argc 0
 package require tcltest 2
 namespace import ::tcltest::test
 set repo [file normalize [file join [file dirname [info script]] ..]]
+# --- P1. Create the scratch model and synthetic package
 set temporary [::tcltest::makeDirectory benchmark-mock]
 set model [file join $temporary fixture.gguf]
 set channel [open $model w]
 puts $channel fixture
 close $channel
+# The emitted ::llama namespace is private to the child test interpreter.
+# Its package index sources this fixture for tclllama 0.1.0. The procedures
+# accept variadic arguments, ignore them and keep no state. No native errors
+# or resource effects are simulated. Definitions below are emitted verbatim.
+# model_load -> model. context_create -> context. These are placeholder names.
+# model_free, context_free, sequence and clear_cache -> empty string.
+# tokenize -> two token IDs, 1 and 2. prefill and batch_prefill -> empty string.
+# batch_step -> empty string. It performs no decoding.
+# generate -> details with output x, reason eog and generated_tokens 2.
+# chat -> details with output x, reason eog and generated_tokens 1.
 set packageFile [open [file join $temporary mock.tcl] w]
 puts $packageFile {
     namespace eval llama {}
@@ -38,11 +96,15 @@ puts $index {package ifneeded tclllama 0.1.0 [list source [file join $dir mock.t
 close $index
 
 # The child process must report actual decoded tokens when generation ends early.
+# --- P2. Run the benchmark and check token accounting
+# Assert actual counts 2 and 1 and the requested cap 16 for both timed operations.
 test generation-benchmark-1.1 {requested cap and actual decoded count differ} -body {
     # The child must resolve the mock package even when the parent runner set
     # TCLLIBPATH to an installed tclllama package.
     set hadTclLibPath [info exists ::env(TCLLIBPATH)]
-    if {$hadTclLibPath} {set savedTclLibPath $::env(TCLLIBPATH)}
+    if {$hadTclLibPath} {
+        set savedTclLibPath $::env(TCLLIBPATH)
+    }
     try {
         set ::env(TCLLIBPATH) $temporary
         set output [exec \
@@ -66,5 +128,6 @@ test generation-benchmark-1.1 {requested cap and actual decoded count differ} -b
     set results
 } -result {{generate_16_end_to_end 2 16} {chat_16 1 16}}
 
+# --- P3. Remove the fixtures and report the results
 ::tcltest::removeDirectory benchmark-mock
 ::tcltest::cleanupTests

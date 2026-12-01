@@ -1,15 +1,61 @@
 #!/usr/bin/env tclsh
-# -----------------------------------------------------------------------------
-# embeddings.test — Native single-text embeddings through llama.cpp
+# ========================================================================
+# embeddings.test -- Single-text native embeddings
+# Project: Tcl-Llama
+# Module: Binding regression tests
+# License: MIT (repository LICENSE).
 #
-# Purpose: exercise embedding-context ownership, native sequence pooling,
-#          vector extraction, normalization, and the generation-context guard.
-# Public API under test: llama::embedding_context_create and llama::embed.
-# Requirements: Tcl 8.6, tcltest, tclllama 0.1.0; model cases use
-#               TCLLLAMA_TEST_EMBEDDING_MODEL or TCLLLAMA_TEST_DECODER_MODEL.
-# Version follows the package's historical code progression; project license.
-# -----------------------------------------------------------------------------
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Check vector shape and values, sequence pooling, L2 normalization, input validation and
+#    retained model ownership.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest suite. Prints case diagnostics and summary.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest 2 and a host-compatible tclllama 0.1.0 build.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Reads local GGUF files and retains model and context handles in memory.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    The first argument selects the package directory (default build/local). model requires an
+#    existing TCLLLAMA_TEST_EMBEDDING_MODEL path. Supply an encoder whose model defaults select
+#    compatible attention and sequence pooling. decoderModel requires
+#    TCLLLAMA_TEST_DECODER_MODEL and uses explicit causal attention with MEAN pooling.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh tests/embeddings.test ?package-directory?
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    P1 selects and loads the package and prepares the suite. P2 runs fixture-dependent and
+#    unconditional cases. P3 reports outcomes. Read Failed in the Tcltest summary for the
+#    outcome. This script ends at cleanupTests.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Run in a dedicated interpreter. The suite clears argv and argc and imports ::tcltest::test.
+#    The oracle checks numerical and structural properties for fixed inputs. It compares
+#    repeatability, a different vector and a unit norm without assessing text meaning.
+#
+# ========================================================================
 
+# --- P1. Select the package and initialize Tcltest
 set packageDir [file normalize [expr {$argc ? [lindex $argv 0] : "build/local"}]]
 set argv {}
 set argc 0
@@ -18,20 +64,25 @@ namespace import ::tcltest::test
 lappend auto_path $packageDir
 package require tclllama 0.1.0
 
+# The constraint checks file existence. Compatibility depends on the supplied model.
 ::tcltest::testConstraint model [expr {
     [info exists ::env(TCLLLAMA_TEST_EMBEDDING_MODEL)] &&
     [file isfile $::env(TCLLLAMA_TEST_EMBEDDING_MODEL)]
 }]
+# This path selects the causal decoder case with explicit MEAN pooling.
 ::tcltest::testConstraint decoderModel [expr {
     [info exists ::env(TCLLLAMA_TEST_DECODER_MODEL)] &&
     [file isfile $::env(TCLLLAMA_TEST_DECODER_MODEL)]
 }]
 
+# --- P2. Execute the case declarations
+# Check registration of embedding context creation and single-text embedding commands.
 test embeddings-api-1.1 {Embedding commands are registered} -body {
     list [llength [info commands ::llama::embedding_context_create]] \
         [llength [info commands ::llama::embed]]
 } -result {1 1}
 
+# Create an embedding context and check the generation guard and diagnostic.
 test embeddings-api-1.2 {Generation operations reject embedding contexts} -constraints model -body {
     set model [llama::model_load $::env(TCLLLAMA_TEST_EMBEDDING_MODEL)]
     set context {}
@@ -40,11 +91,16 @@ test embeddings-api-1.2 {Generation operations reject embedding contexts} -const
         set code [catch {llama::generate $context ignored -max_tokens 1} message]
         list $code [string match {*embedding context*} $message]
     } finally {
-        if {$context ne {}} {llama::context_free $context}
+        if {$context ne {}} {
+            llama::context_free $context
+        }
         llama::model_free $model
     }
 } -result {1 1}
 
+# Compare the first vector with model output dimension. Check sampled numeric magnitude,
+# repeated output within 1e-5, different text yielding a different result and an L2 norm within
+# 1e-5 of one.
 test embeddings-native-1.1 {Native vectors have model dimensions, finite values and repeat consistently} \
     -constraints model -body {
         set model [llama::model_load $::env(TCLLLAMA_TEST_EMBEDDING_MODEL)]
@@ -64,20 +120,28 @@ test embeddings-native-1.1 {Native vectors have model dimensions, finite values 
                     set finite 0
                 }
                 set difference [expr {abs(double($value) - double($again))}]
-                if {$difference > $maxDifference} {set maxDifference $difference}
+                if {$difference > $maxDifference} {
+                    set maxDifference $difference
+                }
             }
             set normSquared 0.0
-            foreach value $normalized {set normSquared [expr {$normSquared + double($value) * double($value)}]}
+            foreach value $normalized {
+                set normSquared [expr {$normSquared + double($value) * double($value)}]
+            }
             set different [expr {$first ne $other}]
             list [dict get $info context_kind] [expr {[llength $first] == $dim}] $finite \
                 [expr {$maxDifference < 1.0e-5}] $different \
                 [expr {abs(sqrt($normSquared) - 1.0) < 1.0e-5}]
         } finally {
-            if {$context ne {}} {llama::context_free $context}
+            if {$context ne {}} {
+                llama::context_free $context
+            }
             llama::model_free $model
         }
     } -result {embedding 1 1 1 1 1}
 
+# Reject an empty string, duplicate normalization, NONE pooling and over-capacity text. Check
+# selected diagnostics.
 test embeddings-native-1.2 {Empty input, unsupported pooling and duplicate options are rejected} \
     -constraints model -body {
         set model [llama::model_load $::env(TCLLLAMA_TEST_EMBEDDING_MODEL)]
@@ -90,16 +154,23 @@ test embeddings-native-1.2 {Empty input, unsupported pooling and duplicate optio
                 set noPooling [llama::embedding_context_create $model 512 -options {pooling_type none}]
                 llama::embed $noPooling text
             }]
-            if {[info exists noPooling]} {llama::context_free $noPooling}
-            set tooLong [catch {llama::embed $context [string repeat {texto largo } 200]} longMessage]
+            if {[info exists noPooling]} {
+                llama::context_free $noPooling
+            }
+            set tooLong \
+                [catch {llama::embed $context [string repeat {texto largo } 200]} longMessage]
             list $empty [string match {*must not be empty*} $emptyMessage] $duplicate $incompatible \
                 $tooLong [string match {*exceeds embedding context or batch capacity*} $longMessage]
         } finally {
-            if {$context ne {}} {llama::context_free $context}
+            if {$context ne {}} {
+                llama::context_free $context
+            }
             llama::model_free $model
         }
     } -result {1 1 1 1 1 1}
 
+# Reject model free while contexts retain it. Free the ordinary context and confirm the
+# embedding context still returns the same dimension.
 test embeddings-native-1.3 {Embedding and ordinary contexts retain one shared model independently} \
     -constraints model -body {
         set model [llama::model_load $::env(TCLLLAMA_TEST_EMBEDDING_MODEL)]
@@ -115,12 +186,18 @@ test embeddings-native-1.3 {Embedding and ordinary contexts retain one shared mo
             set stillAlive [llength [llama::embed $embedding {modelo compartido}]]
             list $refused [expr {$dimension == $stillAlive}]
         } finally {
-            if {$ordinary ne {}} {llama::context_free $ordinary}
-            if {$embedding ne {}} {llama::context_free $embedding}
+            if {$ordinary ne {}} {
+                llama::context_free $ordinary
+            }
+            if {$embedding ne {}} {
+                llama::context_free $embedding
+            }
             llama::model_free $model
         }
     } -result {1 1}
 
+# Use explicit causal MEAN on the decoder. Compare vector length with model metadata and require
+# n_past zero.
 test embeddings-native-2.1 {Decoder-only model uses causal decode with native mean pooling} \
     -constraints decoderModel -body {
         set model [llama::model_load $::env(TCLLLAMA_TEST_DECODER_MODEL)]
@@ -134,9 +211,12 @@ test embeddings-native-2.1 {Decoder-only model uses causal decode with native me
             list [expr {[llength $vector] == $dimension}] \
                 [expr {[dict get [llama::info $context] n_past] == 0}]
         } finally {
-            if {$context ne {}} {llama::context_free $context}
+            if {$context ne {}} {
+                llama::context_free $context
+            }
             llama::model_free $model
         }
     } -result {1 1}
 
+# --- P3. Release suite resources and report outcomes
 ::tcltest::cleanupTests

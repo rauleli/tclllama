@@ -1,22 +1,96 @@
-/* sampling_strategies.cpp -- Synthetic behavior checks for native samplers. */
+/**
+ * ========================================================================
+ * @file sampling_strategies.cpp
+ * @brief Characterize filters and terminal samplers with synthetic logits.
+ * Project: Tcl-Llama
+ * Module: Native binding tests
+ * License: MIT (see LICENSE).
+ *
+ * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+ * @par Public API:
+ * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+ *     Standalone test executable.
+ *
+ * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+ * @par Dependencies:
+ * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+ *     Pinned llama.cpp, its static PIC archives and the C++ standard library.
+ *
+ * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+ * @par Usage:
+ * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+ *     Run make -f Makefile.local sampling-strategies-test.
+ *
+ * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+ * @par Lifecycle:
+ * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+ *     Each scenario owns its samplers and clones and frees them on completion.
+ *     Stack arrays are rebuilt when advancing Adaptive-P with new candidates.
+ *
+ * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+ * @par Restrictions:
+ * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+ *     Requires assertions enabled. Expectations use the pinned engine and fixed seeds.
+ *     Runs scenarios serially without Tcl or a model.
+ *
+ * ========================================================================
+ */
 #include "llama.h"
 
 #include <cassert>
 #include <cmath>
 
+// ---------- Fixture helpers ----------
+
+/**
+ * @brief Look for a token ID in the current candidate range.
+ * @param[in] candidates Borrowed array after any in-place filtering.
+ * @param[in] token Token ID to look up.
+ * @return True if the ID is present within the current size.
+ * @pre The current data pointer addresses size readable entries.
+ */
 static bool HasToken(const llama_token_data_array &candidates, llama_token token) {
     for (size_t i = 0; i < candidates.size; ++i) {
-        if (candidates.data[i].id == token) return true;
+        if (candidates.data[i].id == token)
+            return true;
     }
     return false;
 }
 
+// ---------- Directed scenarios ----------
+
+/**
+ * @brief Characterize filters and terminal samplers with synthetic logits.
+ * @retval 0 All sampler assertions passed with assertions enabled.
+ * @note Assertion failures abort. Native exceptions are uncaught.
+ * @par Ownership
+ * Candidate descriptors borrow mutable stack arrays. Clone handles are separately
+ * owned. Release each sampler with llama_sampler_free on the successful path.
+ * @par Side effects
+ * Apply operations can update logits, candidate ranges and selections in place.
+ * Accept and reset mutate the relevant sampler's own state.
+ * @par Fixture expectations
+ * The temperature comparison allows 1e-6 per logit. The pinned Adaptive-P
+ * clone copies EMA and pending fields and initializes its RNG from the seed.
+ * The probe advances the original five times, then requires a selection
+ * difference within 16 comparisons. XTC compares the original and clone's
+ * surviving token IDs. DRY checks a penalty after accepting 1, 2, 1.
+ * Clone or reset calls without a follow-up assertion exercise lifecycle only.
+ *
+ * @par Processing flow
+ * P1. Check sigma zero preserves size and positive sigma filters finite logits.
+ * P2. Compare static and extended temperature with zero dynamic range.
+ * P3. Clone both samplers and check Adaptive-P selects an in-range candidate.
+ * P4. Require the advanced Adaptive-P sampler and its reseeded clone to diverge.
+ * P5. Check typical filtering reduces the set and retains token 0.
+ * P6. Compare XTC filtering with its clone, then exercise reset.
+ * P7. Check DRY penalizes the repeating candidate, then clone and reset.
+ */
 int main() {
+    // --- P1. Check sigma zero preserves size and positive sigma filters finite logits
     {
-        // The pinned engine defines sigma <= 0 as a no-op. A positive value
-        // truncates candidates while remaining a filter (not a selector).
-        llama_token_data values[] = {{0, 4.0f, 0.0f}, {1, 3.0f, 0.0f},
-            {2, 2.0f, 0.0f}, {3, 0.0f, 0.0f}};
+        llama_token_data values[] = {
+            {0, 4.0f, 0.0f}, {1, 3.0f, 0.0f}, {2, 2.0f, 0.0f}, {3, 0.0f, 0.0f}};
         llama_token_data_array candidates = {values, 4, -1, false};
         llama_sampler *disabled = llama_sampler_init_top_n_sigma(0.0f);
         assert(disabled != nullptr);
@@ -31,15 +105,16 @@ int main() {
         llama_sampler_apply(sigma, &candidates);
         size_t finite_logits = 0;
         for (size_t i = 0; i < candidates.size; ++i) {
-            if (std::isfinite(candidates.data[i].logit)) ++finite_logits;
+            if (std::isfinite(candidates.data[i].logit))
+                ++finite_logits;
         }
         assert(finite_logits > 0 && finite_logits < 4);
         llama_sampler_free(sigma_clone);
         llama_sampler_free(sigma);
     }
 
+    // --- P2. Compare static and extended temperature with zero dynamic range
     {
-        // delta == 0 follows the same native scaling as the legacy sampler.
         llama_token_data legacy_values[] = {{0, 3.0f, 0.0f}, {1, 1.0f, 0.0f}};
         llama_token_data extended_values[] = {{0, 3.0f, 0.0f}, {1, 1.0f, 0.0f}};
         llama_token_data_array legacy = {legacy_values, 2, -1, false};
@@ -55,11 +130,9 @@ int main() {
         llama_sampler_free(standard);
     }
 
+    // --- P3. Clone both samplers and check Adaptive-P selects an in-range candidate
     {
-        // Exercise construction, clone and destruction for the two additional
-        // public samplers. Adaptive-P is terminal and selects an index.
-        llama_token_data values[] = {{0, 4.0f, 0.0f}, {1, 3.0f, 0.0f},
-            {2, 2.0f, 0.0f}};
+        llama_token_data values[] = {{0, 4.0f, 0.0f}, {1, 3.0f, 0.0f}, {2, 2.0f, 0.0f}};
         llama_token_data_array candidates = {values, 3, -1, false};
         llama_sampler *temperature = llama_sampler_init_temp_ext(0.8f, 0.2f, 1.0f);
         llama_sampler *adaptive = llama_sampler_init_adaptive_p(0.3f, 0.9f, 17);
@@ -77,14 +150,13 @@ int main() {
         llama_sampler_free(temperature);
     }
 
+    // --- P4. Require the advanced Adaptive-P sampler and its reseeded clone to diverge
     {
-        // Characterize the pinned Adaptive-P clone implementation. It copies
-        // EMA/pending fields but re-seeds rather than copying the advanced RNG.
         llama_sampler *adaptive = llama_sampler_init_adaptive_p(0.3f, 0.9f, 29);
         assert(adaptive != nullptr);
         for (int i = 0; i < 5; ++i) {
-            llama_token_data values[] = {{0, 4.0f, 0.0f}, {1, 3.0f, 0.0f},
-                {2, 2.0f, 0.0f}, {3, 1.0f, 0.0f}};
+            llama_token_data values[] = {
+                {0, 4.0f, 0.0f}, {1, 3.0f, 0.0f}, {2, 2.0f, 0.0f}, {3, 1.0f, 0.0f}};
             llama_token_data_array candidates = {values, 4, -1, false};
             llama_sampler_apply(adaptive, &candidates);
             assert(candidates.selected >= 0 && candidates.selected < 4);
@@ -94,10 +166,10 @@ int main() {
         assert(clone != nullptr);
         bool diverged = false;
         for (int i = 0; i < 16 && !diverged; ++i) {
-            llama_token_data left[] = {{0, 4.0f, 0.0f}, {1, 3.0f, 0.0f},
-                {2, 2.0f, 0.0f}, {3, 1.0f, 0.0f}};
-            llama_token_data right[] = {{0, 4.0f, 0.0f}, {1, 3.0f, 0.0f},
-                {2, 2.0f, 0.0f}, {3, 1.0f, 0.0f}};
+            llama_token_data left[] = {
+                {0, 4.0f, 0.0f}, {1, 3.0f, 0.0f}, {2, 2.0f, 0.0f}, {3, 1.0f, 0.0f}};
+            llama_token_data right[] = {
+                {0, 4.0f, 0.0f}, {1, 3.0f, 0.0f}, {2, 2.0f, 0.0f}, {3, 1.0f, 0.0f}};
             llama_token_data_array a = {left, 4, -1, false};
             llama_token_data_array b = {right, 4, -1, false};
             llama_sampler_apply(adaptive, &a);
@@ -113,9 +185,10 @@ int main() {
         llama_sampler_free(adaptive);
     }
 
+    // --- P5. Check typical filtering reduces the set and retains token 0
     {
-        llama_token_data values[] = {{0, 3.0f, 0.0f}, {1, 2.9f, 0.0f},
-            {2, 0.0f, 0.0f}, {3, -4.0f, 0.0f}};
+        llama_token_data values[] = {
+            {0, 3.0f, 0.0f}, {1, 2.9f, 0.0f}, {2, 0.0f, 0.0f}, {3, -4.0f, 0.0f}};
         llama_token_data_array candidates = {values, 4, -1, false};
         llama_sampler *typical = llama_sampler_init_typical(0.5f, 1);
         assert(typical != nullptr);
@@ -125,11 +198,10 @@ int main() {
         llama_sampler_free(typical);
     }
 
+    // --- P6. Compare XTC filtering with its clone, then exercise reset
     {
-        llama_token_data values_a[] = {{0, 3.0f, 0.0f}, {1, 2.9f, 0.0f},
-            {2, 0.0f, 0.0f}};
-        llama_token_data values_b[] = {{0, 3.0f, 0.0f}, {1, 2.9f, 0.0f},
-            {2, 0.0f, 0.0f}};
+        llama_token_data values_a[] = {{0, 3.0f, 0.0f}, {1, 2.9f, 0.0f}, {2, 0.0f, 0.0f}};
+        llama_token_data values_b[] = {{0, 3.0f, 0.0f}, {1, 2.9f, 0.0f}, {2, 0.0f, 0.0f}};
         llama_token_data_array a = {values_a, 3, -1, false};
         llama_token_data_array b = {values_b, 3, -1, false};
         llama_sampler *xtc = llama_sampler_init_xtc(1.0f, 0.4f, 1, 42);
@@ -147,12 +219,11 @@ int main() {
         llama_sampler_free(clone);
     }
 
+    // --- P7. Check DRY penalizes the repeating candidate, then clone and reset
     {
-        llama_token_data values[] = {{1, 10.0f, 0.0f}, {2, 10.0f, 0.0f},
-            {3, 10.0f, 0.0f}};
+        llama_token_data values[] = {{1, 10.0f, 0.0f}, {2, 10.0f, 0.0f}, {3, 10.0f, 0.0f}};
         llama_token_data_array candidates = {values, 3, -1, false};
-        llama_sampler *dry = llama_sampler_init_dry(nullptr, 1.0f, 1.75f,
-            1, 16, nullptr, 0);
+        llama_sampler *dry = llama_sampler_init_dry(nullptr, 1.0f, 1.75f, 1, 16, nullptr, 0);
         assert(dry != nullptr);
         llama_sampler_accept(dry, 1);
         llama_sampler_accept(dry, 2);

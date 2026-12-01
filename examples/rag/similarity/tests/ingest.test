@@ -1,24 +1,116 @@
-# ingest.test -- Synthetic checkpoint tests for the shared ingestion driver.
-# Usage: tclsh ingest.test /path/to/sqlite_similarity.so
+# ========================================================================
+# ingest.test
+# Project: Tcl-Llama
+# Module: RAG ingestion checkpoint tests
+#
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Exercise failed embedding, recovery and immutable prefix checks in the SQLite store.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Tcltest suite invoked as a script.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest, sqlite3, sha256, the store and ingestion libraries and a compiled SQLite
+#    similarity extension.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Creates a fresh temporary directory and a version-1 SQLite store. Loads a caller-supplied
+#    shared library.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh ingest.test sqlite_extension
+#    The required argument is the path to the SQLite similarity extension. Tcltest reports
+#    counts and exits 1 if a case fails.
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    Open the temporary database and register the similarity function. Run synthetic batch
+#    embedding cases in sequence. Close the store, delete the fixtures and call cleanupTests.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Use a fresh interpreter and trusted extension binary. Cases share an open store and
+#    embedding state. No model or private data is required.
+# ========================================================================
+
 package require Tcl 8.6
 package require tcltest
-if {[llength $argv] != 1} {error "extension path required"}
+if {[llength $argv] != 1} {
+    error "extension path required"
+}
 set extension [file normalize [lindex $argv 0]]
 set argv {}
 set lib [file join [file dirname [info script]] .. .. lib]
 source [file join $lib sqlite_store.tcl]
 source [file join $lib ingest.tcl]
+
+
+##########
+##########
+## Namespace: ::llama
+## Description: Scope deterministic batch embeddings and injected failure state.
+## Public API: None outside the suite.
+## Internal groups: Batch embedding double.
+## State: calls counts invocations, fail enables error injection, and texts_seen captures the
+##    latest prefixed input list. texts is initialized by the fixture.
+## Dependencies: Tcl binary formatting.
+## Lifecycle: Shared across the ordered cases until the test interpreter exits.
+## Restrictions: Uses test-local state and does not load tclllama.
 namespace eval ::llama {variable calls 0; variable fail 0; variable texts {}}
-# Synthetic binding callback: deterministic vectors and a controlled failure.
+
+##########
+# ::llama::embed_batch
+#
+# Description:
+#    Capture a batch and return one fixed 384-component vector for each text.
+#
+# Syntax:
+#    ::llama::embed_batch context texts ?arg ...?
+#
+# Arguments:
+#    context - Ignored fake handle.
+#    texts - List of prefixed Tcl strings.
+#    args - Ignored embedding option words.
+#
+# Returns:
+#    List of f32le byte arrays with first component 1 and remaining components 0.
+#
+# Errors:
+#    Raises synthetic embedding failure on call two if failure injection is enabled. Tcl list
+#        errors propagate.
+#
+# Side effects:
+#    Increments the shared call count and replaces the recorded input list.
+#
+# Execution cycle:
+#    The ingestion driver invokes it synchronously in the same interpreter once per embedding
+#        batch. The returned list supplies vectors and a failure interrupts the run. Shared
+#        counters require sequential use. No work is scheduled.
 proc ::llama::embed_batch {context texts args} {
     variable calls
     variable fail
     variable texts_seen
     incr calls
     set texts_seen $texts
-    if {$fail && $calls == 2} {error "synthetic embedding failure"}
+    if {$fail && $calls == 2} {
+        error "synthetic embedding failure"
+    }
     set result {}
-    foreach text $texts {lappend result [binary format r* [concat {1} [lrepeat 383 0]]]}
+    foreach text $texts {
+        lappend result [binary format r* [concat {1} [lrepeat 383 0]]]
+    }
     return $result
 }
 set dir [file normalize [file join /tmp "rag-ingest-[pid]-[clock clicks]"]]
@@ -28,17 +120,24 @@ file mkdir $dir
 ::rag::sqlite::db eval {SELECT load_extension($extension,'sqlite3_similarity_init')}
 ::rag::sqlite::db enable_load_extension 0
 set records {{record0 first} {record1 second} {record2 third}}
+
+# Inject failure in the second call and check that an incomplete corpus rejects ranking.
 ::tcltest::test ingest-resume-1 {failure leaves checkpoint and blocks queries} -body {
     set ::llama::fail 1
     set failed [catch {::rag::ingest::run sqlite one model 384 $records mock {passage: } 2}]
     set blob [binary format r* [concat {1} [lrepeat 383 0]]]
     list $failed [catch {::rag::sqlite::search one $blob 1}]
 } -result {1 1}
+
+# Disable the fault, rerun the same corpus to completion and assert that the final text observed
+# by the double carries the document prefix.
 ::tcltest::test ingest-resume-2 {recovery and prefix} -body {
     set ::llama::fail 0
     set total [::rag::ingest::run sqlite one model 384 $records mock {passage: } 2]
     list $total $::llama::texts_seen
 } -result {3 {{passage: third}}}
+
+# Change the document prefix for the completed corpus and require a configuration error.
 ::tcltest::test ingest-conflict-1 {prefix changes are rejected} -body {
     catch {::rag::ingest::run sqlite one model 384 $records mock {other: } 2}
 } -result 1
@@ -46,4 +145,6 @@ set records {{record0 first} {record1 second} {record2 third}}
 file delete -force $dir
 set failed $::tcltest::numTests(Failed)
 ::tcltest::cleanupTests
-if {$failed} {exit 1}
+if {$failed} {
+    exit 1
+}

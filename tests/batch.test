@@ -1,7 +1,60 @@
 #!/usr/bin/env tclsh
-# batch.test -- Single-sequence token prefill and lifecycle regression.
-# Usage: TCLLLAMA_TEST_MODEL=/path/model.gguf tclsh tests/batch.test build/local
-# Requires Tcl 8.6, tcltest, a built tclllama package, and a GGUF model.
+# ========================================================================
+# batch.test -- Single-sequence token prefill
+# Project: Tcl-Llama
+# Module: Binding regression tests
+# License: MIT (repository LICENSE).
+#
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Exercise prefill validation and continuation with cache inspection, snapshot restore and a
+#    busy handle.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest suite. Prints case diagnostics and summary.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest 2 and a host-compatible tclllama 0.1.0 build.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Reads the selected GGUF and creates contexts and inference state in memory.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    The first argument selects the package directory (default build/local). TCLLLAMA_TEST_MODEL
+#    selects the fixture. Use a compatible causal decoder with writable KV memory and a short
+#    prompt fitting n_batch=32.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh tests/batch.test ?package-directory?
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    P1 consumes the package argument and loads Tcltest and the binding. P2 runs the fixture
+#    cases and any unconditional validation. P3 reports results. The script exits 1 if Tcltest
+#    counted failures, otherwise 0.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Run in a dedicated interpreter. The suite changes auto_path, clears argv and argc, and
+#    imports ::tcltest::test. Checks positions, selected native bounds, errors and continuation.
+#    No per-cell inspection is performed.
+#
+# ========================================================================
+
+# --- P1. Select the package and initialize Tcltest
 set packageDir [file normalize [expr {$argc ? [lindex $argv 0] : "build/local"}]]
 set argv {}
 set argc 0
@@ -9,20 +62,56 @@ package require tcltest 2
 namespace import ::tcltest::test
 lappend auto_path $packageDir
 package require tclllama 0.1.0
-::tcltest::testConstraint model [expr {[info exists ::env(TCLLLAMA_TEST_MODEL)] && [file isfile $::env(TCLLLAMA_TEST_MODEL)]}]
+# Model cases run only when the selected fixture is an existing file.
+::tcltest::testConstraint model \
+    [expr {[info exists ::env(TCLLLAMA_TEST_MODEL)] && [file isfile $::env(TCLLLAMA_TEST_MODEL)]}]
 
-# The generation callback must not be able to mutate its active handle.
+##########
+# ::batchBusyCallback
+#
+# Description:
+#    Probe the active-handle guard by attempting prefill.
+#
+# Syntax:
+#    ::batchBusyCallback fragment
+#
+# Arguments:
+#    fragment - Delivered output fragment, ignored.
+#
+# Returns:
+#    The Tcl catch status.
+#
+# Errors:
+#    The binding result or error is caught.
+#
+# Side effects:
+#    Stores the status in batchBusy. Captures the Tcl result in batchBusyMessage.
+#
+# Dependencies:
+#    llama::generate and the probed binding command.
+#
+# Preconditions:
+#    The case sets batchHandle to the active handle before generation.
+#
+# Execution cycle:
+#    The generate call invokes this callback inline in the owning interpreter when it delivers a
+#        fragment. The active context is busy until the enclosing call unwinds.
 proc batchBusyCallback {fragment} {
     set ::batchBusy [catch {llama::prefill $::batchHandle {1}} ::batchBusyMessage]
 }
 
+# --- P2. Execute the case declarations
+# Check the foreign-command diagnostic without loading a model.
 test batch-1.1 {Reject foreign handle} -body {
     catch {llama::prefill puts {1}} message
     set message
 } -result {Invalid handle}
 
+# Check token count and final position, reject five malformed or oversized inputs without moving
+# the position, then continue, truncate, restore and clear.
 test batch-1.2 {Prefill, validate, continue, truncate and restore} -constraints model -body {
-    set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 -options {n_threads 2 n_threads_batch 2 n_batch 32}]
+    set h \
+        [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 -options {n_threads 2 n_threads_batch 2 n_batch 32}]
     try {
         set ids [llama::tokenize $h {Hello world}]
         set n [llength $ids]
@@ -47,6 +136,7 @@ test batch-1.2 {Prefill, validate, continue, truncate and restore} -constraints 
     }
 } -result {1 0 1 {1 1 1 1 1} 1 1 0 1 0}
 
+# Try prefill from an output callback and require the busy diagnostic.
 test batch-1.3 {Busy handle rejects prefill} -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 -options {n_threads 2 n_threads_batch 2}]
     try {
@@ -59,8 +149,11 @@ test batch-1.3 {Busy handle rejects prefill} -constraints model -body {
     }
 } -result {1 {Handle is busy}}
 
+# On the selected decoder, reject a 512-token prefill at the context boundary and require
+# position zero.
 test batch-1.4 {Context capacity is checked before decoding} -constraints model -body {
-    set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 -options {n_threads 2 n_threads_batch 2 n_batch 512}]
+    set h \
+        [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 -options {n_threads 2 n_threads_batch 2 n_batch 512}]
     try {
         set failed [catch {llama::prefill $h [lrepeat 512 1]} message]
         list $failed $message [llama::get_context $h]
@@ -69,6 +162,7 @@ test batch-1.4 {Context capacity is checked before decoding} -constraints model 
     }
 } -result {1 {token list exceeds remaining context capacity} 0}
 
+# --- P3. Report outcomes and exit with the captured failure status
 set failed $::tcltest::numTests(Failed)
 ::tcltest::cleanupTests
 exit [expr {$failed > 0}]

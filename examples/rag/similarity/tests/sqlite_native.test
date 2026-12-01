@@ -1,6 +1,50 @@
-# sqlite_native.test -- Synthetic SQL tests for the optional similarity extension.
-# Run with: tclsh sqlite_native.test /path/to/sqlite_similarity.so
-# Requires Tcl 8.6, sqlite3 and the separately compiled extension.
+# ========================================================================
+# sqlite_native.test
+# Project: Tcl-Llama
+# Module: SQLite native similarity extension tests
+#
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Check cosine results, null handling and deterministic ranking through the registered SQLite
+#    function.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Tcltest suite invoked as a script.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest, sqlite3 and a compiled SQLite similarity extension with
+#    sqlite3_similarity_init.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Loads the caller-supplied shared library into an in-memory connection.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh sqlite_native.test sqlite_extension
+#    The required argument is the shared library path. Tcltest prints counts and exits 1 on
+#    failed cases.
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    Open the in-memory database, temporarily enable extension loading and register the
+#    function. Run the cases, then close the connection and report counts. Closing disposes of
+#    the in-memory table and vectors.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Use a trusted extension and a fresh interpreter. All vectors are synthetic.
+# ========================================================================
+
 package require Tcl 8.6
 package require tcltest
 package require sqlite3
@@ -15,15 +59,27 @@ db enable_load_extension 1
 db eval {SELECT load_extension($extension, 'sqlite3_similarity_init')}
 db enable_load_extension 0
 
-# Construct an IEEE-754 little-endian vector for SQLite's bound BLOB value.
+##########
+# vector
+#
+# Description: Encode numeric components as an f32le byte array for a bound SQLite BLOB.
+# Syntax: vector values
+# Arguments: values - List of numeric float components.
+# Returns: Bytes in little-endian IEEE-754 float32 order, four bytes per component.
+# Errors: Tcl binary formatting errors propagate for invalid list elements.
+# Side effects: None.
 proc vector {values} {
     return [binary format r* $values]
 }
 
+# Compare a vector to itself and require cosine 1 within the stated floating-point tolerance.
 ::tcltest::test sqlite-identical-1 {identical vectors} -body {
     set a [vector {1 2}]
     expr {abs([db onecolumn {SELECT cosine_similarity_v2($a,$a)}] - 1.0) < 1e-12}
 } -result 1
+
+# Insert equal, orthogonal and opposite vectors and assert score order with ID as the
+# tie-breaker.
 ::tcltest::test sqlite-ranking-1 {deterministic tie breaking} -body {
     db eval {CREATE TABLE vectors(id INTEGER PRIMARY KEY, v BLOB)}
     foreach {id values} {1 {1 0} 2 {0 1} 3 {-1 0} 4 {1 0}} {
@@ -33,6 +89,8 @@ proc vector {values} {
     set query [vector {1 0}]
     db eval {SELECT id FROM vectors ORDER BY cosine_similarity_v2(v,$query) DESC,id ASC}
 } -result {1 4 2 3}
+
+# Require SQL NULL for a NaN vector, SQL NULL input and a numeric input in place of a BLOB.
 ::tcltest::test sqlite-invalid-1 {invalid and nonfinite vectors return null} -body {
     set valid [vector {1}]
     set invalid [binary decode hex 0000c07f]
@@ -41,6 +99,8 @@ proc vector {values} {
          [db onecolumn {SELECT cosine_similarity_v2(42,$valid) IS NULL}]
 } -result {1 1 1}
 foreach size {384 768} {
+
+    # Instantiate the same self-similarity check for 384 and 768 synthetic float components.
     ::tcltest::test sqlite-dimension-$size "dimension $size" -body {
         set a [vector [lrepeat $size 1.0]]
         expr {abs([db onecolumn {SELECT cosine_similarity_v2($a,$a)}] - 1.0) < 1e-12}

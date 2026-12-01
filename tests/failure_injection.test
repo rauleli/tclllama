@@ -1,17 +1,61 @@
 #!/usr/bin/env tclsh
-# -------------------------------------------------------------------------
-# failure_injection.test -- Controlled failures for tclllama recovery paths.
+# ========================================================================
+# failure_injection.test -- Binding fault injection and recovery
+# Project: Tcl-Llama
+# Module: Binding regression tests
+# License: MIT (repository LICENSE).
 #
-# Scope: test-only fault points compiled with TCLLLAMA_TESTING. The extension
-# exposes ::tclllama::test::fail_next only in that build; production packages
-# do not contain the command or fault hooks.
-# Public test entry: Tcltest suite, requiring a model path in
-# TCLLLAMA_TEST_MODEL and the special package directory as argv[0].
-# Dependencies: Tcl 8.6, tcltest, and a CPU GGUF suitable for the regular suite.
-# These injections exercise binding recovery branches; they do not simulate
-# partial writes or crashes inside a real llama.cpp backend operation.
-# -------------------------------------------------------------------------
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Trigger explicit binding hooks to distinguish rollback, context preservation and reset of
+#    registered sequences.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest suite. Prints case and summary results.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest 2 and a host-compatible tclllama 0.1.0 build.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Reads the local model, with transient sequence states, samplers and snapshots in memory.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    The first argument selects the package directory (default build/lab-testing, relative to
+#    the working directory). model requires an existing TCLLLAMA_TEST_MODEL file.
+#    fault_injection requires the TCLLLAMA_TESTING build exposing fail_next. Use a generative
+#    GGUF whose shared recovery prompt fits twice within the 32-token batch.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh tests/failure_injection.test ?package-directory?
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    P1 resolves the package, consumes command-line arguments and loads Tcltest and the binding.
+#    P2 runs constrained and unconditional cases. P3 reports the results. Exits 1 if Tcltest
+#    counted failures, otherwise 0.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Run in a dedicated Tcl interpreter; the suite changes auto_path, clears argv and argc and
+#    imports the test command. The hook is one-shot at a named binding checkpoint. Cases are
+#    serial and do not emulate partial writes, resource exhaustion or a native backend crash.
+#
+# ========================================================================
 
+# --- P1. Resolve test inputs and load the package
 set packageDir [file normalize [expr {$argc ? [lindex $argv 0] : "build/lab-testing"}]]
 set argv {}
 set argc 0
@@ -20,25 +64,99 @@ namespace import ::tcltest::test
 lappend auto_path $packageDir
 package require tclllama 0.1.0
 
+# Model cases require the environment path to name an existing file.
 ::tcltest::testConstraint model [expr {[info exists ::env(TCLLLAMA_TEST_MODEL)] &&
     [file isfile $::env(TCLLLAMA_TEST_MODEL)]}]
+# Production builds omit this test hook and skip all fault cases.
 ::tcltest::testConstraint fault_injection \
     [expr {[llength [info commands ::tclllama::test::fail_next]] == 1}]
 
-# Create a small independent-sampling context for fault-path tests.
+##########
+# ::failureTestHandle
+#
+# Description:
+#    Create a context for independent sequence sampling.
+#
+# Syntax:
+#    ::failureTestHandle
+#
+# Arguments:
+#    None.
+#
+# Returns:
+#    A live context handle for the caller to free.
+#
+# Errors:
+#    Binding errors and a missing model variable propagate.
+#
+# Side effects:
+#    Loads a local model and creates a 512-token context with two sequences, batch size 32 and two
+#        threads.
+#
+# Dependencies:
+#    llama::init and TCLLLAMA_TEST_MODEL.
 proc failureTestHandle {} {
     return [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 -options {
         n_seq_max 2 sequence_sampling true n_batch 32 n_threads 2 n_threads_batch 2}]
 }
 
-# Prefill the first sequence and return its token count.
+##########
+# ::failureTestPrefill
+#
+# Description:
+#    Tokenize a prompt and prefill sequence zero.
+#
+# Syntax:
+#    ::failureTestPrefill handle ?prompt?
+#
+# Arguments:
+#    handle - Context created for the fault tests.
+#    prompt - Prompt text. Defaults to controlled fault path.
+#
+# Returns:
+#    The token ID list used for prefill.
+#
+# Errors:
+#    Tokenization or prefill errors propagate.
+#
+# Side effects:
+#    Updates sequence zero. The caller owns the handle.
+#
+# Dependencies:
+#    llama::tokenize and llama::sequence.
 proc failureTestPrefill {handle {prompt {controlled fault path}}} {
     set tokens [llama::tokenize $handle $prompt]
     llama::sequence $handle prefill 0 $tokens
     return $tokens
 }
 
-# Prefill two registered sequences together for batch-step failure testing.
+##########
+# ::failureTestPrefillBoth
+#
+# Description:
+#    Register sequence one and prefill both sequences in one batch.
+#
+# Syntax:
+#    ::failureTestPrefillBoth handle
+#
+# Arguments:
+#    handle - Empty multisequence context from failureTestHandle.
+#
+# Returns:
+#    Token IDs for one copy of the shared prompt.
+#
+# Errors:
+#    Registration, tokenization or batch errors propagate. An oversized batch can fail after
+#        sequence one is registered.
+#
+# Side effects:
+#    Registers sequence one and prefills both sequences. The caller owns the handle.
+#
+# Dependencies:
+#    llama::sequence, llama::tokenize and llama::batch_prefill.
+#
+# Preconditions:
+#    Two copies of the tokenized shared recovery prompt must fit in n_batch (32).
 proc failureTestPrefillBoth {handle} {
     llama::sequence $handle create 1
     set tokens [llama::tokenize $handle {shared recovery prompt}]
@@ -46,6 +164,9 @@ proc failureTestPrefillBoth {handle} {
     return $tokens
 }
 
+# --- P2. Run the case declarations
+# Arm the sampler-clone fault before fork and verify unchanged source, absent destination and
+# continued generation.
 test failure-1.1 {Sampler clone preparation failure preserves source and destination} \
     -constraints {model fault_injection} -body {
     set h [failureTestHandle]
@@ -66,6 +187,8 @@ test failure-1.1 {Sampler clone preparation failure preserves source and destina
     }
 } -result {1 {Injected sampler clone failure} 1 1 1}
 
+# Inject failure after KV copy and verify reset of position, absence of destination and
+# successful prefill.
 test failure-1.2 {Post-copy verification failure invokes the documented global reset} \
     -constraints {model fault_injection} -body {
     set h [failureTestHandle]
@@ -85,6 +208,8 @@ test failure-1.2 {Post-copy verification failure invokes the documented global r
     }
 } -result {1 {Injected post-copy verification failure; all sequences reset} 1 0 1 1}
 
+# Inject sequence decode failure in a forked context, check both positions reset and verify
+# generation after re-prefill.
 test failure-1.3 {Sequence decode status failure resets all registered branches and recovers} \
     -constraints {model fault_injection} -body {
     set h [failureTestHandle]
@@ -106,6 +231,8 @@ test failure-1.3 {Sequence decode status failure resets all registered branches 
     }
 } -result {1 {Decode failed; all sequences reset} 0 0 1}
 
+# Prefill both branches, inject batch-step decode failure, check both positions reset and
+# require successful re-prefill and a two-token batch step.
 test failure-1.4 {Shared batch-step decode failure resets all sequences and allows prefill again} \
     -constraints {model fault_injection} -body {
     set h [failureTestHandle]
@@ -127,6 +254,8 @@ test failure-1.4 {Shared batch-step decode failure resets all sequences and allo
     }
 } -result {1 1 0 0 1 2}
 
+# Inject native snapshot restore failure, verify unchanged active sequence, and compare a later
+# successful restore with the reference continuation.
 test failure-1.5 {Snapshot native-restore failure leaves active context intact} \
     -constraints {model fault_injection} -body {
     set h [failureTestHandle]
@@ -150,6 +279,8 @@ test failure-1.5 {Snapshot native-restore failure leaves active context intact} 
     }
 } -result {1 {Failed to restore or validate snapshot state} 1 1 1}
 
+# Inject immediately before context swap, confirm unchanged active sequence, and verify
+# subsequent generation.
 test failure-1.6 {Failure immediately before context swap preserves active state} \
     -constraints {model fault_injection} -body {
     set h [failureTestHandle]
@@ -170,6 +301,7 @@ test failure-1.6 {Failure immediately before context swap preserves active state
     }
 } -result {1 {Injected failure before replacing active context} 1 1}
 
+# --- P3. Write Tcltest results and exit with the captured failure status
 set failed $::tcltest::numTests(Failed)
 ::tcltest::cleanupTests
 exit [expr {$failed > 0}]

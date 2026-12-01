@@ -1,7 +1,60 @@
 #!/usr/bin/env tclsh
-# sampler.test -- Sampling continuity and configuration regression checks.
-# Usage: TCLLLAMA_TEST_MODEL=/path/model.gguf tclsh tests/sampler.test build/local
-# Requires Tcl 8.6, tcltest, tclllama and a local GGUF model.
+# ========================================================================
+# sampler.test -- Sampling continuity and selector smoke checks
+# Project: Tcl-Llama
+# Module: Binding regression tests
+# License: MIT (repository LICENSE).
+#
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Compare seed-controlled continuations with an implicit or redundant token limit, then
+#    exercise Mirostat and greedy selection.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest suite. Prints case diagnostics and summary.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest 2 and a host-compatible tclllama 0.1.0 build.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Reads the caller-selected GGUF. Allocates contexts and transient inference data in memory.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    The first argument selects a package directory (default build/local). TCLLLAMA_TEST_MODEL
+#    selects the fixture. Requires a generative GGUF that returns nonempty text for the selected
+#    prompt and seeds.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh tests/sampler.test ?package-directory?
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    P1 consumes CLI arguments and loads Tcltest and the binding. P2 executes the constrained
+#    cases and any unconditional checks. P3 reports results and exits 1 for recorded failures or
+#    0 otherwise.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Run in a dedicated interpreter. The suite changes auto_path, clears argv and argc and
+#    imports ::tcltest::test. Checks repeatability under the same fixture and nonempty selector
+#    results. Distribution quality and model performance are outside this suite.
+#
+# ========================================================================
+
+# --- P1. Select the package and initialize Tcltest
 set packageDir [file normalize [expr {$argc ? [lindex $argv 0] : "build/local"}]]
 set argv {}
 set argc 0
@@ -9,9 +62,14 @@ package require tcltest 2
 namespace import ::tcltest::test
 lappend auto_path $packageDir
 package require tclllama 0.1.0
-::tcltest::testConstraint model [expr {[info exists ::env(TCLLLAMA_TEST_MODEL)] && [file isfile $::env(TCLLLAMA_TEST_MODEL)]}]
+# Enable model cases only when TCLLLAMA_TEST_MODEL names an existing file.
+::tcltest::testConstraint model \
+    [expr {[info exists ::env(TCLLLAMA_TEST_MODEL)] && [file isfile $::env(TCLLLAMA_TEST_MODEL)]}]
 
 # With the same seed and reset, a redundant token limit must not restart sampling.
+# --- P2. Execute the case declarations
+# Compare two seeded starts and their continuations with an implicit versus explicit redundant
+# limit. Require nonempty initial text.
 test sampler-1.1 {Token limit preserves sampler state across generation} -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512]
     try {
@@ -27,15 +85,19 @@ test sampler-1.1 {Token limit preserves sampler state across generation} -constr
 } -result {1 1 1}
 
 # Exercise both Mirostat selectors and the deterministic temperature path.
+# Exercise Mirostat disabled, modes 1 and 2, and the zero-temperature path on the same reusable
+# handle.
 test sampler-1.2 {Sampling selectors produce text and leave handles reusable} -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512]
     try {
         set results {}
         foreach mode {0 1 2} {
-            set response [llama::generate $h Hello -reset 1 -options [list mirostat $mode temperature 0.8 seed 42] -max_tokens 3]
+            set response \
+                [llama::generate $h Hello -reset 1 -options [list mirostat $mode temperature 0.8 seed 42] -max_tokens 3]
             lappend results [expr {[string length $response] > 0}]
         }
-        set response [llama::generate $h Hello -reset 1 -options {mirostat 0 temperature 0 seed 42} -max_tokens 3]
+        set response \
+            [llama::generate $h Hello -reset 1 -options {mirostat 0 temperature 0 seed 42} -max_tokens 3]
         lappend results [expr {[string length $response] > 0}]
         set results
     } finally {
@@ -43,6 +105,7 @@ test sampler-1.2 {Sampling selectors produce text and leave handles reusable} -c
     }
 } -result {1 1 1 1}
 
+# --- P3. Capture failures before cleanupTests and return the process status
 set failed $::tcltest::numTests(Failed)
 ::tcltest::cleanupTests
 exit [expr {$failed > 0}]

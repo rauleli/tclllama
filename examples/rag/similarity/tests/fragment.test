@@ -1,9 +1,51 @@
-# fragment.test -- Synthetic token budgets, reconstruction and Unicode checks.
+# ========================================================================
+# fragment.test
+# Project: Tcl-Llama
+# Module: RAG fragmentation tests
+# Description: Verify token budget enforcement and text reconstruction with a deterministic
+#    counter.
+# Public API: Tcltest suite.
+# Dependencies: Tcl 8.6, Tcltest and the fragment library.
+# Usage: tclsh fragment.test prints Tcltest counts and exits 1 if a case fails.
+# Lifecycle: Loads fragment.tcl, uses in-memory fixtures and calls cleanupTests.
+# Restrictions: The counter uses Tcl string units and requires no GGUF or tokenizer service.
+# ========================================================================
+
 package require Tcl 8.6
 package require tcltest
 source [file join [file dirname [info script]] .. .. lib fragment.tcl]
-# A deterministic fake tokenizer: one token per Tcl string unit.
-proc token_count {text} {return [string length $text]}
+
+##########
+# token_count
+#
+# Description:
+#    Count one synthetic token for each Tcl string unit in a candidate.
+#
+# Syntax:
+#    token_count text
+#
+# Arguments:
+#    text - Tcl string including any count prefix.
+#
+# Returns:
+#    Tcl string length as a nonnegative integer.
+#
+# Errors:
+#    None expected for a valid invocation.
+#
+# Side effects:
+#    None.
+#
+# Execution cycle:
+#    The splitter invokes the command synchronously in the same interpreter with the candidate
+#        string and consumes the count. Calls are stateless, including repeat probes, with no
+#        deferred work.
+proc token_count {text} {
+    return [string length $text]
+}
+
+# Check reconstruction, each slice's start and exclusive end, and the token cap including the
+# prefix.
 ::tcltest::test fragment-budget-1 {reconstruct with prefix and token limit} -body {
     set original {Un texto de prueba con varios fragmentos.}
     set parts [::rag::fragment::split $original {p:} 9 token_count]
@@ -12,20 +54,31 @@ proc token_count {text} {return [string length $text]}
     foreach part $parts {
         lassign $part start end text tokens
         append result $text
-        if {$tokens > 9 || $text ne [string range $original $start [expr {$end-1}]]} {set valid 0}
+        if {$tokens > 9 || $text ne [string range $original $start [expr {$end-1}]]} {
+            set valid 0
+        }
     }
     list [expr {$result eq $original}] $valid
 } -result {1 1}
+
+# Require an error when a token budget of two cannot fit the count prefix and any text.
 ::tcltest::test fragment-too-small-1 {no silent truncation} -body {
     catch {::rag::fragment::split abc {prefix} 2 token_count}
 } -result 1
+
+# Reconstruct the input containing supplementary-character escape sequences and compare the
+# result with the original Tcl string.
 ::tcltest::test fragment-unicode-1 {preserve supplementary characters} -body {
     set text "a\U0001f642b\U0001f680c"
     set parts [::rag::fragment::split $text {} 3 token_count]
     set rebuilt ""
-    foreach part $parts {append rebuilt [lindex $part 2]}
+    foreach part $parts {
+        append rebuilt [lindex $part 2]
+    }
     expr {$rebuilt eq $text}
 } -result 1
 set failed $::tcltest::numTests(Failed)
 ::tcltest::cleanupTests
-if {$failed} {exit 1}
+if {$failed} {
+    exit 1
+}
