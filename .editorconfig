@@ -1,0 +1,35 @@
+root = true
+
+[*.{tcl,tm,test,rvt,c,h,cc,cpp,cxx,hpp,hh,sh,sql,json,yml,yaml,md,txt}]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+
+[*.{tcl,tm,test,c,h,cc,cpp,cxx,hpp,hh}]
+indent_style = space
+indent_size = 4
+tab_width = 4
+# Activar trim solo tras excluir datos textualmente sensibles.
+trim_trailing_whitespace = false
+
+[*.md]
+trim_trailing_whitespace = false
+
+[{Makefile,GNUmakefile,*.mk}]
+indent_style = tab
+
+[examples/rag/similarity/tests/mysql_udf_stub/mysql.h]
+charset = unset
+end_of_line = unset
+insert_final_newline = unset
+indent_style = unset
+indent_size = unset
+tab_width = unset
+
+[{tests/gguf_fixture.cpp,tests/lora_fixture.cpp}]
+charset = unset
+end_of_line = unset
+insert_final_newline = unset
+indent_style = unset
+indent_size = unset
+tab_width = unset

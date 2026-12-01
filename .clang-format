@@ -1,0 +1,22 @@
+# Candidate verified with clang-format 21.1.8 (Fedora 43).
+BasedOnStyle: LLVM
+IndentWidth: 4
+TabWidth: 4
+UseTab: Never
+ContinuationIndentWidth: 4
+ColumnLimit: 100
+BreakBeforeBraces: Attach
+PointerAlignment: Right
+DerivePointerAlignment: false
+SpaceBeforeParens: ControlStatements
+AllowShortFunctionsOnASingleLine: None
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+AllowShortBlocksOnASingleLine: Never
+SortIncludes: Never
+ReflowComments: false
+BreakStringLiterals: false
+MaxEmptyLinesToKeep: 2
+AlignAfterOpenBracket: DontAlign
+BinPackArguments: false
+BinPackParameters: false
