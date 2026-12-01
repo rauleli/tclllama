@@ -1,0 +1,565 @@
+# ========================================================================
+# interactive.test
+# Project: Tcl-Llama
+# Module: RAG interactive entry-point regressions
+# License: MIT (repository LICENSE).
+#
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Run the native and Ollama clients against a synthetic SQLite corpus. Each case starts a
+#    fresh process, asks one question, checks startup diagnostics and exits with /quit.
+#    The native case requires evidence in the chat input. The Ollama case supplies a synthetic
+#    response and exercises the request path with the double described below.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest entry point. One parameterized declaration produces six cases.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest, sqlite3, sha256, rl_json, json::write, http, the SQLite similarity
+#    extension, and a loadable tclllama 0.1.0 module. The clients and the store are resolved
+#    relative to this file.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    The suite owns a temporary SQLite store, model bytes, a Tcl dictionary config file, an
+#    emitted child script and a child stderr capture.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    Pass two trusted shared-library paths. The suite consumes both arguments before reporting
+#    Tcltest results. Each child clears four RAG and Ollama overrides to exercise the fixture
+#    configuration and default port.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh interactive.test sqlite_extension tclllama_module
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    P1. Resolve dependencies and arguments.
+#    P2. Build and close a complete SQLite corpus.
+#    P3. Emit the child fixture.
+#    P4. Run both clients serially with three diagnostic settings.
+#    P5. Attempt fixture deletion in finally, then print the Tcltest summary.
+#    The suite exits with status 1 if any case failed. Setup and deletion errors propagate
+#    before the summary. A deletion error in finally can supersede a prior error.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    All dependencies are mandatory. The suite declares no Tcltest constraints. The real binding
+#    supplies package identity. Model and context operations use symbolic handles, and the
+#    Ollama transport uses Tcl doubles. The fixture exercises SQLite retrieval and the
+#    successful interactive path. The embedding double always returns the same vector,
+#    so retrieval success gives no assurance about the query, handle or embedding options.
+#    Stderr assertions cover two selected startup messages. Other diagnostics are unchecked.
+#    The Ollama double does not reliably reject wrong request values with http 2.9.8 because
+#    its unqualified error call resolves to the package's token error accessor.
+#
+# ========================================================================
+
+# --- P1. Resolve dependencies and arguments
+package require Tcl 8.6
+package require tcltest
+if {[llength $argv] != 2} {
+    error "usage: tclsh interactive.test sqlite_extension tclllama_module"
+}
+lassign $argv extension binding
+set extension [file normalize $extension]
+set binding [file normalize $binding]
+set argv {}
+set argc 0
+set rag [file normalize [file join [file dirname [info script]] .. ..]]
+source [file join $rag lib sqlite_store.tcl]
+
+# --- P2. Build a complete SQLite corpus
+# dir owns the fixture files for all six cases.
+set dir [file normalize [file join /tmp "rag-interactive-[pid]-[clock clicks]"]]
+file mkdir $dir
+try {
+    set path [file join $dir data.sqlite]
+    set model [file join $dir synthetic.gguf]
+    set configPath [file join $dir config.tcl]
+    set child [file join $dir child.tcl]
+    set stderrPath [file join $dir stderr]
+    set channel [open $model wb]
+    puts -nonewline $channel synthetic
+    close $channel
+    # Hash the fake model bytes. The clients compare this digest during startup.
+    set config [dict create model_sha256 [::sha2::sha256 -hex -filename $model] \
+        dimension 384 embedding_context 256 document_prefix {} query_prefix {} min_score 0.5 \
+        topk 2 max_context_chars 512 max_history_chars 256 generation_max_tokens 8]
+    set channel [open $configPath w]
+    puts $channel $config
+    close $channel
+    # A unit vector with 384 float32 little-endian coordinates matches the child query.
+    # Store UTF-8 JSON with fragment identity and the evidence expected by both adapters.
+    set vector [binary format r* [concat {1} [lrepeat 383 0]]]
+    set record {{"text":"synthetic evidence","conversation_id":"c1","message_id":"m1","fragment_index":0}}
+    # Publish a one-row corpus under fixture and close the parent connection before launching any child.
+    ::rag::sqlite::open $path 1
+    ::rag::sqlite::begin fixture [list rag-ingest-v1 $config prefix {} dimension 384] 384 1
+    ::rag::sqlite::append fixture [list [list 0 [encoding convertto utf-8 $record] $vector]]
+    ::rag::sqlite::finish fixture
+    ::rag::sqlite::close
+
+    # --- P3. Emit the child fixture
+    # The braced word is Tcl source written to child.tcl and evaluated by tclsh.
+    set channel [open $child w]
+    puts $channel {
+        # Consume fixture arguments, leaving the client arguments in argv.
+        lassign $argv entry binding mode
+        set argv [lrange $argv 3 end]
+        foreach key {TCLLLAMA_RAG_MIN_SCORE TCLLLAMA_RAG_TOPK TCLLLAMA_RAG_MODEL_LABEL TCLLLAMA_OLLAMA_PORT} {
+            unset -nocomplain ::env($key)
+        }
+        # Load the package before replacing its commands. The child retains package identity.
+        load $binding Tclllama
+        # Shared trace of the cleanup operations in call order.
+        set ::released {}
+
+
+        ##########
+        ##########
+        ## Namespace: ::llama
+        ## Description: Replace selected binding commands in the child interpreter.
+        ## Public API: Fixture only. See API.md at the repository root for the binding contract.
+        ## Internal groups: Model and context setup, retrieval, generation and cleanup.
+        ## State: Fixed symbolic handles. Cleanup calls append to the child list ::released.
+        ## Dependencies: The real binding is loaded first to supply package identity.
+        ## Lifecycle: Replacements live until the child exits. The parent binding is unaffected.
+        ## Restrictions: Synchronous calls on the child interpreter with synthetic handles.
+
+        ##########
+        # ::llama::model_load
+        #
+        # Description:
+        #    Supply the model handle expected by the interactive app.
+        #
+        # Syntax:
+        #    ::llama::model_load path
+        #
+        # Arguments:
+        #    path is the synthetic embedding-model path. It is accepted without reading the file.
+        #
+        # Returns:
+        #    The symbolic handle model.
+        #
+        # Errors:
+        #    None for a call matching the signature.
+        #
+        # Side effects:
+        #    None.
+        proc ::llama::model_load {path} {return model}
+
+        ##########
+        # ::llama::embedding_context_create
+        #
+        # Description:
+        #    Supply the embedding context used by retrieval.
+        #
+        # Syntax:
+        #    ::llama::embedding_context_create model size ?word ...?
+        #
+        # Arguments:
+        #    model and size are the required model handle and requested token capacity. The
+        #        double accepts their values and zero or more trailing words without validation.
+        #
+        # Returns:
+        #    The symbolic handle embed.
+        #
+        # Errors:
+        #    None for a call matching the signature.
+        #
+        # Side effects:
+        #    None.
+        proc ::llama::embedding_context_create {model size args} {return embed}
+
+        ##########
+        # ::llama::info
+        #
+        # Description:
+        #    Provide the output dimension checked by app startup.
+        #
+        # Syntax:
+        #    ::llama::info context
+        #
+        # Arguments:
+        #    context is the caller's embedding handle. Its value is unused.
+        #
+        # Returns:
+        #    A dict with model n_embd_out equal to 384.
+        #
+        # Errors:
+        #    None for a call matching the signature.
+        #
+        # Side effects:
+        #    None.
+        proc ::llama::info {context} {return {model {n_embd_out 384}}}
+
+        ##########
+        # ::llama::embed
+        #
+        # Description:
+        #    Return the query vector used by SQLite similarity.
+        #
+        # Syntax:
+        #    ::llama::embed context text ?word ...?
+        #
+        # Arguments:
+        #    context and text are the required handle and query words. The double ignores both
+        #        values and zero or more trailing words, including normalization and format options.
+        #
+        # Returns:
+        #    384 float32 little-endian coordinates with first value 1 and others 0.
+        #
+        # Errors:
+        #    None for a call matching the signature.
+        #
+        # Side effects:
+        #    None.
+        #
+        # Execution cycle:
+        #    The retrieval procedure calls this synchronously for each query.
+        #    Every call returns the same vector, regardless of the request.
+        proc ::llama::embed {context text args} {
+            return [binary format r* [concat {1} [lrepeat 383 0]]]
+        }
+
+        ##########
+        # ::llama::init
+        #
+        # Description:
+        #    Supply the native generation context.
+        #
+        # Syntax:
+        #    ::llama::init path size ?word ...?
+        #
+        # Arguments:
+        #    path and size are the required model path and requested token capacity. The double
+        #        accepts their values and zero or more trailing words without validation.
+        #
+        # Returns:
+        #    The symbolic handle generation.
+        #
+        # Errors:
+        #    None for a call matching the signature.
+        #
+        # Side effects:
+        #    None.
+        proc ::llama::init {path size args} {return generation}
+
+        ##########
+        # ::llama::chat
+        #
+        # Description:
+        #    Check that native generation receives the retrieved fragment.
+        #
+        # Syntax:
+        #    ::llama::chat context messages ?word ...?
+        #
+        # Arguments:
+        #    context must be generation and messages must supply a Tcl list whose last dictionary
+        #        provides content. The double ignores zero or more trailing words.
+        #
+        # Returns:
+        #    A dict with output set to the fixed native answer and reason eog.
+        #
+        # Errors:
+        #    Raises a fixture error if the handle or evidence is wrong. Dictionary lookup errors
+        #        propagate.
+        #
+        # Side effects:
+        #    None.
+        #
+        # Execution cycle:
+        #    The native generation adapter calls this synchronously with the
+        #    conversation. This double checks the last message and schedules no work.
+        proc ::llama::chat {context messages args} {
+            if {$context ne "generation" ||
+                [string first "synthetic evidence" [dict get [lindex $messages end] content]] < 0} {
+                error "native chat did not receive the retrieved evidence"
+            }
+            return [dict create output {native synthetic answer} reason eog]
+        }
+
+        ##########
+        # ::llama::free
+        #
+        # Description:
+        #    Record native generation cleanup.
+        #
+        # Syntax:
+        #    ::llama::free context
+        #
+        # Arguments:
+        #    context is the handle passed by the app.
+        #
+        # Returns:
+        #    The updated trace list.
+        #
+        # Errors:
+        #    lappend propagates an error if ::released is not a writable Tcl list.
+        #
+        # Side effects:
+        #    Append context to ::released.
+        proc ::llama::free {context} {lappend ::released $context}
+
+        ##########
+        # ::llama::context_free
+        #
+        # Description:
+        #    Record embedding context cleanup.
+        #
+        # Syntax:
+        #    ::llama::context_free context
+        #
+        # Arguments:
+        #    context is the handle passed by the app.
+        #
+        # Returns:
+        #    The updated trace list.
+        #
+        # Errors:
+        #    lappend propagates an error if ::released is not a writable Tcl list.
+        #
+        # Side effects:
+        #    Append context to ::released.
+        proc ::llama::context_free {context} {lappend ::released $context}
+
+        ##########
+        # ::llama::model_free
+        #
+        # Description:
+        #    Record embedding model cleanup.
+        #
+        # Syntax:
+        #    ::llama::model_free model
+        #
+        # Arguments:
+        #    model is the handle passed by the app.
+        #
+        # Returns:
+        #    The updated trace list.
+        #
+        # Errors:
+        #    lappend propagates an error if ::released is not a writable Tcl list.
+        #
+        # Side effects:
+        #    Append model to ::released.
+        proc ::llama::model_free {model} {lappend ::released $model}
+        if {$mode eq "ollama"} {
+            package require http
+
+
+            ##########
+            ##########
+            ## Namespace: ::http
+            ## Description: Replace Tcllib http commands for the Ollama client in the child.
+            ## Public API: Fixture only. See the http package manual for the real commands.
+            ## Internal groups: Request validation, fixed response and cleanup trace.
+            ## State: Fixed token mock. Cleanup calls append to the child list ::released.
+            ## Dependencies: The http package is loaded before its commands are replaced.
+            ## Lifecycle: Replacements live until the Ollama child exits.
+            ## Restrictions: Synchronous calls on the child interpreter. No socket is opened.
+
+            ##########
+            # ::http::geturl
+            #
+            # Description:
+            #    Inspect the Ollama request and supply a synthetic response token.
+            #
+            # Syntax:
+            #    ::http::geturl url -method POST -query queryBytes ?key value ...?
+            #
+            # Arguments:
+            #    Expected request: the loopback URL at the default Ollama port and /api/chat,
+            #        -method POST, and -query bytes containing the evidence after UTF-8 decoding.
+            #        The words after url form a Tcl dictionary. The -query key is always read,
+            #        and -method is read only if the URL matches. Pairs may appear in any order.
+            #        Zero or more extra pairs are accepted. Unrelated keys are ignored, and the
+            #        last value for a repeated key takes precedence.
+            #
+            # Returns:
+            #    The symbolic token mock.
+            #
+            # Errors:
+            #    Malformed option dictionaries and missing keys propagate errors when read.
+            #        A URL, method or evidence mismatch invokes the unqualified error command.
+            #        With http 2.9.8 this resolves to ::http::error, which reads the error for
+            #        a token. If that call returns normally, this double still returns mock.
+            #
+            # Side effects:
+            #    None.
+            #
+            # Execution cycle:
+            #    The Ollama generation adapter calls this synchronously before inspecting
+            #    the response. The double returns immediately and schedules no work.
+            proc ::http::geturl {url args} {
+                set body [encoding convertfrom utf-8 [dict get $args -query]]
+                if {$url ne "http://127.0.0.1:11434/api/chat" ||
+                    [dict get $args -method] ne "POST" ||
+                    [string first "synthetic evidence" $body] < 0} {
+                    error "Ollama request did not receive the retrieved evidence"
+                }
+                return mock
+            }
+
+            ##########
+            # ::http::status
+            #
+            # Description:
+            #    Supply the transport success examined by the adapter.
+            #
+            # Syntax:
+            #    ::http::status token
+            #
+            # Arguments:
+            #    token designates the response. Its value is unused.
+            #
+            # Returns:
+            #    The status ok.
+            #
+            # Errors:
+            #    None for a call matching the signature.
+            #
+            # Side effects:
+            #    None.
+            proc ::http::status {token} {return ok}
+
+            ##########
+            # ::http::ncode
+            #
+            # Description:
+            #    Supply the HTTP success code examined by the adapter.
+            #
+            # Syntax:
+            #    ::http::ncode token
+            #
+            # Arguments:
+            #    token designates the response. Its value is unused.
+            #
+            # Returns:
+            #    The integer 200.
+            #
+            # Errors:
+            #    None for a call matching the signature.
+            #
+            # Side effects:
+            #    None.
+            proc ::http::ncode {token} {return 200}
+
+            ##########
+            # ::http::data
+            #
+            # Description:
+            #    Supply a completed response for the adapter to decode.
+            #
+            # Syntax:
+            #    ::http::data token
+            #
+            # Arguments:
+            #    token designates the response. Its value is unused.
+            #
+            # Returns:
+            #    ASCII JSON with done true, done_reason stop and the fixed Ollama answer in
+            #        message.content.
+            #
+            # Errors:
+            #    None for a call matching the signature.
+            #
+            # Side effects:
+            #    None.
+            proc ::http::data {token} {
+                return {{"done":true,"done_reason":"stop","message":{"content":"ollama synthetic answer"}}}
+            }
+
+            ##########
+            # ::http::cleanup
+            #
+            # Description:
+            #    Record the adapter's token cleanup.
+            #
+            # Syntax:
+            #    ::http::cleanup token
+            #
+            # Arguments:
+            #    token is the response token passed by the adapter.
+            #
+            # Returns:
+            #    The updated trace list.
+            #
+            # Errors:
+            #    lappend propagates an error if ::released is not a writable Tcl list.
+            #
+            # Side effects:
+            #    Append token to ::released.
+            #
+            # Execution cycle:
+            #    The Ollama adapter calls this synchronously in its finally block after
+            #    acquiring a token. The cleanup trace is local to the child.
+            proc ::http::cleanup {token} {lappend ::released $token}
+        }
+        # Run the actual client. After /quit, require ordered adapter/context/model
+        # cleanup and removal of the child SQLite command.
+        source $entry
+        set expected [expr {$mode eq "native" ? {generation embed model} : {mock embed model}}]
+        if {$::released ne $expected || [llength [info commands ::rag::sqlite::db]]} {
+            error "interactive session left resources open or released them out of order"
+        }
+    }
+    close $channel
+
+    # --- P4. Run both clients with three diagnostic settings
+    # Each invocation queries the completed corpus and replaces the stderr capture.
+    foreach mode {native ollama} {
+        foreach flag {default verbose debug} {
+            ##########
+            # interactive-$mode-$flag-1
+            # Preconditions: The fixture, packages and both supplied modules are available.
+            # Setup: Feed a question and /quit on stdin. The child checks cleanup in both
+            # modes and enforces the evidence check in the native chat double.
+            # Expected: A zero-status child, REPL banner, fixed answer, and the selected
+            # diagnostic level on stderr. Default prints neither matched startup line,
+            # verbose prints the launch summary, and debug prints summary and version detail.
+            # Only those two patterns are checked. The fixed embedding vector lets the case
+            # test retrieval without asserting the embedding request arguments.
+            # Cleanup: The child exits per case. The parent attempts fixture deletion in P5.
+            ::tcltest::test interactive-$mode-$flag-1 {start, answer and release resources} -body {
+                set entry [file join $rag interactive_$mode.tcl]
+                set args [list sqlite $path - - $extension fixture $model $configPath synthetic-model]
+                if {$flag ne "default"} {
+                    lappend args --$flag
+                }
+                set output [exec [info nameofexecutable] $child $entry $binding $mode {*}$args \
+                    << "question\n/quit\n" 2> $stderrPath]
+                set channel [open $stderrPath r]
+                set diagnostics [read $channel]
+                close $channel
+                set summary [string match "*RAG startup: launching $mode session.*" $diagnostics]
+                set detail [string match {*RAG startup: Tcl *, tclllama *, backend sqlite.*} $diagnostics]
+                list [string match {*Chat RAG local.*} $output] \
+                    [string match "*$mode synthetic answer*" $output] \
+                    [expr {$summary == ($flag ne "default") && $detail == ($flag eq "debug")}]
+            } -result {1 1 1}
+        }
+    }
+} finally {
+    # --- P5. Attempt fixture deletion, then report results
+    file delete -force -- $dir
+}
+# Preserve the failure count before Tcltest clears its counters during reporting.
+set failed $::tcltest::numTests(Failed)
+::tcltest::cleanupTests
+if {$failed} {
+    exit 1
+}

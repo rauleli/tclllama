@@ -15,6 +15,7 @@ Makefile.cmake
 
 # Autotools
 Makefile
+!/examples/rag/similarity/Makefile
 config.log
 config.status
 config.cache

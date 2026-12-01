@@ -1,18 +1,101 @@
 #!/usr/bin/env tclsh
-# interactive_native.tcl -- Interactive RAG using native llama::chat.
-# Uses private arguments documented in lib/app.tcl; append --verbose or --debug
-# to expose native llama.cpp diagnostics. Default output keeps warnings/errors.
+# ========================================================================
+# interactive_native.tcl
+# Project: Tcl-Llama
+# Module: RAG interactive native generation
+#
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Start the shared evidence-backed REPL with native generation. The generation model is a
+#    local GGUF and llama::chat runs in an acquired context.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Command-line entry point.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, tclllama 0.1.0, the selected SQL driver and similarity
+#    function, the shared RAG libraries, and tclllama chat.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Reads a configuration dictionary and embedding GGUF and generation GGUF. SQLite also opens
+#    the database file and loads the supplied similarity extension. MySQL uses an existing
+#    database and local socket.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    The application requires the exact ingestion configuration. See lib/app.tcl for keys,
+#    units and environment overrides. An optional trailing --verbose writes a launch message
+#    to stderr. --debug also reports Tcl and package versions and the selected backend. By
+#    default the client emits no startup diagnostics. Native engine logging uses its own
+#    defaults.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh interactive_native.tcl backend location database user extension corpus
+#    embedding_model config_file generation_model ?--verbose|--debug?
+#    backend is sqlite or mysql. location is a SQLite database path or MySQL socket. database
+#    and user apply to MySQL, extension applies to SQLite, and corpus selects an existing
+#    complete corpus.
+#    Reads questions from stdin and prints status, answers and requested sources on stdout. EOF
+#    and documented exit aliases end normally. Package, launch and uncaught session errors reach
+#    tclsh. The REPL reports question failures and continues.
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    Load the binding, selected store and common modules, then hand off to app::run. The
+#    application owns model, context and store cleanup and borrows the standard channels.
+#    Retrieval and generation calls run synchronously in the REPL.
+#
+#    P1. Load the binding and parse the optional trailing diagnostic flag.
+#    P2. Validate the selected backend and source the RAG libraries.
+#    P3. Report launch when requested and hand off to the shared application.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Use trusted model, configuration and extension files and a permitted private corpus. The
+#    shared application is a single active session per interpreter.
+#
+# ------------------------------------------------------------------------
+# References:
+# ------------------------------------------------------------------------
+#    examples/rag/lib/app.tcl and examples/rag/lib/repl.tcl.
+# ========================================================================
+
+# --- P1. Load the binding and parse the optional trailing diagnostic flag
 package require Tcl 8.6
 package require tclllama 0.1.0
-set log_level warn
+set diagnosticFlag {}
 if {[llength $argv] && [lindex $argv end] in {--verbose --debug}} {
-    set option [lindex $argv end]
+    set diagnosticFlag [lindex $argv end]
     set argv [lrange $argv 0 end-1]
-    if {$option eq "--verbose"} {set log_level info} else {set log_level debug}
 }
-llama::log_level $log_level
+# --- P2. Validate the selected backend and source the RAG libraries
 set here [file dirname [file normalize [info script]]]
-if {![llength $argv] || [lindex $argv 0] ni {sqlite mysql}} {error "first argument must be sqlite or mysql"}
-source [file join $here lib [lindex $argv 0]_store.tcl]
-foreach name {binding retrieve generate repl app} {source [file join $here lib $name.tcl]}
+if {![llength $argv] || [lindex $argv 0] ni {sqlite mysql}} {
+    error "first argument must be sqlite or mysql"
+}
+set backend [lindex $argv 0]
+if {$diagnosticFlag eq "--debug"} {
+    puts stderr [format {RAG startup: Tcl %s, tclllama %s, backend %s.} \
+        [info patchlevel] [package present tclllama] $backend]
+}
+source [file join $here lib ${backend}_store.tcl]
+foreach name {binding retrieve generate repl app} {
+    source [file join $here lib $name.tcl]
+}
+# --- P3. Report launch when requested and hand off to the shared application
+if {$diagnosticFlag ne {}} {
+    puts stderr "RAG startup: launching native session."
+}
 ::rag::app::run native {*}$argv

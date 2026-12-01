@@ -79,10 +79,12 @@ and `TCLLLAMA_RAG_TOPK` to adjust retrieval at runtime without rebuilding the
 index. Both
 provide `/help`, `/mode independent`, `/mode conversation`, `/reset`, `/sources`,
 `/exit`, `/quit` and `/salir`. Sources are shown only after `/sources`; answers
-receive evidence labels such as `[S1]` for citations. Startup filters native
-llama.cpp logs to warnings/errors. Append `--verbose` or `--debug` to either
-interactive script for more diagnostics. Context and history limits are in characters; they do not yet
-prove that the formatted prompt fits every model's token window. Query thresholds
+receive evidence labels such as `[S1]` for citations. Append `--verbose` to either
+client for a launch message on stderr. `--debug` also reports the Tcl and
+tclllama versions and selected backend. These options control client startup
+messages. The native engine uses its default logging. Context and history
+limits are in characters and do not guarantee that the formatted prompt fits
+every model's token window. Query thresholds
 are model-dependent and require calibration. Review retrieval and response
 quality before relying on an answer. Ollama requests `think:false`; actual
 model templates and sampling details can differ from the native runtime.

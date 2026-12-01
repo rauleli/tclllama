@@ -1,8 +1,55 @@
-# sqlite_store.test -- Synthetic persistence and recovery checks for RAG.
-# Usage: tclsh sqlite_store.test /path/to/sqlite_similarity.so
+# ========================================================================
+# sqlite_store.test
+# Project: Tcl-Llama
+# Module: SQLite RAG store tests
+#
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Test resumable writes, connection reopening, retrieval ranking and integrity checks.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Tcltest suite invoked as a script.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest, sqlite3, sha256, the store library and a compiled SQLite similarity
+#    extension.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Creates a fresh temporary version-1 database and loads the caller-supplied shared library.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh sqlite_store.test sqlite_extension
+#    The required argument is the extension path. Tcltest prints counts and exits 1 on failed
+#    assertions.
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    Load the similarity function, run cases in order on shared fixtures and reload it after
+#    reconnecting. Close the final connection, remove the temporary directory and call
+#    cleanupTests.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Use a trusted extension and synthetic data only. The corruption case modifies the suite's
+#    own database.
+# ========================================================================
+
 package require Tcl 8.6
 package require tcltest
-if {[llength $argv] != 1} {error "extension path required"}
+if {[llength $argv] != 1} {
+    error "extension path required"
+}
 set extension [file normalize [lindex $argv 0]]
 set argv {}
 source [file join [file dirname [info script]] .. .. lib sqlite_store.tcl]
@@ -15,9 +62,14 @@ set path [file join $dir data.sqlite]
 ::rag::sqlite::db enable_load_extension 0
 set v384 [binary format r* [concat {1} [lrepeat 383 0]]]
 set v768 [binary format r* [concat {1} [lrepeat 767 0]]]
+
+# Start at checkpoint zero and reject a conflicting configuration for the same corpus.
 ::tcltest::test store-begin-1 {configuration conflict} -body {
-    list [::rag::sqlite::begin one {model=A} 384 2] [catch {::rag::sqlite::begin one {model=B} 384 2}]
+    list [::rag::sqlite::begin one {model=A} 384 2] \
+        [catch {::rag::sqlite::begin one {model=B} 384 2}]
 } -result {0 1}
+
+# Commit one of two expected rows and require completion to fail with building status retained.
 ::tcltest::test store-finish-incomplete-1 {expected count is required for completion} -body {
     ::rag::sqlite::begin incomplete {model=underfilled} 384 2
     ::rag::sqlite::append incomplete [list [list 0 only-row $v384]]
@@ -25,13 +77,23 @@ set v768 [binary format r* [concat {1} [lrepeat 767 0]]]
     set status [::rag::sqlite::db onecolumn {SELECT status FROM corpora WHERE id='incomplete'}]
     list $rejected $status
 } -result {1 building}
+
+# Supply an invalid second row and check that the failed batch leaves checkpoint zero.
 ::tcltest::test store-transaction-1 {partial batch is rolled back} -body {
-    list [catch {::rag::sqlite::append one [list [list 0 line0 $v384] [list 1 line1 bad]]}] [::rag::sqlite::begin one {model=A} 384 2]
+    list [catch {::rag::sqlite::append one [list [list 0 line0 $v384] [list 1 line1 bad]]}] \
+        [::rag::sqlite::begin one {model=A} 384 2]
 } -result {1 0}
+
+# Append one row, check progress and byte verification and confirm that building state blocks
+# search.
 ::tcltest::test store-resume-1 {checkpoint and integrity} -body {
     ::rag::sqlite::append one [list [list 0 line0 $v384]]
-    list [::rag::sqlite::begin one {model=A} 384 2] [catch {::rag::sqlite::verify one 0 wrong}] [catch {::rag::sqlite::verify one 0 line0}] [catch {::rag::sqlite::search one $v384 2}]
+    list [::rag::sqlite::begin one {model=A} 384 2] [catch {::rag::sqlite::verify one 0 wrong}] \
+        [catch {::rag::sqlite::verify one 0 line0}] [catch {::rag::sqlite::search one $v384 2}]
 } -result {1 1 0 1}
+
+# Close, reopen and reload the connection-local function before reading the persisted
+# checkpoint.
 ::tcltest::test store-reopen-1 {checkpoint survives reconnect} -body {
     ::rag::sqlite::close
     ::rag::sqlite::open $path 0
@@ -40,31 +102,113 @@ set v768 [binary format r* [concat {1} [lrepeat 767 0]]]
     ::rag::sqlite::db enable_load_extension 0
     ::rag::sqlite::begin one {model=A} 384 2
 } -result 1
+
+# Complete the corpus and assert ascending sequence for equal cosine scores.
 ::tcltest::test store-query-1 {finish and deterministic ties} -body {
     ::rag::sqlite::append one [list [list 1 line1 $v384]]
     ::rag::sqlite::finish one
-    lmap row [::rag::sqlite::search one $v384 2] {lindex $row 0}
+    lmap row [::rag::sqlite::search one $v384 2] {
+        lindex $row 0
+    }
 } -result {0 1}
+
+# Check a distinct 768-component corpus and reject a query of the wrong dimension.
 ::tcltest::test store-768-1 {separate 768 dimensional corpus} -body {
     ::rag::sqlite::begin two {model=C} 768 1
     ::rag::sqlite::append two [list [list 0 line2 $v768]]
     ::rag::sqlite::finish two
     list [llength [::rag::sqlite::search two $v768 1]] [catch {::rag::sqlite::search two $v384 1}]
 } -result {1 1}
+
+# Require the exact stored configuration for retrieval.
 ::tcltest::test store-config-1 {query configuration must match} -body {
-    list [catch {::rag::sqlite::check_config one {model=A}}] [catch {::rag::sqlite::check_config one {model=B}}]
+    list [catch {::rag::sqlite::check_config one {model=A}}] \
+        [catch {::rag::sqlite::check_config one {model=B}}]
 } -result {0 1}
+
+# Check rejection of a zero vector and a vector containing quiet NaN.
 ::tcltest::test store-invalid-query-1 {zero and nonfinite vectors rejected} -body {
     set zero [binary format r* [lrepeat 384 0]]
     set nan [binary decode hex "0000c07f[string repeat 00 1532]"]
     list [catch {::rag::sqlite::search one $zero 2}] [catch {::rag::sqlite::search one $nan 2}]
 } -result {1 1}
+
+# Replace stored metadata bytes while retaining the old digest and require search to fail.
 ::tcltest::test store-corruption-1 {reject altered retrieved metadata} -body {
     ::rag::sqlite::db eval {UPDATE fragments SET line_data=X'00' WHERE corpus='one' AND sequence=0}
     catch {::rag::sqlite::search one $v384 2}
 } -result 1
 ::rag::sqlite::close
+
+# A corrupt file fails after SQLite creates its command. A valid store must
+# open immediately afterward, and the original file must remain untouched.
+::tcltest::test store-open-partial-1 {release a connection after a real SQLite error} -setup {
+    set corrupt [file join $dir corrupt.sqlite]
+    set channel [open $corrupt wb]
+    puts -nonewline $channel {synthetic non-SQLite bytes}
+    close $channel
+} -body {
+    set rc [catch {::rag::sqlite::open $corrupt 0} message options]
+    set live [llength [info commands ::rag::sqlite::db]]
+    set reopened [catch {::rag::sqlite::open $path 0}]
+    list $rc $message [dict get $options -errorcode] $live $reopened [file exists $corrupt]
+} -cleanup {
+    if {[llength [info commands ::rag::sqlite::db]]} {
+        ::rag::sqlite::close
+    }
+    file delete -- $corrupt
+} -result {1 {file is not a database} NONE 0 0 1}
+
+# Install a synchronous execution trace on the newly created real connection.
+# The outer leave callback receives the constructor command, code, result and
+# operation. The inner enter callback receives the connection command and
+# operation. It injects a schema error and blocks the close subcommand so the
+# fallback must delete the SQLite command to release the connection.
+::tcltest::test store-open-schema-error-1 {release a new connection and preserve error options} -setup {
+    set createPath [file join $dir setup-error.sqlite]
+    set hook [list apply {{command code result operation} {
+        if {$code == 0} {
+            trace add execution [lindex $command 1] enter [list apply {{command operation} {
+                if {[lindex $command 1] eq "eval" &&
+                    [string first "CREATE TABLE corpora" [lindex $command 2]] >= 0} {
+                    return -code error -errorcode {RAG FIXTURE SCHEMA} \
+                        -errorinfo {synthetic schema error origin} -fixture schema \
+                        {synthetic schema error}
+                }
+                if {[lindex $command 1] eq "close"} {
+                    error "synthetic close error"
+                }
+            }}]
+        }
+    }}]
+    trace add execution ::sqlite3 leave $hook
+} -body {
+    set rc [catch {::rag::sqlite::open $createPath 1} message options]
+    list $rc $message [dict get $options -errorcode] [dict get $options -fixture] \
+        [string match {synthetic schema error origin*} [dict get $options -errorinfo]] \
+        [dict get $options -code] [dict get $options -level] \
+        [llength [info commands ::rag::sqlite::db]] [file exists $createPath]
+} -cleanup {
+    trace remove execution ::sqlite3 leave $hook
+    if {[llength [info commands ::rag::sqlite::db]]} {
+        rename ::rag::sqlite::db {}
+    }
+    file delete -- $createPath
+} -result {1 {synthetic schema error} {RAG FIXTURE SCHEMA} schema 1 1 0 0 1}
+
+# Rejecting a second store must leave the caller's existing connection usable.
+::tcltest::test store-open-active-1 {leave an existing connection under caller ownership} -setup {
+    ::rag::sqlite::open $path 0
+} -body {
+    set rc [catch {::rag::sqlite::open $path 0} message]
+    list $rc $message [::rag::sqlite::db onecolumn {PRAGMA user_version}]
+} -cleanup {
+    ::rag::sqlite::close
+} -result {1 {store already open} 1}
+
 file delete -force $dir
 set failed $::tcltest::numTests(Failed)
 ::tcltest::cleanupTests
-if {$failed} {exit 1}
+if {$failed} {
+    exit 1
+}
