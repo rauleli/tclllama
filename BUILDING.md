@@ -176,7 +176,7 @@ tclsh scripts/lab/run.tcl -scenarios engine-build \
 tclsh scripts/lab/run.tcl -scenarios 'build regression testing native sanitizers benchmark' \
     -build-dir build/lab-cpu -test-build-dir build/lab-testing \
     -llama-build-dir build/llama-lab \
-    -cxx g++ -cxxflags '-O2' -threads 4 -repetitions 5 \
+    -cxx g++ -cxxflags '-O2' -threads 4 -repetitions 5 -timeout 1200 \
     -results build/lab-results/cpu.tsv
 ```
 
@@ -192,8 +192,13 @@ The runner accepts explicit repository, model-store, Tcl, compiler, build,
 model, scenario, repetition, thread and result paths. It resolves the four
 local GGUF fixtures by their recorded SHA-256 blob names by default; it never
 downloads them. Missing fixtures or GPU utilities are not silently counted as
-passes. The result TSV uses `pass`, `fail`, `skip`, `unsupported` and
-`not_run` statuses, and full Tcltest output is stored in adjacent log files.
+passes. Use `-timeout N` to set each Tcltest suite's limit in whole seconds
+(1–2147483647, default 1200). GNU `timeout` sends TERM at the deadline
+and allows five seconds before sending KILL. The runner uses Bash to keep
+supervisor diagnostics separate from suite output.
+The TSV keeps its existing statuses and records the reason, exit status
+and signal when available. Supervisor diagnostics are written to the
+adjacent `.log.monitor` file.
 The native CPU runner does not claim AVX/AVX2, AVX-512, or GPU coverage merely
 because a later host reports those features.
 
@@ -238,8 +243,8 @@ compatible GPU backend. The pinned API does not supply conclusive same-process
 GPU execution evidence, so GPU certification remains `not_run` even after a
 successful inference. Its layer-offload message is derived from the requested
 number of layers and cannot certify execution. Each Tcltest suite requires a
-valid, internally consistent summary with at least one passing case. The lab
-runner requires the `timeout` utility and bounds each suite to 300 seconds.
+valid, internally consistent summary with at least one passing case. The
+hardware validator uses the lab adapter's default of 1200 seconds per suite.
 
 The generation baseline reports load, context creation, prefill, 16-token
 sequence generation, chat, and one two-sequence `batch_step`. The embedding

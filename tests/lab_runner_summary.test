@@ -1,60 +1,222 @@
 #!/usr/bin/env tclsh
-# lab_runner_summary.test -- Validate laboratory Tcltest result handling.
-# Usage: tclsh tests/lab_runner_summary.test
-# Requires Tcl 8.6 and tcltest. Temporary fixtures run in child interpreters.
+# ========================================================================
+# lab_runner_summary.test -- Tcltest supervision and TSV classification
+# Project: Tcl-Llama
+# Module: Laboratory regression tests
+# License: MIT (repository LICENSE).
+#
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Exercise real process supervision around synthetic summaries and CLI option parsing.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest suite. Prints Tcltest results.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest 2. GNU timeout, Bash and fixture utilities sleep and kill. Uses Tcl
+#    children and an inspection-only runner invocation.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Creates a scratch directory for scripts, suite logs, supervisor diagnostics and a TSV.
+#    Reads the runner prefix before its exact comment boundary.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    Clears CLI arguments. Time-limit cases use one second; the final CLI check uses seven
+#    seconds.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh tests/lab_runner_summary.test from a disposable working directory.
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    P1 imports the runner adapter and allocates fixtures. P2 runs process, summary and CLI
+#    cases. P3 removes fixtures and emits Tcltest totals.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    No native package or model is loaded by the synthetic suites. Signal and startup-failure
+#    behavior is observed on real OS child processes.
+#
+# ========================================================================
 
-# The laboratory runner supplies a package directory argument to all suites.
-# These fixtures do not load the extension, so do not forward it to tcltest.
 set argv {}
 set argc 0
 package require tcltest 2
 namespace import ::tcltest::test
+# --- P1. Load the adapter namespace using the source marker
 set repo [file normalize [file join [file dirname [info script]] ..]]
 set f [open [file join $repo scripts lab run.tcl] r]
 set source [read $f]
 close $f
 set boundary [string first "\n# Print the supported command-line options." $source]
-if {$boundary < 0} {error "laboratory namespace boundary missing"}
+if {$boundary < 0} {
+    error "laboratory namespace boundary missing"
+}
 eval [string range $source 0 [expr {$boundary - 1}]]
 set tmp [::tcltest::makeDirectory lab-summary]
 
-# Execute an isolated fixture through the real suite adapter and return its status.
-proc fixture {contents {limit 300}} {
+##########
+# ::fixture
+#
+# Description:
+#    Execute a synthetic script through the real suite adapter.
+#
+# Syntax:
+#    ::fixture contents ?limit? ?interpreter?
+#
+# Arguments:
+#    contents - Tcl script text.
+#    limit - Canonical seconds or empty for the runner default.
+#    interpreter - Optional executable path, default empty selects the current Tcl executable.
+#
+# Returns:
+#    List of the adapter boolean and the last row status. Full detail stays in ::labRun::rows.
+#
+# Errors:
+#    Fixture write failures propagate. Process outcomes are classified by testSuite.
+#
+# Side effects:
+#    Overwrites the script in tmp, resets buffered rows and runs the child with model paths empty.
+#        The adapter writes suite and monitor logs.
+#
+# Dependencies:
+#    ::labRun::testSuite and global tmp.
+proc fixture {contents {limit {}} {interpreter {}}} {
     global tmp
+    if {$interpreter eq {}} {
+        set interpreter [info nameofexecutable]
+    }
     set path [file join $tmp fixture.tcl]
     set f [open $path w]
     puts $f $contents
     close $f
     set ::labRun::rows {}
-    set ok [::labRun::testSuite $path $tmp [info nameofexecutable] {} {} {} 0 $tmp sample {} $limit]
+    set ok [::labRun::testSuite $path $tmp $interpreter {} {} {} 0 $tmp sample {} $limit]
     return [list $ok [lindex [lindex $::labRun::rows end] 2]]
 }
 
+# --- P2. Exercise summary classification, supervision and CLI arguments
+# Reject exit zero with unrelated output.
 test missing-summary {zero exit without summary must fail} -body {
     fixture {puts "no Tcltest summary"}
 } -result {0 fail}
-test empty-output {empty output must fail} -body {fixture {}} -result {0 fail}
+# Reject exit zero with no output.
+test empty-output {empty output must fail} -body {
+    fixture {}
+} -result {0 fail}
+# Accept one consistent summary with a passing case.
 test passed {valid results pass} -body {
     fixture {puts "fixture.test: Total 2 Passed 1 Skipped 1 Failed 0"}
 } -result {1 pass}
+# Classify a valid all-skipped summary as skip.
 test skipped-only {all skipped is not a pass} -body {
     fixture {puts "fixture.test: Total 2 Passed 0 Skipped 2 Failed 0"}
 } -result {0 skip}
+# Reject counts that do not add up to Total.
 test malformed-counts {inconsistent counts fail} -body {
     fixture {puts "fixture.test: Total 2 Passed 3 Skipped 0 Failed 0"}
 } -result {0 fail}
+# Report test_failure and exit zero for a failed case.
 test failed-cases {failed case with zero exit fails} -body {
-    fixture {puts "fixture.test: Total 1 Passed 0 Skipped 0 Failed 1"}
-} -result {0 fail}
+    set result [fixture {puts "fixture.test: Total 1 Passed 0 Skipped 0 Failed 1"}]
+    list $result [string match {reason=test_failure exit=0;*} [lindex $::labRun::rows end 3]]
+} -result {{0 fail} 1}
+# Retain exit one with a valid failed summary.
+test failed-cases-with-status {a failed summary preserves the nonzero process status} -body {
+    set result [fixture {puts "fixture.test: Total 1 Passed 0 Skipped 0 Failed 1"; exit 1}]
+    list $result [string match {reason=test_failure exit=1;*} [lindex $::labRun::rows end 3]]
+} -result {{0 fail} 1}
+# Reject a passing summary when the child exits nonzero.
 test nonzero-exit {process failure overrides summary} -body {
     fixture {puts "fixture.test: Total 1 Passed 1 Skipped 0 Failed 0"; exit 3}
 } -result {0 fail}
+# Reject multiple summaries.
 test duplicate-summary {ambiguous results fail} -body {
     fixture {puts "Total 1 Passed 1 Skipped 0 Failed 0\nTotal 1 Passed 1 Skipped 0 Failed 0"}
 } -result {0 fail}
+# A passing summary does not mask the actual TERM timeout.
 test timeout {interrupted process cannot pass even after a printed summary} -body {
-    fixture {puts "Total 1 Passed 1 Skipped 0 Failed 0"; flush stdout; after 3000} 1
-} -result {0 fail}
+    set result [fixture {puts "Total 1 Passed 1 Skipped 0 Failed 0"; flush stdout; after 3000} 1]
+    list $result [string match {reason=timeout exit=124 timeout_signal=SIGTERM*} \
+        [lindex $::labRun::rows end 3]]
+} -result {{0 fail} 1}
+# The emitted Bash fixture ignores TERM and execs sleep. Assert KILL after the grace period.
+test timeout-kill {a suite ignoring TERM is killed after the grace period} -setup {
+    set stub [file join $tmp ignore-term]
+    set out [open $stub w]
+    try {
+        puts $out {#!/usr/bin/env bash
+trap '' TERM
+exec sleep 20}
+    } finally {
+        close $out
+    }
+    file attributes $stub -permissions 0700
+} -body {
+    set result [fixture {} 1 $stub]
+    set detail [lindex $::labRun::rows end 3]
+    list $result [regexp {^reason=timeout (exit=137|signal=SIGKILL) timeout_signal=SIGKILL} $detail]
+} -result {{0 fail} 1}
+# Child stderr resembling timeout diagnostics cannot turn exit 124 into a timeout.
+test exit-124 {suite exit 124 and its stderr cannot imitate supervisor timeout} -body {
+    set result [fixture {puts stderr {timeout: sending signal TERM}; exit 124}]
+    list $result [string match {reason=process_exit exit=124;*} [lindex $::labRun::rows end 3]]
+} -result {{0 fail} 1}
+# Preserve ordinary child exit 127 as a process exit.
+test exit-127 {suite exit 127 is distinct from a failed launch} -body {
+    set result [fixture {exit 127}]
+    list $result [string match {reason=process_exit exit=127;*} [lindex $::labRun::rows end 3]]
+} -result {{0 fail} 1}
+# Distinguish a missing executable as an execution error.
+test launch-error {nonexistent interpreter reports execution failure and exit status} -body {
+    set result [fixture {} 1 [file join $tmp nonexistent]]
+    list $result [string match {reason=execution_error exit=127*} [lindex $::labRun::rows end 3]]
+} -result {{0 fail} 1}
+# Record a child signal independently of a supervisor timeout.
+test child-signal {suite killed by a signal reports the signal separately} -body {
+    set result [fixture {exec kill -TERM [pid]; after 3000}]
+    list $result [string match {reason=execution_error signal=SIGTERM;*} [lindex $::labRun::rows end 3]]
+} -result {{0 fail} 1}
+# Assert the unchanged 1200-second default.
+test timeout-default {default suite timeout is 1200 seconds} -body {
+    set ::labRun::defaultTimeout
+} -result 1200
+# Reject an absent option value and noncanonical or out-of-range limits.
+test timeout-arguments {CLI rejects missing values and invalid decimal limits} -body {
+    set cli [list [info nameofexecutable] [file join $repo scripts lab run.tcl] -timeout]
+    set codes {}
+    foreach args [list {} [list {}] {0} {-1} {1.5} {01} {2147483648} {bogus}] {
+        catch {exec {*}$cli {*}$args 2>@1} output options
+        lappend codes [lindex [dict get $options -errorcode] end]
+    }
+    set codes
+} -result {2 2 2 2 2 2 2 2}
+# An inspect-only CLI run records the accepted seven-second override.
+test timeout-option {CLI accepts an override and records the configured limit} -body {
+    set result [file join $tmp override.tsv]
+    exec [info nameofexecutable] [file join $repo scripts lab run.tcl] \
+        -repo $repo -scenarios inspect -results $result -timeout 7
+    set file [open $result r]
+    try {
+        string match "*config\tsuite_timeout_seconds\tpass\t7\n*" [read $file]
+    } finally {
+        close $file
+    }
+} -result 1
 
+# --- P3. Remove the fixtures and report results
 ::tcltest::removeDirectory lab-summary
 ::tcltest::cleanupTests
