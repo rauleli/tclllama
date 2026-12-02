@@ -50,14 +50,15 @@
 # ------------------------------------------------------------------------
 #    Sourcing selects the digest provider, registers HTTPS in the interpreter and prints a
 #    startup banner. Listing and downloading initialize the store on demand. Downloads run
-#    synchronously and update the manifest and blobs independently.
+#    synchronously, atomically publish verified blobs, and publish each manifest after all its
+#    referenced blobs are ready.
 #
 # ------------------------------------------------------------------------
 # Restrictions:
 # ------------------------------------------------------------------------
 #    Use a trusted local store and registry. Serialize operations on the same store, keep
-#    configuration stable during callbacks, and allow for partial files or manifests if an
-#    operation fails. Local path lookup checks file existence.
+#    configuration stable during callbacks. A failed operation can leave verified, unreferenced
+#    blobs from earlier completed layers; it does not publish an incomplete model manifest.
 #
 # ------------------------------------------------------------------------
 # References:
@@ -258,16 +259,99 @@ proc ollama_registry::set_download_state {state_id key value} {
 #    The updated download_states dictionary.
 #
 # Errors:
-#    TCL_ERROR from dict get if the ID or channel field is missing. Close errors are suppressed.
+#    TCL_ERROR for unknown or incomplete state, channel close failure or digest failure.
+#        The record is retired even if cleanup fails.
 #
 # Side effects:
-#    Attempts channel closure and drops the record. Digest finalization, HTTP token cleanup and file
-#        deletion are the responsibility of other stages.
+#    Retires the channel and digest independently, then drops the record. A close error takes
+#        precedence over a digest error. HTTP token cleanup and file deletion are separate.
 proc ollama_registry::cleanup_download_state {state_id} {
     variable download_states
     set fd [dict get $download_states $state_id fd]
-    catch {close $fd}
+    set close_code 0
+    if {$fd ne ""} {
+        set close_code [catch {close $fd} close_result close_options]
+    }
+    set digest_code [catch {finish_download_digest $state_id} digest_result digest_options]
     dict unset download_states $state_id
+    if {$close_code != 0} {
+        return -options $close_options $close_result
+    }
+    if {$digest_code != 0} {
+        return -options $digest_options $digest_result
+    }
+    return $download_states
+}
+
+##########
+# ::ollama_registry::finish_download_digest
+#
+# Description:
+#    Consume the attempt's digest using its original provider.
+#
+# Syntax:
+#    ::ollama_registry::finish_download_digest state_id
+#
+# Arguments:
+#    state_id - Active download attempt.
+#
+# Returns:
+#    Hexadecimal digest, or an empty string when no digest is owned.
+#
+# Errors:
+#    State and provider errors propagate to the caller.
+#
+# Side effects:
+#    Clears the slot before calling the consuming finalizer, so cleanup never retries it.
+proc ollama_registry::finish_download_digest {state_id} {
+    set context [get_download_state $state_id sha_ctx]
+    if {$context eq ""} {
+        return {}
+    }
+    set fast [get_download_state $state_id fast_sha]
+    set_download_state $state_id sha_ctx ""
+    if {$fast} {
+        return [::sha256::final $context]
+    }
+    return [binary encode hex [::sha2::SHA256Final $context]]
+}
+
+##########
+# ::ollama_registry::create_temporary_path
+#
+# Description:
+#    Create and close a unique temporary file in the target directory.
+#
+# Syntax:
+#    ::ollama_registry::create_temporary_path directory prefix
+#
+# Arguments:
+#    directory - Existing directory on the same filesystem as the final path.
+#    prefix - Filename prefix for the temporary file.
+#
+# Returns:
+#    The unique path of the created file.
+#
+# Errors:
+#    Filesystem and close errors propagate with their original Tcl options.
+#
+# Side effects:
+#    Creates one empty file. The caller owns and must remove or publish it.
+#
+# Dependencies:
+#    Tcl file tempfile and channel commands.
+#
+# Preconditions:
+#    The directory exists and is writable.
+proc ollama_registry::create_temporary_path {directory prefix} {
+    set channel [file tempfile path [file join $directory ${prefix}XXXXXX]]
+    set code [catch {close $channel} message options]
+    if {$code != 0} {
+        catch {close $channel}
+        catch {file delete $path}
+        return -options $options $message
+    }
+    return $path
 }
 
 
@@ -466,13 +550,12 @@ proc ollama_registry::init_storage {} {
 #    The body of a response with transport status ok and HTTP status 200.
 #
 # Errors:
-#    After exhausting attempts, raises TCL_ERROR with the final caught message in a new error.
-#        Invalid retry configuration, URL assembly or header iteration may fail outside that retry
-#        handling.
+#    After exhausting attempts, propagates the final Tcl result and options. Invalid retry
+#        configuration, URL assembly or header iteration can fail outside retry handling.
 #
 # Side effects:
-#    Performs synchronous I/O, cleans each token after reading its fields, and waits retry_delay ms
-#        between failures. An error before cleanup can interrupt token release.
+#    Performs synchronous I/O, cleans each token after every response, and waits retry_delay ms
+#        between failures.
 #
 # Dependencies:
 #    http; registry_scheme, registry_host, max_retries, retry_delay and request_timeout.
@@ -500,42 +583,50 @@ proc ollama_registry::http_get {path {headers {}}} {
 
     # --- P2. Try the request and retry on failure up to max_retries additional times
     set last_error ""
+    set last_options {}
     for {set attempt 0} {$attempt <= $max_retries} {incr attempt} {
-
+        set token ""
         set status_code [catch {
             set token [::http::geturl $url \
                 -timeout $request_timeout \
                 -headers $header_list]
+            list [::http::status $token] [::http::ncode $token] [::http::data $token]
+        } result options]
 
-            set status [::http::status $token]
-            set ncode [::http::ncode $token]
-            set data [::http::data $token]
+        set cleanup_code 0
+        if {$token ne ""} {
+            set cleanup_code [catch {::http::cleanup $token} cleanup_message cleanup_options]
+        }
 
-            ::http::cleanup $token
-
+        if {$status_code == 0 && $cleanup_code == 0} {
+            lassign $result status ncode data
             if {$status ne "ok"} {
-                error "HTTP error: $status"
+                set status_code [catch {error "HTTP error: $status"} result options]
+            } elseif {$ncode != 200} {
+                set status_code [catch {error "HTTP $ncode: $data"} result options]
+            } else {
+                return $data
             }
+        } elseif {$status_code == 0} {
+            set status_code $cleanup_code
+            set result $cleanup_message
+            set options $cleanup_options
+        }
 
-            if {$ncode != 200} {
-                error "HTTP $ncode: $data"
-            }
-
-            set data
-        } result]
-
-        if {$status_code == 0 || $status_code == 2} {
-            return $result
-        } else {
+        if {$status_code == 2} {
+            return -options $options $result
+        }
+        if {$status_code != 0} {
             set last_error $result
-            if {$attempt < $max_retries} {
-                after $retry_delay
-            }
+            set last_options $options
+        }
+        if {$attempt < $max_retries} {
+            after $retry_delay
         }
     }
 
-    # --- P3. Report exhaustion with the last failure
-    return -code error "Failed after $max_retries retries: $last_error"
+    # --- P3. Report exhaustion without replacing the final attempt's options
+    return -options $last_options $last_error
 }
 
 ##########
@@ -557,13 +648,13 @@ proc ollama_registry::http_get {path {headers {}}} {
 #    Two-element list containing byte count and hexadecimal SHA-256.
 #
 # Errors:
-#    TCL_ERROR after the retry budget is exhausted with the last caught message. State management or
-#        retry setup errors outside the guarded operation may propagate directly.
+#    The final attempt's Tcl result and options propagate after retries. State management or retry
+#        setup errors outside the guarded operation may propagate directly.
 #
 # Side effects:
-#    Writes to output_path directly. Retires each attempt record and tries to remove the destination
-#        on failure. Cleanup suppresses close and file deletion errors. Waits synchronously between
-#        retries.
+#    Writes to the caller's private temporary output path. Retires each attempt record and tries to
+#        remove the destination on failure. Cleanup errors do not replace an active transfer error.
+#        Waits synchronously between retries.
 #
 # Dependencies:
 #    download_file_attempt and the state helpers, registry and retry configuration.
@@ -574,9 +665,10 @@ proc ollama_registry::http_get {path {headers {}}} {
 #
 # Processing flow:
 #    P1. Assemble the registry URL.
-#    P2. Allocate state, attempt transfer and clean up before returning or retrying.
-#    P3. Raise the last failure after exhaustion.
+#    P2. Allocate state, attempt transfer and close resources before returning or retrying.
+#    P3. Propagate the final failure with its original Tcl options.
 proc ollama_registry::http_download_file {path output_path {progress_callback {}}} {
+    variable download_states
     variable registry_scheme
     variable registry_host
     variable max_retries
@@ -587,6 +679,7 @@ proc ollama_registry::http_download_file {path output_path {progress_callback {}
 
     # --- P2. Allocate state, attempt transfer and clean up before returning or retrying
     set last_error ""
+    set last_options {}
     for {set attempt 0} {$attempt <= $max_retries} {incr attempt} {
         set state_id [create_download_state $output_path]
 
@@ -594,23 +687,30 @@ proc ollama_registry::http_download_file {path output_path {progress_callback {}
             set result [download_file_attempt $url $state_id $progress_callback]
             cleanup_download_state $state_id
             set result
-        } result]
+        } result options]
 
-        if {$status_code == 0 || $status_code == 2} {
+        if {$status_code == 0} {
             return $result
         }
 
-        cleanup_download_state $state_id
+        if {[dict exists $download_states $state_id]} {
+            catch {cleanup_download_state $state_id}
+        }
         catch {file delete $output_path}
 
+        if {$status_code == 2} {
+            return -options $options $result
+        }
+
         set last_error $result
+        set last_options $options
         if {$attempt < $max_retries} {
             after $retry_delay
         }
     }
 
     # --- P3. Raise the last failure after exhaustion
-    return -code error "Download failed after $max_retries retries: $last_error"
+    return -options $last_options $last_error
 }
 
 ##########
@@ -632,12 +732,13 @@ proc ollama_registry::http_download_file {path output_path {progress_callback {}
 #
 # Errors:
 #    TCL_ERROR for unsupported/non-success HTTP results, a redirect without Location or redirect
-#        exhaustion. Channel, provider and http errors can propagate to the retry wrapper.
+#        exhaustion. HTTP, output close and provider errors propagate with their Tcl options.
 #
 # Side effects:
-#    Truncates the destination for each request, creates a digest context and resets byte count. It
-#        attempts close after reading response metadata and suppresses close errors. Normal status
-#        branches clean the HTTP token. Only successful HTTP 200 finalizes the digest.
+#    Truncates the private destination for each request, creates a digest context and resets byte
+#        count. Closes the output and cleans the HTTP token for every response. Only successful HTTP
+#        200 returns a digest. A redirect finalizes and discards its digest before another
+#        request. The caller retires any digest still owned after an error.
 #
 # Dependencies:
 #    http, selected SHA-256 provider, download_handler and attempt state.
@@ -651,8 +752,6 @@ proc ollama_registry::http_download_file {path output_path {progress_callback {}
 #    P3. Inspect the response and close output, then finalize on HTTP 200.
 #    P4. Follow an eligible Location or report failure.
 proc ollama_registry::download_file_attempt {url state_id progress_callback} {
-    variable use_fast_sha256
-
     # --- P1. Initialize the URL and five-request loop bound
     set output_path [get_download_state $state_id output_path]
     set max_redirects 5
@@ -662,10 +761,10 @@ proc ollama_registry::download_file_attempt {url state_id progress_callback} {
     while {$redirect_count < $max_redirects} {
         # --- P2. Open and initialize output and digest, then start a request with the body handler
         set fd [open $output_path w]
-        fconfigure $fd -translation binary -buffering full
         set_download_state $state_id fd $fd
+        fconfigure $fd -translation binary -buffering full
 
-        if {$use_fast_sha256} {
+        if {[get_download_state $state_id fast_sha]} {
             set_download_state $state_id sha_ctx [sha256::init]
         } else {
             set_download_state $state_id sha_ctx [::sha2::SHA256Init]
@@ -674,37 +773,49 @@ proc ollama_registry::download_file_attempt {url state_id progress_callback} {
 
         set handler_cmd [list ::ollama_registry::download_handler $state_id $progress_callback]
 
-        set token [::http::geturl $current_url \
-            -binary 1 \
-            -blocksize 65536 \
-            -handler $handler_cmd]
+        set token ""
+        set request_code [catch {
+            set token [::http::geturl $current_url \
+                -binary 1 \
+                -blocksize 65536 \
+                -handler $handler_cmd]
+            list [::http::status $token] [::http::ncode $token] [::http::meta $token]
+        } response request_options]
 
-        # --- P3. Inspect the response and close output, then finalize on HTTP 200
-        set status [::http::status $token]
-        set ncode [::http::ncode $token]
-        set meta [::http::meta $token]
+        set cleanup_code 0
+        if {$token ne ""} {
+            set cleanup_code [catch {::http::cleanup $token} cleanup_message cleanup_options]
+        }
 
-        catch {close [get_download_state $state_id fd]}
+        set fd [get_download_state $state_id fd]
         set_download_state $state_id fd ""
+        set close_code 0
+        if {$fd ne ""} {
+            set close_code [catch {close $fd} close_message close_options]
+        }
 
+        if {$request_code != 0} {
+            return -options $request_options $response
+        }
+        if {$close_code != 0} {
+            return -options $close_options $close_message
+        }
+        if {$cleanup_code != 0} {
+            return -options $cleanup_options $cleanup_message
+        }
+
+        lassign $response status ncode meta
+
+        # --- P3. Finalize the digest only after response and output closure
         if {$status eq "ok" && $ncode == 200} {
-            set sha_ctx [get_download_state $state_id sha_ctx]
-            if {$use_fast_sha256} {
-                set hex_hash [sha256::final $sha_ctx]
-            } else {
-                set hash_bytes [::sha2::SHA256Final $sha_ctx]
-                set hex_hash [binary encode hex $hash_bytes]
-            }
+            set hex_hash [finish_download_digest $state_id]
             set file_size [get_download_state $state_id bytes]
-
-            ::http::cleanup $token
             return [list $file_size $hex_hash]
         }
 
         # --- P4. Follow an eligible Location or report failure
-        if {$status eq "ok" && ($ncode == 301 || $ncode == 302 || $ncode == 307 || $ncode == 308)} {
-            ::http::cleanup $token
-
+        if {$status eq "ok" && \
+            ($ncode == 301 || $ncode == 302 || $ncode == 303 || $ncode == 307 || $ncode == 308)} {
             set location ""
             dict for {key value} $meta {
                 if {[string tolower $key] eq "location"} {
@@ -717,16 +828,98 @@ proc ollama_registry::download_file_attempt {url state_id progress_callback} {
                 error "Redirect without Location header (code: $ncode)"
             }
 
-            set current_url $location
+            set current_url [resolve_redirect_url $current_url $location]
+            finish_download_digest $state_id
             incr redirect_count
             continue
         }
 
-        ::http::cleanup $token
         error "Download failed: $status (code: $ncode)"
     }
 
     error "Too many redirects (>$max_redirects)"
+}
+
+##########
+# ::ollama_registry::resolve_redirect_url
+#
+# Description:
+#    Resolve an HTTP Location value against the URL that produced it.
+#
+# Syntax:
+#    ::ollama_registry::resolve_redirect_url base_url location
+#
+# Arguments:
+#    base_url - Absolute HTTP or HTTPS URL.
+#    location - Absolute URL, network-path reference or path reference.
+#
+# Returns:
+#    An absolute URL for the next request.
+#
+# Errors:
+#    TCL_ERROR for malformed base URLs, unsupported schemes or empty locations.
+#
+# Side effects:
+#    None.
+#
+# Preconditions:
+#    Redirects must remain on HTTP or HTTPS. Relative paths use URL segment semantics.
+proc ollama_registry::resolve_redirect_url {base_url location} {
+    if {$location eq ""} {
+        error "Empty redirect Location"
+    }
+    if {[regexp -nocase {^https?://} $location]} {
+        if {[string match -nocase https://* $base_url] && [string match -nocase http://* $location]} {
+            error "HTTPS redirect cannot downgrade to HTTP"
+        }
+        return $location
+    }
+    if {[regexp {^[A-Za-z][A-Za-z0-9+.-]*:} $location]} {
+        error "Unsupported redirect scheme: $location"
+    }
+    if {[string range $location 0 1] eq "//"} {
+        if {![regexp -nocase {^(https?):} $base_url -> scheme]} {
+            error "Invalid redirect base URL: $base_url"
+        }
+        return "${scheme}:$location"
+    }
+    if {![regexp -nocase {^(https?://[^/?#]+)(/[^?#]*)?(\?[^#]*)?} \
+            $base_url -> authority base_path base_query]} {
+        error "Invalid redirect base URL: $base_url"
+    }
+    if {$base_path eq ""} {
+        set base_path "/"
+    }
+    if {[string index $location 0] eq "?"} {
+        return "${authority}${base_path}${location}"
+    }
+    if {[string index $location 0] eq "#"} {
+        return "${authority}${base_path}${base_query}${location}"
+    }
+    set path_part $location
+    set suffix ""
+    if {[regexp -indices {[?#]} $location delimiter]} {
+        set suffix_index [lindex $delimiter 0]
+        set path_part [string range $location 0 [expr {$suffix_index - 1}]]
+        set suffix [string range $location $suffix_index end]
+    }
+    if {![string match /* $path_part]} {
+        set directory [string range $base_path 0 [string last / $base_path]]
+        set path_part "${directory}${path_part}"
+    }
+    set segments [lrange [split $path_part /] 1 end]
+    set resolved {}
+    foreach segment $segments {
+        switch -- $segment {
+            . {}
+            .. {set resolved [lrange $resolved 0 end-1]}
+            default {lappend resolved $segment}
+        }
+    }
+    if {[lindex $segments end] in {. ..}} {
+        lappend resolved {}
+    }
+    return "${authority}/[join $resolved /]${suffix}"
 }
 
 
@@ -856,8 +1049,8 @@ proc ollama_registry::download_handler {state_id progress_callback socket token}
 #    Hexadecimal SHA-256 of the file bytes.
 #
 # Errors:
-#    Filesystem, channel or provider errors propagate. The Tcllib path closes and finalizes on
-#        normal completion and has no exceptional cleanup guard.
+#    Filesystem, channel or provider errors propagate. The Tcllib path attempts both close and
+#        digest finalization, preserving an earlier read or update error.
 #
 # Side effects:
 #    Reads the file through the native provider or a binary channel, using a Tcllib digest in the
@@ -883,19 +1076,30 @@ proc ollama_registry::sha256_file {filepath} {
 
     # --- P2. Open binary input and update the Tcllib digest in 65536-byte reads
     set fd [open $filepath r]
-    fconfigure $fd -translation binary
-
-    set ctx [::sha2::SHA256Init]
-
-    while {![eof $fd]} {
-        set chunk [read $fd 65536]
-        ::sha2::SHA256Update $ctx $chunk
+    set ctx ""
+    set read_code [catch {
+        fconfigure $fd -translation binary
+        set ctx [::sha2::SHA256Init]
+        while {![eof $fd]} {
+            set chunk [read $fd 65536]
+            ::sha2::SHA256Update $ctx $chunk
+        }
+    } result options]
+    set close_code [catch {close $fd} close_result close_options]
+    set digest_code 0
+    if {$ctx ne ""} {
+        set digest_code [catch {::sha2::SHA256Final $ctx} hash digest_options]
     }
-
-    # --- P3. Close input and encode the finalized digest as hex
-    close $fd
-
-    set hash [::sha2::SHA256Final $ctx]
+    # --- P3. Encode the finalized digest as hex after closing input
+    if {$read_code != 0} {
+        return -options $options $result
+    }
+    if {$close_code != 0} {
+        return -options $close_options $close_result
+    }
+    if {$digest_code != 0} {
+        return -options $digest_options $hash
+    }
     return [binary encode hex $hash]
 }
 
@@ -956,20 +1160,17 @@ proc ollama_registry::verify_blob {filepath expected_digest} {
 #    The Tcl value produced by json2dict.
 #
 # Errors:
-#    TCL_ERROR with an installation hint if neither package loads. Parser errors or a missing
-#        ::json::json2dict command propagate.
+#    TCL_ERROR with an installation hint if Tcllib json is unavailable. Parser errors propagate.
 #
 # Side effects:
 #    May load a Tcllib package into the interpreter.
 #
 # Dependencies:
-#    Tcllib json. json::write is tried if json fails to load.
+#    Tcllib json, which provides ::json::json2dict.
 proc ollama_registry::parse_json {json_str} {
     if {[catch {package require json}]} {
-        if {[catch {package require json::write}]} {
-            return -code error \
-                "JSON package not available. Install tcllib: sudo apt-get install tcllib"
-        }
+        return -code error \
+            "JSON package not available. Install tcllib: sudo apt-get install tcllib"
     }
 
     return [::json::json2dict $json_str]
@@ -1048,13 +1249,13 @@ proc ollama_registry::repository_path {model} {
 # ---------- Registry manifests ----------
 
 ##########
-# ::ollama_registry::fetch_manifest
+# ::ollama_registry::fetch_manifest_data
 #
 # Description:
-#    Retrieve, decode and persist a registry manifest.
+#    Retrieve and decode a registry manifest without publishing it.
 #
 # Syntax:
-#    ::ollama_registry::fetch_manifest model tag
+#    ::ollama_registry::fetch_manifest_data model tag
 #
 # Arguments:
 #    model - Bare name or owner/name without a tag.
@@ -1064,12 +1265,10 @@ proc ollama_registry::repository_path {model} {
 #    The decoded JSON value. Registry manifests are expected to decode to dictionaries.
 #
 # Errors:
-#    Reference, HTTP, JSON and filesystem errors propagate. After opening the manifest a write
-#        failure can leave incomplete content or an open channel.
+#    Fetch, JSON and filesystem errors propagate with their Tcl options.
 #
 # Side effects:
-#    Emits status messages in verbose mode. Creates the repository directory and overwrites its tag
-#        file with response text and a final newline after JSON decoding.
+#    Emits the configured download status message. Does not write a manifest file.
 #
 # Dependencies:
 #    repository_path, parse_reference, http_get, parse_json and ensure_dir.
@@ -1080,10 +1279,9 @@ proc ollama_registry::repository_path {model} {
 # Processing flow:
 #    P1. Validate the reference and form the registry path.
 #    P2. Fetch response text and decode JSON.
-#    P3. Persist the manifest and report its location.
-proc ollama_registry::fetch_manifest {model tag} {
+#    P3. Return decoded and original manifest data.
+proc ollama_registry::fetch_manifest_data {model tag} {
     variable verbose
-    variable models_dir
 
     if {$verbose} {
         puts "📥 Descargando manifest: $model:$tag"
@@ -1097,19 +1295,101 @@ proc ollama_registry::fetch_manifest {model tag} {
     set manifest_json [http_get $api_path]
     set manifest [parse_json $manifest_json]
 
-    # --- P3. Persist the manifest and report its location
+    # --- P3. Return decoded and original manifest data
+    return [list $manifest $manifest_json]
+}
+
+##########
+# ::ollama_registry::publish_manifest
+#
+# Description:
+#    Atomically publish a decoded manifest after the model's blobs are ready.
+#
+# Syntax:
+#    ::ollama_registry::publish_manifest model tag manifest_json
+#
+# Arguments:
+#    model - Bare name or owner/name without a tag.
+#    tag - Validated registry tag.
+#    manifest_json - Original response text.
+#
+# Returns:
+#    The final manifest path.
+#
+# Errors:
+#    Filesystem, write, close and rename errors propagate with Tcl options.
+#
+# Side effects:
+#    Writes a temporary manifest beside the destination, closes it, then atomically replaces the
+#        selected manifest path. Removes the temporary file after a failed publication.
+#
+# Dependencies:
+#    models_dir, repository_path and create_temporary_path.
+#
+# Preconditions:
+#    Required blob transfers and verification have completed; operations on this store are
+#        serialized.
+proc ollama_registry::publish_manifest {model tag manifest_json} {
+    variable models_dir
+
+    set repository [repository_path $model]
     set manifest_dir [file join $models_dir manifests $repository]
     ensure_dir $manifest_dir
+    set manifest_path [file join $manifest_dir $tag]
+    set temporary_path [create_temporary_path $manifest_dir .manifest-]
 
-    set manifest_file "$manifest_dir/$tag"
-    set fd [open $manifest_file w]
-    puts $fd $manifest_json
-    close $fd
+    set code [catch {
+        set channel [open $temporary_path w]
+        set write_code [catch {
+            puts $channel $manifest_json
+            close $channel
+        } result options]
+        if {$write_code != 0} {
+            catch {close $channel}
+            return -options $options $result
+        }
+        file rename -force $temporary_path $manifest_path
+        set manifest_path
+    } result options]
 
-    if {$verbose} {
-        puts "✅ Manifest guardado: $manifest_file"
+    if {$code != 0} {
+        catch {file delete $temporary_path}
+        return -options $options $result
     }
+    return $result
+}
 
+##########
+# ::ollama_registry::fetch_manifest
+#
+# Description:
+#    Fetch and decode a manifest without publishing an incomplete model entry.
+#
+# Syntax:
+#    ::ollama_registry::fetch_manifest model tag
+#
+# Arguments:
+#    model - Bare name or owner/name without a tag.
+#    tag - Registry tag.
+#
+# Returns:
+#    The decoded manifest dictionary.
+#
+# Errors:
+#    Fetch and JSON errors propagate with their Tcl options.
+#
+# Side effects:
+#    Fetches and decodes the response. Publication is performed by download_model after all
+#        referenced blobs are ready.
+#
+# Dependencies:
+#    fetch_manifest_data and verbose.
+proc ollama_registry::fetch_manifest {model tag} {
+    variable verbose
+    lassign [fetch_manifest_data $model $tag] manifest manifest_json
+    if {$verbose} {
+        puts "✅ Manifest recibido y validado"
+    }
     return $manifest
 }
 
@@ -1138,14 +1418,12 @@ proc ollama_registry::fetch_manifest {model tag} {
 #
 # Errors:
 #    TCL_ERROR for invalid input, mismatched size or hash, or a transfer/verification failure.
-#        Caught errors are reported as new messages, without preserving their original options.
-#        Other filesystem errors can propagate, including a deletion failure before the mismatch
-#        message.
+#        Transfer and filesystem failures preserve their original Tcl options.
 #
 # Side effects:
-#    Leaves existing bytes in place on a cache verification error. A new download writes the final
-#        path directly and deletes it on a size or digest mismatch. Verbose mode selects the
-#        built-in progress reporter over the supplied prefix.
+#    Leaves existing bytes in place on a cache verification error. A new download writes to a
+#        temporary path, verifies size and SHA-256 after closing it, then atomically publishes it.
+#        Verbose mode selects the built-in progress reporter over the supplied prefix.
 #
 # Dependencies:
 #    repository_path, verify_blob, http_download_file and the optional progress callback.
@@ -1156,8 +1434,8 @@ proc ollama_registry::fetch_manifest {model tag} {
 # Processing flow:
 #    P1. Validate the repository, digest and byte count.
 #    P2. Check size and hash before reusing a cached blob.
-#    P3. Select the progress prefix and stream a missing blob.
-#    P4. Compare byte count and digest, removing a new invalid file.
+#    P3. Select the progress prefix and stream a missing blob to a temporary path.
+#    P4. Verify the closed file and atomically publish it.
 proc ollama_registry::download_blob {model digest expected_size {progress_callback {}}} {
     variable verbose
     variable models_dir
@@ -1179,8 +1457,8 @@ proc ollama_registry::download_blob {model digest expected_size {progress_callba
                 "Existing blob size mismatch (preserved): expected $expected_size, got $actual_size"
         }
 
-        if {[catch {verify_blob $blob_path $digest} verifyError]} {
-            return -code error \
+        if {[catch {verify_blob $blob_path $digest} verifyError verifyOptions]} {
+            return -options $verifyOptions \
                 "Existing blob checksum verification failed (preserved): $verifyError"
         }
 
@@ -1205,45 +1483,41 @@ proc ollama_registry::download_blob {model digest expected_size {progress_callba
         set formatted_callback $progress_callback
     }
 
-    if {[catch {
-        set result [http_download_file $api_path $blob_path $formatted_callback]
+    set temporary_path ""
+    set code [catch {
+        set temporary_path [create_temporary_path [file dirname $blob_path] .blob-]
+        set result [http_download_file $api_path $temporary_path $formatted_callback]
         lassign $result downloaded_bytes calculated_hash
-    } error]} {
+
+        if {$downloaded_bytes != $expected_size} {
+            error "Downloaded blob size mismatch: expected $expected_size, got $downloaded_bytes"
+        }
+        if {[file size $temporary_path] != $expected_size} {
+            error "Downloaded blob file size mismatch: expected $expected_size, got [file size $temporary_path]"
+        }
+        verify_blob $temporary_path $digest
+        if {$calculated_hash ne [string range $digest 7 end]} {
+            error "Downloaded stream checksum mismatch: expected [string range $digest 7 end], got $calculated_hash"
+        }
+
+        file rename -force $temporary_path $blob_path
+        set temporary_path ""
+        set blob_path
+    } error options]
+    if {$code != 0} {
+        if {$temporary_path ne ""} {
+            catch {file delete $temporary_path}
+        }
         if {$verbose} {
             puts ""
             puts "❌ Error descargando blob: $error"
         }
-        return -code error $error
+        return -options $options $error
     }
 
     if {$verbose} {
         puts ""
         puts "🔍 Verificando SHA256..."
-    }
-
-    # --- P4. Compare byte count and digest, removing a new invalid file
-    if {![regexp {^sha256:(.+)$} $digest -> expected_hash]} {
-        file delete $blob_path
-        return -code error "Formato de digest inválido: $digest"
-    }
-
-    if {$downloaded_bytes != $expected_size} {
-        file delete $blob_path
-        return -code error \
-            "Downloaded blob size mismatch: expected $expected_size, got $downloaded_bytes"
-    }
-
-    if {$calculated_hash ne $expected_hash} {
-        file delete $blob_path
-        if {$verbose} {
-            puts "❌ Checksum mismatch!"
-            puts "   Esperado: $expected_hash"
-            puts "   Obtenido: $calculated_hash"
-        }
-        return -code error "Checksum mismatch: esperado $expected_hash, obtenido $calculated_hash"
-    }
-
-    if {$verbose} {
         puts "✅ Blob descargado y verificado"
     }
 
@@ -1270,25 +1544,26 @@ proc ollama_registry::download_blob {model digest expected_size {progress_callba
 #    Two-element list of model and tag, without an added library prefix.
 #
 # Errors:
-#    Manifest failures are wrapped in a new TCL_ERROR. Invalid references, initialization failures,
-#        missing manifest keys and blob errors can propagate. Completed writes are not rolled back.
+#    Fetch, JSON, filesystem and blob failures propagate with Tcl options. Verified blobs from
+#        completed earlier layer transfers can remain as harmless shared-cache entries.
 #
 # Side effects:
-#    Initializes storage before validating the reference. Stores the manifest before fetching its
-#        blobs. Writes status output, including blank lines in quiet mode.
+#    Initializes storage before validating the reference. Publishes the manifest only after every
+#        referenced config and layer blob has been transferred, verified and closed. Writes status
+#        output, including blank lines in quiet mode.
 #
 # Dependencies:
-#    init_storage, reference helpers, fetch_manifest and download_blob.
+#    init_storage, reference helpers, fetch_manifest_data, publish_manifest and download_blob.
 #
 # Preconditions:
 #    Use a writable store and a registry with compatible manifests.
 #
 # Processing flow:
 #    P1. Initialize the store and interpret the reference.
-#    P2. Fetch and persist the manifest.
+#    P2. Fetch and decode the manifest without publishing it.
 #    P3. Download or reuse the optional config blob.
 #    P4. Download or reuse layers in manifest order.
-#    P5. Report completion and return the resolved reference.
+#    P5. Atomically publish the manifest, report completion and return the resolved reference.
 #
 # Example:
 #    ::ollama_registry::download_model owner/model:stable
@@ -1311,14 +1586,9 @@ proc ollama_registry::download_model {model_name args} {
         puts ""
     }
 
-    # --- P2. Fetch and persist the manifest
+    # --- P2. Fetch and decode the manifest without publishing it
     set start_time [clock milliseconds]
-
-    if {[catch {
-        set manifest [fetch_manifest $model $tag]
-    } error]} {
-        return -code error "Error obteniendo manifest: $error"
-    }
+    lassign [fetch_manifest_data $model $tag] manifest manifest_json
 
     puts ""
 
@@ -1358,7 +1628,13 @@ proc ollama_registry::download_model {model_name args} {
         }
     }
 
-    # --- P5. Report completion and return the resolved reference
+    # --- P5. Atomically publish the manifest, report completion and return the resolved reference
+    set manifest_path [publish_manifest $model $tag $manifest_json]
+
+    if {$verbose} {
+        puts "✅ Manifest guardado: $manifest_path"
+    }
+
     set elapsed [expr {([clock milliseconds] - $start_time) / 1000.0}]
 
     if {$verbose} {

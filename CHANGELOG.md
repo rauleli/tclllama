@@ -114,6 +114,10 @@ that the consolidated public release has been published.
 - Existing local model blobs are now checked against their manifest SHA-256
   before reuse; size or checksum mismatches are reported without deleting the
   existing file. Offline regression coverage exercises blob preservation.
+- Registry downloads now stage blobs privately and publish only after successful
+  close and digest verification. Model manifests are replaced after every
+  referenced blob is ready, preserving the previous model entry on a failed
+  update. Transfer retries retain Tcl error options and clean up redirect tokens.
 
 ### Documentation
 

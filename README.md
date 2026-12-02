@@ -209,7 +209,13 @@ if {[llength $local_models]} {
 integrity, and shared-blob deletion using a temporary store. Existing cached
 blobs are reused only after both size and SHA-256 match; a mismatched existing
 blob is reported and preserved for explicit user handling. The suite performs
-no network requests and never touches the configured model store.
+no network requests and never touches the configured model store. New blobs are
+written to private temporary files and published only after transfer completion,
+close and digest verification. A model manifest is published after all of its
+referenced blobs are ready, so a failed update leaves the previous model entry
+resolvable. Registry retries preserve Tcl error options and clean up each HTTP
+token and digest context. Relative HTTP redirects are resolved as URLs,
+preserving path separators and queries according to the reference form.
 
 ## Performance and resource notes
 
