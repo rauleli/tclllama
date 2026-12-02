@@ -7,7 +7,8 @@
 # Description:
 # ------------------------------------------------------------------------
 #    Check that a hard child-process exit leaves a durable checkpoint and that a new Tcl process
-#    can resume. The intermediate search is checked only for a Tcl error code.
+#    can resume. The intermediate search must report the exact incomplete-corpus error before
+#    similarity ranking is attempted.
 #
 # ------------------------------------------------------------------------
 # Public API:
@@ -54,8 +55,8 @@
 # ------------------------------------------------------------------------
 #    The child generates 70 synthetic input pairs and deterministic f32le vectors. Use only
 #    disposable databases. A forced child exit intentionally bypasses its explicit store close.
-#    The check child does not install the SQLite similarity function. The MySQL setup does
-#    not install its UDF. The case can accept an error due to unavailable similarity support.
+#    The check child does not install the SQLite similarity function or MySQL UDF. Its target
+#    corpus is incomplete, so the store status guard must reject it before ranking.
 # ========================================================================
 
 package require Tcl 8.6
@@ -130,20 +131,18 @@ puts $f \
     {set records {}; for {set i 0} {$i < 70} {incr i} {lappend records [list "record$i" "text$i"]}}
 puts $f {if {$phase eq "check"} {
     set vector [binary format r* [concat {1} [lrepeat 383 0]]]
-    set blocked [catch {::rag::${backend}::search c $vector 2}]
+    set blocked [catch {::rag::${backend}::search c $vector 2} message]
     set checkpoint [::rag::${backend}::begin c [list rag-ingest-v1 model prefix {} dimension 384] 384 70]
-    puts "$blocked,$checkpoint"
+    puts [list $blocked $message $checkpoint]
 } else {
     puts [::rag::ingest::run $backend c model 384 $records mock {} 1]
 }}
 puts $f {::rag::${backend}::close}
 close $f
 
-# ingest-process-1 checks abnormal exit with child status 86, then a search catch code
-# of 1 and an existing checkpoint of 64. The check child discards the search result, error
-# message and options, so the case cannot distinguish an incomplete corpus from an
-# unavailable similarity function or another search error. After re-opening the store in a
-# third process, it looks for an exact line of 70 in the combined output of successful exec.
+# ingest-process-1 checks abnormal exit with child status 86, the exact incomplete-corpus
+# diagnostic and checkpoint 64. After reopening the store in a third process, it looks for an
+# exact line of 70 in the combined output of successful exec.
 ::tcltest::test ingest-process-1 {hard exit blocks query and resumes} -body {
     set rc \
         [catch {exec [info nameofexecutable] $script $lib $backend interrupt $destination} msg opts]
@@ -153,7 +152,7 @@ close $f
     set result [exec [info nameofexecutable] $script $lib $backend resume $destination 2>@1]
     set complete [expr {[regexp -line {^70$} $result] ? 70 : -1}]
     list $rc $code $blocked $complete
-} -result {1 86 1,64 70}
+} -result {1 86 {1 {corpus incomplete or missing} 64} 70}
 file delete -force $temp
 set failed $::tcltest::numTests(Failed)
 ::tcltest::cleanupTests

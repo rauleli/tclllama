@@ -15,7 +15,7 @@
 # ------------------------------------------------------------------------
 # Public API:
 # ------------------------------------------------------------------------
-#    Standalone Tcltest entry point. One parameterized declaration produces six cases.
+#    Standalone Tcltest entry point. Six client cases and three HTTP negative controls.
 #
 # ------------------------------------------------------------------------
 # Dependencies:
@@ -48,7 +48,8 @@
 #    P1. Resolve dependencies and arguments.
 #    P2. Build and close a complete SQLite corpus.
 #    P3. Emit the child fixture.
-#    P4. Run both clients serially with three diagnostic settings.
+#    P4. Verify the HTTP negative controls, then run both clients serially with three diagnostic
+#        settings.
 #    P5. Attempt fixture deletion in finally, then print the Tcltest summary.
 #    The suite exits with status 1 if any case failed. Setup and deletion errors propagate
 #    before the summary. A deletion error in finally can supersede a prior error.
@@ -59,11 +60,10 @@
 #    All dependencies are mandatory. The suite declares no Tcltest constraints. The real binding
 #    supplies package identity. Model and context operations use symbolic handles, and the
 #    Ollama transport uses Tcl doubles. The fixture exercises SQLite retrieval and the
-#    successful interactive path. The embedding double always returns the same vector,
-#    so retrieval success gives no assurance about the query, handle or embedding options.
-#    Stderr assertions cover two selected startup messages. Other diagnostics are unchecked.
-#    The Ollama double does not reliably reject wrong request values with http 2.9.8 because
-#    its unqualified error call resolves to the package's token error accessor.
+#    successful interactive path. The exact HTTP double is also called with wrong URL, method
+#    and evidence to verify negative controls. The embedding double always returns the same
+#    vector, so retrieval success gives no assurance about query, handle or embedding options.
+#    Stderr assertions cover two selected startup messages; other diagnostics are unchecked.
 #
 # ========================================================================
 
@@ -357,7 +357,7 @@ try {
         # Side effects:
         #    Append model to ::released.
         proc ::llama::model_free {model} {lappend ::released $model}
-        if {$mode eq "ollama"} {
+        if {[string match ollama* $mode]} {
             package require http
 
 
@@ -384,19 +384,15 @@ try {
             # Arguments:
             #    Expected request: the loopback URL at the default Ollama port and /api/chat,
             #        -method POST, and -query bytes containing the evidence after UTF-8 decoding.
-            #        The words after url form a Tcl dictionary. The -query key is always read,
-            #        and -method is read only if the URL matches. Pairs may appear in any order.
-            #        Zero or more extra pairs are accepted. Unrelated keys are ignored, and the
-            #        last value for a repeated key takes precedence.
+            #        The words after url form complete key-value pairs. Required keys are
+            #        -query and -method; additional well-formed keys are ignored.
             #
             # Returns:
             #    The symbolic token mock.
             #
             # Errors:
-            #    Malformed option dictionaries and missing keys propagate errors when read.
-            #        A URL, method or evidence mismatch invokes the unqualified error command.
-            #        With http 2.9.8 this resolves to ::http::error, which reads the error for
-            #        a token. If that call returns normally, this double still returns mock.
+            #    Malformed options, missing required keys, or a URL, method or evidence mismatch
+            #        raise a Tcl error.
             #
             # Side effects:
             #    None.
@@ -405,13 +401,38 @@ try {
             #    The Ollama generation adapter calls this synchronously before inspecting
             #    the response. The double returns immediately and schedules no work.
             proc ::http::geturl {url args} {
+                if {[llength $args] % 2 || [catch {dict size $args}]} {
+                    ::error "Ollama request did not receive the retrieved evidence"
+                }
+                if {![dict exists $args -query] || ![dict exists $args -method]} {
+                    ::error "Ollama request did not receive the retrieved evidence"
+                }
                 set body [encoding convertfrom utf-8 [dict get $args -query]]
                 if {$url ne "http://127.0.0.1:11434/api/chat" ||
                     [dict get $args -method] ne "POST" ||
                     [string first "synthetic evidence" $body] < 0} {
-                    error "Ollama request did not receive the retrieved evidence"
+                    ::error "Ollama request did not receive the retrieved evidence"
                 }
                 return mock
+            }
+
+            if {[string match ollama-negative-* $mode]} {
+                set url http://127.0.0.1:11434/api/chat
+                set method POST
+                set body {synthetic evidence}
+                switch -- $mode {
+                    ollama-negative-url {set url http://127.0.0.1:11434/api/generate}
+                    ollama-negative-method {set method GET}
+                    ollama-negative-evidence {set body {unrelated request body}}
+                    default {::error "unknown HTTP negative control"}
+                }
+                set rc [catch {::http::geturl $url -method $method -query $body} message options]
+                if {$rc != 1 || $message ne "Ollama request did not receive the retrieved evidence" ||
+                    [dict get $options -errorcode] ne "NONE"} {
+                    ::error "HTTP negative control was not rejected by the double"
+                }
+                puts "rejected [string range $mode [string length ollama-negative-] end]"
+                exit 0
             }
 
             ##########
@@ -518,6 +539,15 @@ try {
         }
     }
     close $channel
+
+    # Invoke the same child-side HTTP double with each incorrect request dimension before its
+    # positive client integration cases below.
+    foreach mismatch {url method evidence} {
+        ::tcltest::test interactive-http-negative-$mismatch-1 \
+            "HTTP double rejects wrong $mismatch" -body {
+                string trim [exec [info nameofexecutable] $child - $binding ollama-negative-$mismatch]
+            } -result "rejected $mismatch"
+    }
 
     # --- P4. Run both clients with three diagnostic settings
     # Each invocation queries the completed corpus and replaces the stderr capture.

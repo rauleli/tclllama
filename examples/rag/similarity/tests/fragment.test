@@ -44,6 +44,39 @@ proc token_count {text} {
     return [string length $text]
 }
 
+##########
+# codepoint_count
+#
+# Description:
+#    Count Unicode scalar values, treating a matched UTF-16 surrogate pair as one character.
+#
+# Syntax:
+#    codepoint_count text
+#
+# Arguments:
+#    text - Tcl string including any count prefix.
+#
+# Returns:
+#    Number of boundaries traversed by the production fragment helper.
+#
+# Errors:
+#    None expected for a valid Tcl string.
+#
+# Side effects:
+#    None.
+#
+# Execution cycle:
+#    The splitter calls this synchronously for each candidate. It owns no persistent state.
+proc codepoint_count {text} {
+    set count 0
+    for {set offset 0} {$offset < [string length $text]} {
+        set offset [::rag::fragment::next_boundary $text $offset]
+    } {
+        incr count
+    }
+    return $count
+}
+
 # Check reconstruction, each slice's start and exclusive end, and the token cap including the
 # prefix.
 ::tcltest::test fragment-budget-1 {reconstruct with prefix and token limit} -body {
@@ -66,17 +99,28 @@ proc token_count {text} {
     catch {::rag::fragment::split abc {prefix} 2 token_count}
 } -result 1
 
-# Reconstruct the input containing supplementary-character escape sequences and compare the
-# result with the original Tcl string.
-::tcltest::test fragment-unicode-1 {preserve supplementary characters} -body {
-    set text "a\U0001f642b\U0001f680c"
-    set parts [::rag::fragment::split $text {} 3 token_count]
+# Count real supplementary code points as one character each and verify that emitted offsets
+# follow complete boundaries, including on Tcl builds that represent them as surrogate pairs.
+::tcltest::test fragment-unicode-1 {preserve supplementary character boundaries} -body {
+    set text [encoding convertfrom utf-8 [binary format H* {61f09f998262f09f9a8063}]]
+    set parts [::rag::fragment::split $text {} 1 codepoint_count]
     set rebuilt ""
+    set characters {}
+    set valid 1
+    set expected_start 0
     foreach part $parts {
-        append rebuilt [lindex $part 2]
+        lassign $part start end piece count
+        append rebuilt $piece
+        lappend characters $piece
+        if {$start != $expected_start ||
+            $end != [::rag::fragment::next_boundary $text $start] ||
+            $piece ne [string range $text $start [expr {$end-1}]] || $count != 1} {
+            set valid 0
+        }
+        set expected_start $end
     }
-    expr {$rebuilt eq $text}
-} -result 1
+    list [expr {$rebuilt eq $text}] $valid $characters [llength $parts]
+} -result {1 1 {a 🙂 b 🚀 c} 5}
 set failed $::tcltest::numTests(Failed)
 ::tcltest::cleanupTests
 if {$failed} {

@@ -18,7 +18,7 @@
 # Dependencies:
 # ------------------------------------------------------------------------
 #    Tcl 8.6, Tcltest, sqlite3, sha256, the SQLite store library and a Tcl interpreter available
-#    for subprocesses.
+#    for subprocesses. Both children load the supplied SQLite similarity extension.
 #
 # ------------------------------------------------------------------------
 # Files:
@@ -30,16 +30,17 @@
 # Usage:
 # ------------------------------------------------------------------------
 #    tclsh sqlite_process.test sqlite_extension
-#    The suite requires a positional path for its existing CLI. It normalizes the argument;
-#    neither child loads the extension because neither ranks vectors. Tcltest reports counts and
+#    The required argument is the path to the SQLite similarity extension. Each child loads it,
+#    and the resumed child positively ranks the completed corpus. Tcltest reports counts and
 #    exits 1 on failed assertions.
 #
 # ------------------------------------------------------------------------
 # Lifecycle:
 # ------------------------------------------------------------------------
 #    Write and close the child script. Run write and read phases synchronously in separate
-#    interpreters, each of which closes its SQLite connection on success. Remove the temporary
-#    directory and call cleanupTests.
+#    interpreters, each of which loads the extension and closes its SQLite connection on
+#    success. The resumed child verifies the completed corpus through search. Remove the
+#    temporary directory and call cleanupTests.
 #
 # ------------------------------------------------------------------------
 # Restrictions:
@@ -64,31 +65,39 @@ set script [file join $dir child.tcl]
 # Write the child fixture as literal Tcl. The write phase commits row zero and the read phase
 # verifies its bytes and completes row one.
 set f [open $script w]
-puts $f {lassign $argv library path phase}
+puts $f {lassign $argv library path phase extension}
 puts $f {source $library}
 puts $f {set vector [binary format r* [concat {1} [lrepeat 383 0]]]}
 puts $f {if {$phase eq "write"} {
     ::rag::sqlite::open $path 1
+    ::rag::sqlite::db enable_load_extension 1
+    try {::rag::sqlite::db eval {SELECT load_extension($extension,'sqlite3_similarity_init')}} finally {::rag::sqlite::db enable_load_extension 0}
     ::rag::sqlite::begin c model 384 2
     ::rag::sqlite::append c [list [list 0 first $vector]]
     ::rag::sqlite::close
 } else {
     ::rag::sqlite::open $path 0
+    ::rag::sqlite::db enable_load_extension 1
+    try {::rag::sqlite::db eval {SELECT load_extension($extension,'sqlite3_similarity_init')}} finally {::rag::sqlite::db enable_load_extension 0}
     set checkpoint [::rag::sqlite::begin c model 384 2]
     ::rag::sqlite::verify c 0 first
     ::rag::sqlite::append c [list [list 1 second $vector]]
     ::rag::sqlite::finish c
+    set hits [::rag::sqlite::search c $vector 2]
+    if {[llength $hits] != 2 || [lindex [lindex $hits 0] 0] != 0} {
+        error "completed corpus ranking mismatch"
+    }
     ::rag::sqlite::close
-    puts $checkpoint
+    puts [list $checkpoint [llength $hits] [lindex [lindex $hits 0] 0]]
 }}
 close $f
 
 # Persist row zero in the first process, then verify and complete in a new interpreter and
 # assert the resumed checkpoint was one.
 ::tcltest::test sqlite-process-1 {resume in a new interpreter} -body {
-    exec [info nameofexecutable] $script $library $path write
-    string trim [exec [info nameofexecutable] $script $library $path read]
-} -result 1
+    exec [info nameofexecutable] $script $library $path write $extension
+    string trim [exec [info nameofexecutable] $script $library $path read $extension]
+} -result {1 2 0}
 file delete -force $dir
 set failed $::tcltest::numTests(Failed)
 ::tcltest::cleanupTests

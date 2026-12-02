@@ -6,7 +6,8 @@
 # ------------------------------------------------------------------------
 # Description:
 # ------------------------------------------------------------------------
-#    Exercise failed embedding, recovery and immutable prefix checks in the SQLite store.
+#    Exercise failed embedding recovery, corpus and UDF error attribution, and immutable prefix
+#    checks in SQLite. An optional isolated MySQL target exercises successful ingestion there.
 #
 # ------------------------------------------------------------------------
 # Public API:
@@ -17,44 +18,53 @@
 # Dependencies:
 # ------------------------------------------------------------------------
 #    Tcl 8.6, Tcltest, sqlite3, sha256, the store and ingestion libraries and a compiled SQLite
-#    similarity extension.
+#    similarity extension. The optional MySQL run also requires tdbc::mysql and an isolated
+#    socket-only MySQL database with cosine_similarity_v2 installed.
 #
 # ------------------------------------------------------------------------
 # Files:
 # ------------------------------------------------------------------------
 #    Creates a fresh temporary directory and a version-1 SQLite store. Loads a caller-supplied
-#    shared library.
+#    shared library. The optional MySQL destination must be a dedicated empty test database;
+#    the suite creates and removes its two RAG tables.
 #
 # ------------------------------------------------------------------------
 # Usage:
 # ------------------------------------------------------------------------
-#    tclsh ingest.test sqlite_extension
-#    The required argument is the path to the SQLite similarity extension. Tcltest reports
-#    counts and exits 1 if a case fails.
+#    tclsh ingest.test sqlite_extension ?mysql_socket mysql_database mysql_user?
+#    The required argument is the SQLite similarity extension path. When all three optional
+#    MySQL arguments are supplied, the suite verifies socket-only mode and ingests synthetic
+#    records through the configured UDF. Tcltest reports counts and exits 1 if a case fails.
 #
 # ------------------------------------------------------------------------
 # Lifecycle:
 # ------------------------------------------------------------------------
 #    Open the temporary database and register the similarity function. Run synthetic batch
-#    embedding cases in sequence. Close the store, delete the fixtures and call cleanupTests.
+#    embedding cases, including a complete-corpus query with the UDF intentionally absent. When
+#    configured, create and remove the MySQL test schema. Close stores, delete fixtures and call
+#    cleanupTests.
 #
 # ------------------------------------------------------------------------
 # Restrictions:
 # ------------------------------------------------------------------------
-#    Use a fresh interpreter and trusted extension binary. Cases share an open store and
-#    embedding state. No model or private data is required.
+#    Use a fresh interpreter and trusted extension binary. SQLite cases share synthetic
+#    embedding state. MySQL must be isolated and disposable; no model or private corpus is used.
 # ========================================================================
 
 package require Tcl 8.6
 package require tcltest
-if {[llength $argv] != 1} {
-    error "extension path required"
+if {[llength $argv] ni {1 4}} {
+    error "usage: tclsh ingest.test sqlite_extension ?mysql_socket mysql_database mysql_user?"
 }
 set extension [file normalize [lindex $argv 0]]
+set mysql_destination [lrange $argv 1 end]
 set argv {}
 set lib [file join [file dirname [info script]] .. .. lib]
 source [file join $lib sqlite_store.tcl]
 source [file join $lib ingest.tcl]
+if {[llength $mysql_destination]} {
+    source [file join $lib mysql_store.tcl]
+}
 
 
 ##########
@@ -121,26 +131,87 @@ file mkdir $dir
 ::rag::sqlite::db enable_load_extension 0
 set records {{record0 first} {record1 second} {record2 third}}
 
-# Inject failure in the second call and check that an incomplete corpus rejects ranking.
+# Inject failure in the second call and require the incomplete-corpus diagnostic while the
+# SQLite similarity UDF is registered. This distinguishes a corpus guard from a missing UDF.
 ::tcltest::test ingest-resume-1 {failure leaves checkpoint and blocks queries} -body {
     set ::llama::fail 1
     set failed [catch {::rag::ingest::run sqlite one model 384 $records mock {passage: } 2}]
     set blob [binary format r* [concat {1} [lrepeat 383 0]]]
-    list $failed [catch {::rag::sqlite::search one $blob 1}]
-} -result {1 1}
+    set blocked [catch {::rag::sqlite::search one $blob 1} message]
+    list $failed $blocked $message
+} -result {1 1 {corpus incomplete or missing}}
 
 # Disable the fault, rerun the same corpus to completion and assert that the final text observed
 # by the double carries the document prefix.
 ::tcltest::test ingest-resume-2 {recovery and prefix} -body {
     set ::llama::fail 0
     set total [::rag::ingest::run sqlite one model 384 $records mock {passage: } 2]
-    list $total $::llama::texts_seen
-} -result {3 {{passage: third}}}
+    set blob [binary format r* [concat {1} [lrepeat 383 0]]]
+    set hits [::rag::sqlite::search one $blob 3]
+    set lines {}
+    foreach hit $hits {lappend lines [lindex $hit 1]}
+    list $total $::llama::texts_seen $lines
+} -result {3 {{passage: third}} {record0 record1 record2}}
+
+# A complete corpus without the extension must report SQLite's missing-function error, distinct
+# from the incomplete-corpus guard above. Reopen with the extension afterward for normal cleanup.
+::rag::sqlite::close
+set sqlite_database [file join $dir data.sqlite]
+::rag::sqlite::open $sqlite_database 0
+::tcltest::test ingest-missing-udf-1 {complete corpus reports missing similarity UDF} -body {
+    set blob [binary format r* [concat {1} [lrepeat 383 0]]]
+    set rc [catch {::rag::sqlite::search one $blob 1} message]
+    list $rc $message
+} -result {1 {no such function: cosine_similarity_v2}}
+::rag::sqlite::close
+::rag::sqlite::open $sqlite_database 0
+::rag::sqlite::db enable_load_extension 1
+::rag::sqlite::db eval {SELECT load_extension($extension,'sqlite3_similarity_init')}
+::rag::sqlite::db enable_load_extension 0
 
 # Change the document prefix for the completed corpus and require a configuration error.
 ::tcltest::test ingest-conflict-1 {prefix changes are rejected} -body {
     catch {::rag::ingest::run sqlite one model 384 $records mock {other: } 2}
 } -result 1
+
+# When supplied, exercise the same ingestion driver against a disposable socket-only MySQL
+# database with the cosine UDF installed. The destination must be empty because init creates
+# the suite-owned schema; the fixture removes that schema before returning.
+if {[llength $mysql_destination]} {
+    lassign $mysql_destination socket database user
+    ::rag::mysql::open $socket $database $user
+    set networking [::rag::mysql::run {SHOW VARIABLES LIKE 'skip_networking'} {}]
+    set server_socket [::rag::mysql::run {SHOW VARIABLES LIKE 'socket'} {}]
+    if {[lindex $networking 0 1] ne "ON" ||
+        [file normalize [lindex $server_socket 0 1]] ne [file normalize $socket]} {
+        error "isolated socket-only server required"
+    }
+    set mysql_initialized 0
+    try {
+        ::rag::mysql::init
+        set mysql_initialized 1
+        ::tcltest::test ingest-mysql-positive-1 {ingest and rank synthetic records on isolated MySQL} -body {
+            set ::llama::fail 0
+            set id "ingest-[pid]"
+            set total [::rag::ingest::run mysql $id model 384 $records mock {passage: } 2]
+            set blob [binary format r* [concat {1} [lrepeat 383 0]]]
+            set hits [::rag::mysql::search $id $blob 3]
+            set sequences {}
+            set lines {}
+            foreach hit $hits {
+                lappend sequences [lindex $hit 0]
+                lappend lines [lindex $hit 1]
+            }
+            list $total $sequences $lines
+        } -result {3 {0 1 2} {record0 record1 record2}}
+    } finally {
+        if {$mysql_initialized} {
+            ::rag::mysql::run {DROP TABLE rag_fragments} {}
+            ::rag::mysql::run {DROP TABLE rag_corpora} {}
+        }
+        ::rag::mysql::close
+    }
+}
 ::rag::sqlite::close
 file delete -force $dir
 set failed $::tcltest::numTests(Failed)
