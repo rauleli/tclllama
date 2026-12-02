@@ -292,6 +292,19 @@ foreach scenario [dict get $options -scenarios] {
                 [list {*}$command]]} {set success 0}
         }
         regression {
+            # Run SHA-256 once before any GGUF discovery or model-suite dispatch.
+            set sha256Module [file join $packageDir sha256[info sharedlibextension]]
+            set sha256Driver [file join $packageDir sha256-faults]
+            if {![file isfile $sha256Module] || ![file executable $sha256Driver]} {
+                ::labRun::record regression sha256_load fail \
+                    {reason=artifact_missing expected=sha256 shared module and sha256-faults; use scenario build}
+                set success 0
+            } elseif {![::labRun::testSuite [file join $repo tests sha256_load.test] \
+                $packageDir [dict get $options -tclsh] {} {} {} 0 $logDir regression \
+                {} $suiteTimeout [list $sha256Driver] 18]} {
+                set success 0
+            }
+
             # Run the model regression and embedding suites.
             if {![file isfile [file join $packageDir tclllama.so]]} {
                 ::labRun::record regression package unsupported {build directory has no tclllama.so; use scenario build}
@@ -310,7 +323,7 @@ foreach scenario [dict get $options -scenarios] {
                     }
                     foreach testPath [lsort [glob -nocomplain [file join $repo tests *.test]]] {
                         if {[file tail $testPath] in {
-                            failure_injection.test native_boundary.test input_validation.test
+                            failure_injection.test native_boundary.test input_validation.test sha256_load.test
                         }} {
                             continue
                         }

@@ -159,6 +159,51 @@ Pass an optional sixth argument to select the context thread count:
 tclsh tests/embeddings_benchmark.tcl build/local /path/to/model.gguf minilm 7 {} 4
 ```
 
+## Standalone SHA-256 extension
+
+The native `sha256` 2.0 package uses Tcl 8.6 and OpenSSL EVP to accelerate
+checksums of downloaded GGUF files. Build and test it without llama.cpp or a model:
+
+```sh
+make -f Makefile.local test-sha256
+```
+
+For a system Tcl installation, set `TCL_INCLUDE` to its headers and
+`TCL_LIB_DIR` to its library directory. The directed tests use a threaded Tcl
+with Tcltest, Tcllib SHA-256 1.x and Tcl TLS.
+
+The local build puts `sha256.so` and the test driver `sha256-faults` in
+`build/local`. Load the module explicitly with `load /path/to/sha256.so Sha256`.
+After an ordinary local build or TEA install, add the containing package
+directory to `auto_path` or `TCLLIBPATH` and run:
+
+```tcl
+package require -exact sha256 2.0
+::sha256::data abc
+```
+
+TEA installs the autonomous Stubs provider with the package index. The binding
+can load independently. Migrate historical `load /path/to/libtclllama0.1.0.so Sha256`
+calls to `load /path/to/sha256.so Sha256` or use the exact package request above.
+The `::sha256file` command remains available after either supported load.
+Use a fresh process when switching versions or builds. A configured
+`make test-sha256` builds the provider without engine artifacts.
+
+Ollama honors a usable provider already active in the interpreter. Otherwise
+it tries the sibling module, the native index and Tcllib SHA-256 1.x in that
+order. Consumers of `::sha2` must require `sha256 1` explicitly, since Tcl can
+select the higher version from the native index.
+
+Handles have the form `sha256ctx_<id>` and belong to their creating interpreter.
+Load a single native provider image per process and use the same module path
+in each interpreter. Handles are local to their creating interpreter and
+are not transferable. Finalization and failed EVP updates consume their
+handle. Cleanup and interpreter deletion release their own remaining contexts.
+
+The ordinary lab regression runs the SHA-256 suite once before processing
+model cases and requires all 18 directed cases. It reports a missing native
+module or test driver as an artifact failure.
+
 ## Reusable host/lab runner
 
 `scripts/lab/inspect.tcl` reports OS, CPU flags (including individual

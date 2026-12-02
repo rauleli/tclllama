@@ -18,7 +18,7 @@
 # ------------------------------------------------------------------------
 # Dependencies:
 # ------------------------------------------------------------------------
-#    Tcl 8.6, sqlite3 and sha256. Search requires a loaded cosine_similarity_v2 function on the
+#    Tcl 8.6, sqlite3 and Tcllib sha256 1.x. Search requires a loaded cosine_similarity_v2 function on the
 #    current connection.
 #
 # ------------------------------------------------------------------------
@@ -60,7 +60,7 @@
 
 package require Tcl 8.6
 package require sqlite3
-package require sha256
+package require sha256 1
 
 
 ##########

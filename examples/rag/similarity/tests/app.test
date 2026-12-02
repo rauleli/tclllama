@@ -16,7 +16,7 @@
 # ------------------------------------------------------------------------
 # Dependencies:
 # ------------------------------------------------------------------------
-#    Tcl 8.6, Tcltest, sqlite3, sha256 and the SQLite store and application libraries.
+#    Tcl 8.6, Tcltest, sqlite3, Tcllib sha256 1.x and the SQLite store and application libraries.
 #
 # ------------------------------------------------------------------------
 # Files:
@@ -46,7 +46,7 @@
 
 package require Tcl 8.6
 package require tcltest
-package require sha256
+package require sha256 1
 set lib [file join [file dirname [info script]] .. .. lib]
 source [file join $lib sqlite_store.tcl]
 source [file join $lib app.tcl]

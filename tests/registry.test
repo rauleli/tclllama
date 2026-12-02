@@ -33,7 +33,8 @@
 # ------------------------------------------------------------------------
 #    Sets the registry store to the fixture directory and sets verbose to zero. Clears argv and
 #    argc before loading Tcltest, including any lab runner argument. The optional
-#    TCLLLAMA_TEST_SHA256_PROVIDER path selects an existing native module for a digest balance case.
+#    TCLLLAMA_TEST_SHA256_PROVIDER selects a native module for the suite. The default is Tcllib.
+#    A child interpreter provides Tcllib reference digests in both profiles.
 #
 # ------------------------------------------------------------------------
 # Usage:
@@ -66,7 +67,28 @@ set argv {}
 set argc 0
 package require tcltest 2
 namespace import ::tcltest::test
+set nativeProvider [info exists ::env(TCLLLAMA_TEST_SHA256_PROVIDER)]
+if {$nativeProvider} {
+    load $::env(TCLLLAMA_TEST_SHA256_PROVIDER) Sha256
+} else {
+    package require sha256 1
+}
 source [file join $repoRoot library ollama_registry.tcl]
+set registryOracle [interp create]
+$registryOracle eval {package require sha256 1}
+
+##########
+# ::registryTestHash
+#
+# Description: Independently calculate a reference digest for the offline fixture.
+# Syntax: ::registryTestHash bytes
+# Arguments: bytes - Tcl byte array containing the fixture payload.
+# Returns: Lowercase hexadecimal SHA-256 from Tcllib.
+# Errors: Propagates Tcl errors from the Tcllib reference command.
+# Side effects: Calls the fixture's isolated SHA-256 1.x interpreter.
+proc registryTestHash {bytes} {
+    return [$::registryOracle eval [list ::sha2::sha256 $bytes]]
+}
 
 
 # --- Isolate the model store
@@ -126,7 +148,7 @@ proc registryTestWriteManifest {model tag digest size} {
 # correctBytes and correctHash describe the original payload. blobName and
 # blobPath retain that digest-based location even after the corruption case.
 set correctBytes right
-set correctHash [::sha2::sha256 $correctBytes]
+set correctHash [registryTestHash $correctBytes]
 set blobName "sha256-$correctHash"
 set blobPath [file join $store blobs $blobName]
 set channel [open $blobPath w]
@@ -161,7 +183,7 @@ test registry-1.3 {same-size corrupt cached blob is rejected and preserved} -bod
     } message]
     list $code [file exists $blobPath] [string match {*checksum*} [string tolower $message]] \
         [::ollama_registry::sha256_file $blobPath]
-} -result [list 1 1 1 [::sha2::sha256 wrong]]
+} -result [list 1 1 1 [registryTestHash wrong]]
 
 # Add a second reference to the same blob and assert that deleting fixture:latest preserves it.
 test registry-1.4 {deleting one manifest preserves a blob referenced by another manifest} -body {
@@ -172,7 +194,7 @@ test registry-1.4 {deleting one manifest preserves a blob referenced by another 
 
 # Create a dangling reference and assert that it and an absent manifest both fail lookup.
 test registry-1.5 {missing manifest and missing model blob report errors} -body {
-    registryTestWriteManifest empty latest [::sha2::sha256 absent] 6
+    registryTestWriteManifest empty latest [registryTestHash absent] 6
     list [catch {::ollama_registry::get_model_path missing:latest}] \
         [catch {::ollama_registry::get_model_path empty:latest}]
 } -result {1 1}
@@ -248,7 +270,7 @@ test registry-2.4 {manifest requests preserve owner namespace} -body {
 # file.
 test registry-2.5 {new blob with wrong declared size is removed} -body {
     set bytes fresh
-    set digest [::sha2::sha256 $bytes]
+    set digest [registryTestHash $bytes]
     rename ::ollama_registry::http_download_file ::ollama_registry::http_download_original
     ##########
     # ::ollama_registry::http_download_file
@@ -275,7 +297,7 @@ test registry-2.5 {new blob with wrong declared size is removed} -body {
     #        network I/O and calls no progress prefix.
     #
     # Dependencies:
-    #    Tcllib ::sha2::sha256 and a writable fixture path.
+    #    Tcllib registryTestHash and a writable fixture path.
     #
     # Execution cycle:
     #    The case installs the replacement before invoking the registry operation, which calls it
@@ -284,7 +306,7 @@ test registry-2.5 {new blob with wrong declared size is removed} -body {
         set f [open $destination wb]
         puts -nonewline $f fresh
         close $f
-        return [list 5 [::sha2::sha256 fresh]]
+        return [list 5 [registryTestHash fresh]]
     }
     try {
         set status [catch {::ollama_registry::download_blob owner/model "sha256:$digest" 6} message]
@@ -302,7 +324,7 @@ test registry-3.1 {failed transfer preserves the prior publication and error opt
     registryTestWriteManifest preserve latest $correctHash [string length $correctBytes]
     set oldPath [::ollama_registry::get_model_path preserve:latest]
     set newBytes fresh
-    set newHash [::sha2::sha256 $newBytes]
+    set newHash [registryTestHash $newBytes]
     set ::registryTestManifestBody [format \
         {{"schemaVersion":2,"layers":[{"digest":"sha256:%s","size":%d,"mediaType":"application/vnd.ollama.image.model"}]}} \
         $newHash [string length $newBytes]]
@@ -383,7 +405,7 @@ test registry-3.1 {failed transfer preserves the prior publication and error opt
 # after the temporary file has been closed and checked.
 test registry-3.2 {verified closed blob and manifest are atomically published} -body {
     set payload {verified bytes}
-    set digest [::sha2::sha256 $payload]
+    set digest [registryTestHash $payload]
     set ::registryTestPayload $payload
     set ::registryTestManifestBody [format \
         {{"schemaVersion":2,"layers":[{"digest":"sha256:%s","size":%d,"mediaType":"application/vnd.ollama.image.model"}]}} \
@@ -440,7 +462,7 @@ test registry-3.2 {verified closed blob and manifest are atomically published} -
         set channel [open $destination wb]
         puts -nonewline $channel $::registryTestPayload
         close $channel
-        return [list [string length $::registryTestPayload] [::sha2::sha256 $::registryTestPayload]]
+        return [list [string length $::registryTestPayload] [registryTestHash $::registryTestPayload]]
     }
     try {
         set model [::ollama_registry::download_model complete:latest]
@@ -663,7 +685,7 @@ test registry-3.4 {redirect attempts resolve and clean every HTTP token and outp
         ::ollama_registry::cleanup_download_state $failedState
         set ::registryTestFailClose 0
         list $::registryTestRequestUrls $::registryTestCleanedTokens $fd \
-            [file size $outputPath] [expr {$hash eq [::sha2::sha256 {}]}] \
+            [file size $outputPath] [expr {$hash eq [registryTestHash {}]}] \
             $failed [dict get $options -errorcode] \
             [string match {*output close failure*} $message] $failedFd \
             [dict size $::ollama_registry::download_states]
@@ -735,7 +757,7 @@ test registry-3.5 {download retries retire state and preserve the final Tcl erro
         if {$::registryTestAttemptCount == 1} {
             return -code error -errorcode {OFFLINE RETRY ONCE} "transient transfer failure"
         }
-        return [list 0 [::sha2::sha256 {}]]
+        return [list 0 [registryTestHash {}]]
     }
     set target [file join $store blobs retry-output]
     try {
@@ -761,7 +783,7 @@ test registry-3.5 {download retries retire state and preserve the final Tcl erro
         set ::ollama_registry::retry_delay $oldDelay
         file delete -force $target
     }
-} -result [list [list 0 [::sha2::sha256 {}]] 2 0 1 {OFFLINE FINAL FAILURE} \
+} -result [list [list 0 [registryTestHash {}]] 2 0 1 {OFFLINE FINAL FAILURE} \
     0 {early transfer return} 0 0]
 
 # Simulate a writer-only Tcllib package to prove that it is not accepted as a JSON parser.
@@ -820,14 +842,11 @@ test registry-4.1 {relative redirects preserve URL path and query boundaries} -b
     set results
 } -result {https://unit.invalid/a/b/next https://unit.invalid/a/next/ https://unit.invalid/a/b?q=1#fragment https://unit.invalid/c//d/?q=2#f}
 
-# Use the archived native provider when explicitly supplied. The default profile uses Tcllib.
-set nativeProvider [info exists ::env(TCLLLAMA_TEST_SHA256_PROVIDER)]
-if {$nativeProvider} {
-    load $::env(TCLLLAMA_TEST_SHA256_PROVIDER) Sha256
-}
+# The two profiles exercise real providers in separate Tcl processes.
 ::tcltest::testConstraint nativeDigest $nativeProvider
+::tcltest::testConstraint tcllibDigest [expr {!$nativeProvider}]
 foreach {provider fast constraint init final} {
-    tcllib 0 {} ::sha2::SHA256Init ::sha2::SHA256Final
+    tcllib 0 tcllibDigest ::sha2::SHA256Init ::sha2::SHA256Final
     native 1 nativeDigest ::sha256::init ::sha256::final
 } {
     test registry-4.2-$provider {retire each actual digest and preserve transfer errors} \
@@ -905,7 +924,8 @@ foreach {provider fast constraint init final} {
     } -result {1 {2 2} {4 4} 1 {transfer fixture} {OFFLINE ORIGINAL TRANSFER} 1 6 6 0 0}
 }
 
-test registry-4.3 {failed local verification retires its Tcllib context} -body {
+test registry-4.3 {failed local verification retires its Tcllib context} \
+    -constraints tcllibDigest -body {
     set target [file join $store blobs verify-update-fixture]
     set channel [open $target w]
     puts -nonewline $channel data
@@ -929,6 +949,7 @@ test registry-4.3 {failed local verification retires its Tcllib context} -body {
 # --- Retire the fixture and report the result
 # Capture the failure count before cleanupTests resets the Tcltest counters.
 file delete -force $store
+interp delete $registryOracle
 set failed $::tcltest::numTests(Failed)
 ::tcltest::cleanupTests
 exit [expr {$failed > 0}]

@@ -205,6 +205,11 @@ if {[llength $local_models]} {
 }
 ```
 
+The registry recognizes a native `sha256` 2.0 provider already loaded in the
+interpreter. It can also discover a sibling module or use the package index,
+and falls back to Tcllib 1.x when appropriate.
+See [Building and testing SHA-256](BUILDING.md#standalone-sha-256-extension).
+
 `tests/registry.test` covers offline manifest resolution, existing blob
 integrity, and shared-blob deletion using a temporary store. Existing cached
 blobs are reused only after both size and SHA-256 match; a mismatched existing
@@ -398,7 +403,7 @@ tclllama/
 │   ├── sampling_guard.h     # Candidate validation helpers
 │   ├── schema_adapter.cpp   # llama.cpp JSON Schema bridge
 │   ├── stream_buffer.h      # UTF-8 and streaming buffer
-│   └── sha256.c             # Existing TEA source; not used by local recipe
+│   └── sha256.c             # Standalone Tcl SHA-256 extension backed by OpenSSL EVP
 ├── library/
 │   └── ollama_registry.tcl  # Optional model registry utility
 ├── scripts/

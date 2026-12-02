@@ -18,7 +18,7 @@
 # ------------------------------------------------------------------------
 # Dependencies:
 # ------------------------------------------------------------------------
-#    Tcl 8.6, tdbc::mysql, sha256 and MySQL with InnoDB and cosine_similarity_v2 for ranking.
+#    Tcl 8.6, tdbc::mysql, Tcllib sha256 1.x and MySQL with InnoDB and cosine_similarity_v2 for ranking.
 #
 # ------------------------------------------------------------------------
 # Files:
@@ -59,7 +59,7 @@
 
 package require Tcl 8.6
 package require tdbc::mysql
-package require sha256
+package require sha256 1
 
 
 ##########

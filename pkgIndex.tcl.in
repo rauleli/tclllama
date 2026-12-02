@@ -1,3 +1,15 @@
-# Tcl package index template for the tclllama TEA installation.
+# ========================================================================
+# pkgIndex.tcl.in
+# Project: Tcl-Llama
+# Module: Installed and development Tcl package index
+# Description: Register deferred native loaders for the current package directory.
+# Public API: tclllama and sha256 (2.0).
+# Dependencies: Tcl 8.6 and the two loadable libraries beside the index.
+# Files: The registered scripts load the binding and native SHA-256 module.
+# Lifecycle: Tcl reads the index during package discovery and loads on demand.
+# Restrictions: This template is expanded by configure or Makefile.local.
+# ========================================================================
 package ifneeded @PACKAGE_NAME@ @PACKAGE_VERSION@ \
     [list load [file join $dir @PKG_LIB_FILE@] Tclllama]
+package ifneeded sha256 2.0 \
+    [list load [file join $dir sha256[info sharedlibextension]] Sha256]

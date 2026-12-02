@@ -18,7 +18,7 @@
 # ------------------------------------------------------------------------
 # Dependencies:
 # ------------------------------------------------------------------------
-#    Tcl 8.6, tclllama 0.1.0, sha256, rl_json 0.15.7, json::write and the selected SQL driver
+#    Tcl 8.6, tclllama 0.1.0, Tcllib sha256 1.x, rl_json 0.15.7, json::write and the selected SQL driver
 #    (sqlite3 or tdbc::mysql). Uses the binding, fragmentation, extraction and ingestion
 #    libraries.
 #
@@ -86,7 +86,7 @@
 # --- P1. Load dependencies and select the backend and action
 package require Tcl 8.6
 package require tclllama 0.1.0
-package require sha256
+package require sha256 1
 package require rl_json 0.15.7
 set here [file dirname [file normalize [info script]]]
 if {[llength $argv] != 10} {

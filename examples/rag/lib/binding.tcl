@@ -4,7 +4,7 @@
 # Module: RAG binding identity
 # Description: Identify and hash the loaded tclllama module before using a persisted corpus.
 # Public API: ::rag::binding::verify.
-# Dependencies: Tcl 8.6 and sha256. Verification requires a loaded tclllama shared module.
+# Dependencies: Tcl 8.6 and Tcllib sha256 1.x. Verification requires a loaded tclllama shared module.
 # Files: Reads the on-disk module identified by info loaded.
 # Usage: Source the library and call verify with the embedding or ingestion configuration
 #    dictionary.
@@ -14,7 +14,7 @@
 # ========================================================================
 
 package require Tcl 8.6
-package require sha256
+package require sha256 1
 
 
 ##########
@@ -24,7 +24,7 @@ package require sha256
 ## Public API: verify, called by qualified name.
 ## Internal groups: None.
 ## State: None.
-## Dependencies: Tcl loader and file commands plus sha256.
+## Dependencies: Tcl loader and file commands plus Tcllib sha256 1.x.
 ## Lifecycle: The caller loads and owns the module. The verifier reads it by path.
 ## Restrictions: The digest describes the on-disk file at verification time.
 namespace eval ::rag::binding {}

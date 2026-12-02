@@ -20,7 +20,7 @@
 # ------------------------------------------------------------------------
 # Dependencies:
 # ------------------------------------------------------------------------
-#    Tcl 8.6, http and tls. SHA-256 uses a loadable sibling sha256.so or Tcllib sha256. Manifest
+#    Tcl 8.6, http and tls. SHA-256 uses the native 2.0 package or Tcllib 1.x. Manifest
 #    operations require ::json::json2dict from Tcllib json. The utility is loaded independently
 #    of the native inference binding.
 #
@@ -28,7 +28,8 @@
 # Files:
 # ------------------------------------------------------------------------
 #    The store contains manifests/owner/name/tag, shared blobs/sha256-<hex>, and a generated
-#    README.md. Bare names use the library owner. The loader probes a sibling sha256.so.
+#    README.md. Bare names use the library owner. The native provider can load from a sibling
+#    module or its package index.
 #
 # ------------------------------------------------------------------------
 # Configuration:
@@ -69,18 +70,46 @@
 
 package require http
 
-# Probe the optional native provider before falling back to Tcllib.
-# The top-level flag feeds namespace initialization when sourced at global scope.
-set _sha256_fast 0
-if {[file exists "[file dirname [info script]]/sha256.so"]} {
-    if {[catch {load "[file dirname [info script]]/sha256.so" Sha256}]} {
-        package require sha256
-    } else {
-        set _sha256_fast 1
+# Select a usable SHA-256 command set at source time.
+# Argument: directory of this script, used to locate the sibling module.
+# Returns: 1 for native SHA-256 2.0; 0 for Tcllib SHA-256 1.x.
+# Errors: SHA256 PROVIDER if neither compatible command set is available.
+# Side effects: May load the sibling or a package into the current interpreter.
+# Processing flow:
+# P1. If no provider is active, probe the sibling and then the native index.
+# P2. Verify native 2.0 against the commands the registry actually calls.
+# P3. Require Tcllib 1.x and verify its streaming commands or report failure.
+set _sha256_fast [apply {{directory} {
+    # --- P1. Discover the native package if the interpreter has no provider
+    if {[package provide sha256] eq {}} {
+        set sibling [file join $directory sha256[info sharedlibextension]]
+        if {[file isfile $sibling]} {
+            catch {load $sibling Sha256}
+        }
+        if {[package provide sha256] eq {}} {
+            catch {package require -exact sha256 2.0}
+        }
     }
-} else {
-    package require sha256
-}
+
+    # --- P2. Honor an available native provider, including a provider preloaded from elsewhere
+    if {[package provide sha256] eq "2.0" &&
+        [namespace which -command ::sha256::init] ne {} &&
+        [namespace which -command ::sha256::update] ne {} &&
+        [namespace which -command ::sha256::final] ne {} &&
+        [namespace which -command ::sha256::file] ne {}} {
+        return 1
+    }
+
+    # --- P3. Require the Tcllib API before selecting fallback
+    if {![catch {package require sha256 1} diagnostic] &&
+        [namespace which -command ::sha2::SHA256Init] ne {} &&
+        [namespace which -command ::sha2::SHA256Update] ne {} &&
+        [namespace which -command ::sha2::SHA256Final] ne {}} {
+        return 0
+    }
+    return -code error -errorcode {SHA256 PROVIDER} \
+        "No usable SHA-256 provider (native 2.0 or Tcllib 1.x): $diagnostic"
+}} [file dirname [info script]]]
 
 # Fail at source time if TLS is unavailable, including for offline callers.
 if {[catch {package require tls}]} {

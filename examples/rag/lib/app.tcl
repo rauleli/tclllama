@@ -17,7 +17,7 @@
 # ------------------------------------------------------------------------
 # Dependencies:
 # ------------------------------------------------------------------------
-#    Tcl 8.6, sha256, tclllama, the binding, retrieve, generate and repl libraries, and the
+#    Tcl 8.6, Tcllib sha256 1.x, tclllama, the binding, retrieve, generate and repl libraries, and the
 #    selected SQL driver and similarity implementation.
 #
 # ------------------------------------------------------------------------
@@ -55,7 +55,7 @@
 # ========================================================================
 
 package require Tcl 8.6
-package require sha256
+package require sha256 1
 
 
 ##########

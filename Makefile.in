@@ -9,7 +9,10 @@ PACKAGE_NAME = @PACKAGE_NAME@
 PACKAGE_VERSION = @PACKAGE_VERSION@
 TCL_INCLUDE_SPEC = @TCL_INCLUDE_SPEC@
 TCL_STUB_LIB_SPEC = @TCL_STUB_LIB_SPEC@
+TCL_LIB_SPEC = @TCL_LIB_SPEC@
+TCL_RUNTIME_DIR = @TCL_BIN_DIR@
 TCL_SHLIB_SUFFIX = @TCL_SHLIB_SUFFIX@
+TCLSH = @TCLSH_PROG@
 LLAMA_INCLUDES = @LLAMA_INCLUDES@
 LLAMA_DIR = @LLAMA_DIR@
 LLAMA_ARCHIVES = @LLAMA_ARCHIVES@
@@ -28,10 +31,13 @@ PKG_LIB_FILE = @PKG_LIB_FILE@
 BUILD_DIR = .
 PKG_INSTALL_DIR = $(DESTDIR)$(libdir)/$(PACKAGE_NAME)$(PACKAGE_VERSION)
 SHLIB = $(PKG_LIB_FILE)
+SHA256_SHLIB = sha256$(TCL_SHLIB_SUFFIX)
+SHA256_FAULTS = $(BUILD_DIR)/sha256-faults
+SHA256_CXXFLAGS = $(CFLAGS) $(PKG_CFLAGS) -std=c++11 -pthread $(TCL_INCLUDE_SPEC)
 
 SCHEMA_NAMES = json json-schema json-schema-to-grammar unicode common trie
 SCHEMA_OBJS = $(addprefix $(BUILD_DIR)/native-,$(addsuffix .o,$(SCHEMA_NAMES)))
-OBJS = $(BUILD_DIR)/tclllama.o $(BUILD_DIR)/sha256.o \
+OBJS = $(BUILD_DIR)/tclllama.o \
 	$(SCHEMA_OBJS) $(BUILD_DIR)/schema_adapter.o
 
 COMMON_FLAGS = $(CPPFLAGS) $(CFLAGS) $(PKG_CFLAGS) \
@@ -40,9 +46,21 @@ COMMON_FLAGS = $(CPPFLAGS) $(CFLAGS) $(PKG_CFLAGS) \
 ENGINE_LIBS = -Wl,--start-group $(LLAMA_ARCHIVES) -Wl,--end-group \
 	-fopenmp -ldl -lpthread -lm -lcrypto
 
-all: $(SHLIB) pkgIndex.tcl
+all: $(SHLIB) pkgIndex.tcl sha256
 
-$(SHLIB): $(OBJS) $(LLAMA_ARCHIVES)
+sha256: $(SHA256_SHLIB)
+
+$(SHA256_SHLIB): $(BUILD_DIR)/sha256.o
+	$(CXX) -shared -pthread $(LDFLAGS) -o "$@" "$<" $(TCL_STUB_LIB_SPEC) -lcrypto
+
+test-sha256: sha256 $(SHA256_FAULTS)
+	$(TCLSH) "$(srcdir)/tests/sha256_load.test" "$(SHA256_SHLIB)" "$(SHA256_FAULTS)"
+
+$(SHA256_FAULTS): $(srcdir)/tests/sha256_faults.cpp $(srcdir)/generic/sha256.c
+	$(CXX) $(CPPFLAGS) $(SHA256_CXXFLAGS) $(LDFLAGS) "$<" $(TCL_LIB_SPEC) \
+		-Wl,-rpath,"$(TCL_RUNTIME_DIR)" -lcrypto -o "$@"
+
+$(SHLIB): $(OBJS) $(LLAMA_ARCHIVES) Makefile
 	$(CXX) -shared $(LDFLAGS) -Wl,--gc-sections -o $@ $(OBJS) \
 		$(TCL_STUB_LIB_SPEC) $(LIBS) $(ENGINE_LIBS)
 
@@ -52,7 +70,8 @@ $(BUILD_DIR)/tclllama.o: $(srcdir)/generic/tclllama.c \
 	$(CXX) $(COMMON_FLAGS) -std=c++11 -x c++ -c $< -o $@
 
 $(BUILD_DIR)/sha256.o: $(srcdir)/generic/sha256.c
-	$(CXX) $(COMMON_FLAGS) -x c++ -c $< -o $@
+	$(CXX) $(CPPFLAGS) $(SHA256_CXXFLAGS) -DUSE_TCL_STUBS -fvisibility=hidden \
+		$(SHLIB_CFLAGS) -x c++ -c "$<" -o "$@"
 
 $(BUILD_DIR)/native-%.o: $(LLAMA_DIR)/common/%.cpp
 	$(CXX) $(COMMON_FLAGS) -O1 -std=c++17 -fvisibility=hidden \
@@ -65,23 +84,24 @@ $(BUILD_DIR)/schema_adapter.o: $(srcdir)/generic/schema_adapter.cpp \
 install: all
 	install -d $(PKG_INSTALL_DIR)
 	install -m 755 $(SHLIB) $(PKG_INSTALL_DIR)/$(SHLIB)
+	install -m 755 $(SHA256_SHLIB) $(PKG_INSTALL_DIR)/$(SHA256_SHLIB)
 	install -m 644 pkgIndex.tcl $(PKG_INSTALL_DIR)/pkgIndex.tcl
 	install -m 644 $(srcdir)/library/*.tcl $(PKG_INSTALL_DIR)/
 
 uninstall:
-	rm -f $(PKG_INSTALL_DIR)/$(SHLIB) $(PKG_INSTALL_DIR)/pkgIndex.tcl
+	rm -f $(PKG_INSTALL_DIR)/$(SHLIB) $(PKG_INSTALL_DIR)/$(SHA256_SHLIB) $(PKG_INSTALL_DIR)/pkgIndex.tcl
 	for file in $(srcdir)/library/*.tcl; do \
 		name=$${file##*/}; rm -f $(PKG_INSTALL_DIR)/$$name; \
 	done
 	-rmdir $(PKG_INSTALL_DIR) 2>/dev/null || true
 
 clean:
-	rm -f $(OBJS) $(SHLIB)
+	rm -f $(OBJS) $(SHLIB) $(BUILD_DIR)/sha256.o $(SHA256_SHLIB) $(SHA256_FAULTS)
 
 distclean: clean
 	rm -f Makefile pkgIndex.tcl tclllama_version.h config.status config.log config.cache
 
 help:
-	@echo "Targets: all, install, uninstall, clean, distclean"
+	@echo "Targets: all, sha256, test-sha256, install, uninstall, clean, distclean"
 
-.PHONY: all install uninstall clean distclean help
+.PHONY: all sha256 test-sha256 install uninstall clean distclean help

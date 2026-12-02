@@ -13,7 +13,7 @@ CXXFLAGS ?= -O2
 LLAMA_ARCHIVES = $(LLAMA_BUILD)/src/libllama.a $(LLAMA_BUILD)/ggml/src/libggml.a $(LLAMA_BUILD)/ggml/src/libggml-cpu.a $(LLAMA_BUILD)/ggml/src/libggml-base.a
 
 .PHONY: all sampler-history-test logit-bias-test sampling-strategies-test gguf-fixture
-all: $(BUILD_DIR)/tclllama.so $(BUILD_DIR)/pkgIndex.tcl
+all: $(BUILD_DIR)/tclllama.so $(BUILD_DIR)/pkgIndex.tcl sha256 $(BUILD_DIR)/sha256-faults
 
 .PHONY: schema-adapter-test
 schema-adapter-test: $(BUILD_DIR)/schema-adapter-test
@@ -80,3 +80,22 @@ $(BUILD_DIR)/lora-fixture: tests/lora_fixture.cpp $(LLAMA_ARCHIVES) | $(BUILD_DI
 # Run the probe explicitly with a GGUF path; it is not part of model-free checks.
 $(BUILD_DIR)/control-vector-test: tests/control_vector.cpp tests/test_check.h $(LLAMA_ARCHIVES) | $(BUILD_DIR)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) "$<" -Wl,--start-group $(LLAMA_ARCHIVES) -Wl,--end-group -fopenmp -ldl -lpthread -lm -o "$@"
+
+# Standalone SHA-256 development targets. They do not use llama.cpp inputs.
+TCL_LIB_DIR ?= $(abspath $(TCL_INCLUDE)/../lib)
+TCL_LIBS ?= -L"$(TCL_LIB_DIR)" -ltcl8.6
+TCLSH ?= tclsh
+
+.PHONY: sha256 test-sha256
+sha256: $(BUILD_DIR)/sha256.so
+
+$(BUILD_DIR)/sha256.so: generic/sha256.c | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -std=c11 -fPIC -fvisibility=hidden -pthread -I"$(TCL_INCLUDE)" \
+		-shared $(LDFLAGS) "$<" $(TCL_LIBS) -lcrypto -o "$@"
+
+$(BUILD_DIR)/sha256-faults: tests/sha256_faults.cpp generic/sha256.c | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -std=c++11 -I"$(TCL_INCLUDE)" -pthread \
+		$(LDFLAGS) "$<" $(TCL_LIBS) -Wl,-rpath,"$(TCL_LIB_DIR)" -lcrypto -o "$@"
+
+test-sha256: sha256 $(BUILD_DIR)/sha256-faults
+	$(TCLSH) tests/sha256_load.test "$(BUILD_DIR)/sha256.so" "$(BUILD_DIR)/sha256-faults"
