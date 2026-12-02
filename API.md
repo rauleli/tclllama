@@ -35,8 +35,11 @@ options and defaults are unchanged.
 These limits are engine-wide native bounds, not the effective `n_seq_max` or
 tensor override count of a particular context or model load. `system_info` is
 upstream backend/build feature text; it is neither a benchmark nor a guarantee
-that a reported acceleration path is active for inference. `llama::version`
-continues to report tclllama package/build metadata and is unchanged.
+that a reported acceleration path is active for inference. The binding
+serializes the native query and copies its feature text before releasing the
+lock. Independent Tcl interpreters in separate threads may call this command
+through the same loaded extension. `llama::version` reports tclllama
+package/build metadata.
 
 `llama::chat_templates` returns the list of built-in template names from
 `llama_chat_builtin_templates`, in the native order. This catalog is separate
@@ -142,8 +145,14 @@ capacity; it is never silently truncated. The default normalization is `none`;
 `l2` is applied after copying the native vector and rejects a zero/non-finite
 norm.
 
-Encoder or non-causal models use `llama_encode`; causal decoder contexts use
-`llama_decode`. Encoder-decoder models are not admitted by this first contract.
+Embedding evaluation uses non-causal `llama_encode` for native encoders and
+contexts without native inference memory, including BERT-family encoders in the
+pinned engine. The `llama-embed` architecture also uses encode when its
+effective attention is non-causal, including when that is the model default.
+Other supported contexts with inference memory use causal `llama_decode`.
+Context creation checks effective attention, including the model default, and
+returns a Tcl error before publishing a handle if it conflicts with the
+evaluation route. Encoder-decoder models are not admitted.
 The engine performs requested sequence pooling; `mean`, `cls` and `last` can
 produce one vector. `none` produces per-token outputs and `rank` produces
 ranking scores, so `llama::embed` rejects both instead of fabricating a sequence
@@ -174,9 +183,11 @@ sub-batching is performed. Before evaluation, each tokenized text must fit
 `n_ctx_seq`, `n_batch` and `n_ubatch`, and the combined token count must fit
 `n_ctx`, `n_batch` and `n_ubatch`. These conservative limits ensure encoder
 models meet llama.cpp's requirement that an encode batch fit one microbatch.
-Validation completes before native context state is touched. Evaluation and
-vector extraction are treated as one result: an error returns no partial vector
-list, and context inference memory is cleared before and after the native call.
+Validation and batch allocation complete before native context state is touched.
+An allocation failure releases the partial batch before evaluation. Once
+evaluation starts, the binding clears context inference memory before and
+after the native call. The Tcl list is published only after all vectors are
+ready, and any conversion error releases the partial list.
 The same normalization and tokenization options as `llama::embed` apply to all
 items. With `-format f32le`, each result list element is an independent Tcl
 ByteArray with the same per-vector format described above.
@@ -221,16 +232,25 @@ llama::chat $h messages ?-callback command? ?-options dict? \
 
 `n_ctx` defaults to 4096 and must be an integer from 512 through 32768.
 The sampling dictionary accepts `temperature` (0–2), `top_k` (1–1000),
-`top_p` and `min_p` (0–1), `repeat_penalty` (>0 through 2), `repeat_last_n`
+`top_p` and `min_p` (0–1), `repeat_penalty` (1e-6–2), `repeat_last_n`
 (0–2048), `frequency_penalty` and `presence_penalty` (-2–2), `num_predict`
 (-1 or a positive integer), `mirostat` (0–2), `mirostat_tau` (0–10),
 `mirostat_eta` (0–1), `seed` (-1 or a nonnegative integer),
 `temperature_delta`, `temperature_exponent`, `top_n_sigma`,
 `adaptive_p_target` and `adaptive_p_decay`. Unknown keys,
 duplicate dictionary keys, malformed values, and out-of-range values return a
-Tcl error. The command switches are likewise checked; a switch may appear at
+Tcl error. Integer arguments are checked at their exact Tcl value before
+conversion to a native width. Grammar, JSON Schema and DRY breaker strings
+reject logical NUL. The command switches are likewise checked; a switch may appear at
 most once, and `-max_tokens` cannot be combined with `-options num_predict`.
 Stop token IDs must be integers in the loaded model vocabulary range.
+If `generate` tokenizes the resulting prompt to zero tokens, it returns a Tcl
+error before changing the active context or applying sampling overrides.
+For both `generate` and `chat`, prompt-batch allocation and any replacement
+sampler are prepared before changing options, resetting context or decoding.
+A preparation failure preserves the active context, sampler and settings.
+Successful sampling updates install the prepared chain and its options together.
+Updates that leave the chain equivalent preserve its history.
 
 Defaults for the principal sampling options are:
 
@@ -240,7 +260,7 @@ Defaults for the principal sampling options are:
 | `top_k` | `40` | `1`–`1000` |
 | `top_p` | `0.95` | `0`–`1` |
 | `min_p` | `0.05` | `0`–`1` |
-| `repeat_penalty` | `1.1` | greater than `0` through `2` |
+| `repeat_penalty` | `1.1` | `1e-6` through `2` |
 | `repeat_last_n` | `64` | `0`–`2048` |
 | `frequency_penalty`, `presence_penalty` | `0` | `-2`–`2` |
 | `num_predict` | `-1` | `-1` or a positive 32-bit integer |
@@ -249,7 +269,7 @@ Defaults for the principal sampling options are:
 | `mirostat_eta` | `0.1` | `0`–`1` |
 | `seed` | `-1` | `-1` or a nonnegative 32-bit integer |
 | `temperature_delta` | `0` | finite and nonnegative; positive enables native dynamic temperature |
-| `temperature_exponent` | `1` | finite and greater than zero |
+| `temperature_exponent` | `1` | finite and at least `1e-6` |
 | `top_n_sigma` | `0` | finite and nonnegative; zero disables the native filter |
 | `adaptive_p_target` | `-1` | `-1` disables; otherwise `0`–`1` |
 | `adaptive_p_decay` | `0.9` | `0`–`0.99` |
@@ -486,18 +506,18 @@ nonzero minimum, so position bounds do not imply a physical KV cell count.
 `llama::memory_truncate $h position` removes the suffix from `position`
 inclusive onward and returns the new position. The integer must be between 0
 and `n_past`. A position equal to `n_past` is a no-op. Partial truncation
-requires native positions to cover the contiguous range from 0 through
-`n_past - 1`; windowed or incompatible memory is rejected. Position 0 clears
-the sequence. The native operation is attempted in a temporary context and
-failure leaves the active context unchanged. On success the sampler is reset,
-including grammar and random/penalty history, while persistent options remain;
+requires proof that every position from 0 through `n_past - 1` is present.
+The binding rejects partial truncation when it cannot establish this coverage.
+Position 0 clears the sequence. The binding verifies the resulting prefix in
+a temporary context before replacing the active context. On success the sampler
+is reset, including grammar and random/penalty history, while persistent options remain;
 telemetry is cleared. This intentionally does not reconstruct sampler history
 for retained tokens. The next `generate` appends to the retained prefix.
 
 The existing snapshot remains unchanged and can restore its saved context and
 sampler. Memory operations reject busy and invalid handles. Temporary restore
-requires additional memory. Other sequence IDs, holes, shifts and arbitrary
-range deletion are not supported by this binding.
+requires additional memory. See `sequence memory` for guarded edits when a
+simple suffix truncation does not apply.
 
 ### Native llama.cpp state APIs
 
@@ -587,12 +607,22 @@ mode, binding inference remains blocked until `llama::clear_cache` resets the
 context or `llama::snapshot_restore` restores a complete tclllama snapshot.
 This status is reported by `llama::info`.
 
-The pinned public memory API exposes sequence position minima and maxima, not
-an enumeration/count of every occupied cell. The binding checks a zero-based
-range and capacity but cannot independently detect an interior hole in an
-arbitrary externally produced native state. The continuation tests use states
-created by tclllama's contiguous prefill/generation paths; this is not a
-validation guarantee for every third-party native state producer.
+For conventional memory the binding checks both the native position range and
+the occupied positions. It inspects cell metadata in a temporary per-sequence
+serialization produced by the pinned engine from the restored context. Every
+position from zero through the maximum must occur. Repeated positions (for
+example after division) count once. This check may require copying native
+tensor data into host memory. If the binding cannot establish coverage, it
+keeps the handle in native-only mode.
+
+Use the same effective model weights, vocabulary, and compatible context,
+adapter and control settings when transferring native state. The native
+context and sequence formats, including their file wrappers, carry no
+verifiable identity of the producing weights. A native read can accept
+different weights when the geometry and layout match. Successful import
+and `native_state_only false` describe structural compatibility and binding
+position reconciliation. They do not verify the origin or suitability of the
+KV data for the destination model.
 
 All supported continuation is **new sampling from the restored native prefix**,
 not exact restoration of the old sampler. The sampler is newly initialized;
@@ -636,8 +666,12 @@ The snapshot includes native context memory, `n_past`, a cloned sampler and
 the handle's persistent sampling parameters, including `num_predict`. Restore
 reverts those parameters and clears the binding's telemetry. It creates a
 temporary context with the same model and creation parameters, reads the native
-state there, and swaps it in only after success. This temporarily requires
-additional context memory, besides the snapshot buffer. Snapshots do not change
+state there, and swaps it in only after success. For conventional llama/qwen3 KV
+memory, both save and restore verify that each saved sequence covers its full
+logical prefix. Other legacy same-handle snapshots rely on the native engine
+and capture only eligible binding-owned state. A successful restore clears
+the pending KV flag for both single- and multi-sequence handles. Restore
+temporarily requires additional context memory, besides the snapshot buffer. Snapshots do not change
 the model or initialization options. State portability across different models,
 contexts, backends or llama.cpp versions is not provided. Exact continuation is
 not guaranteed for every model, backend or source of nondeterminism.
@@ -722,6 +756,12 @@ the fixed set of textual markers cannot cover every model convention.
 
 ## Loading and command reference
 
+Package loading rejects a conflicting provided version or an occupied
+dispatcher name. Existing Tcl commands and namespaces are preserved.
+If registration or package provision fails, the binding removes the commands
+and namespaces created by that load attempt. The native backend is initialized
+once per loaded extension.
+
 Load the package with:
 
 ```tcl
@@ -768,7 +808,9 @@ The package registers these public commands:
 
 A chat message is a Tcl dictionary with non-empty `role` and a `content` field.
 The message list is formatted using the model's `tokenizer.chat_template` when
-available; otherwise the implementation uses a simple role/content fallback.
+available; otherwise it renders each message as `role: content` followed by
+a newline and appends `assistant: `. For a model template the two native render
+passes must agree on the output length before decoding.
 Template availability and behavior depend on the GGUF. `llama::chat` resets
 inference state on each call, so pass the conversation history required for
 that turn. A later `llama::generate` continues from the context left by chat.
@@ -793,9 +835,13 @@ compatible call `llama::tokenize $handle $text` defaults to
 arguments. Either option can be supplied once with a Tcl boolean value. Input
 is passed with Tcl's explicit byte length, so embedded NUL bytes do not truncate
 the text. Duplicate, malformed and unknown options are Tcl errors.
+Native tokenizer exceptions return a Tcl error in `tokenize`, `embed`,
+`embed_batch`, `generate` and `chat`. The failure precedes native evaluation
+and changes to inference state. A failed embedding batch returns no partial list.
 
 The compatible call `llama::detokenize $handle $tokenIds` retains the historic
-per-token `llama_token_to_piece` path and its string result. To use the native
+per-token `llama_token_to_piece` path and its string result. It retries pieces
+that exceed the initial buffer and preserves text after an interior NUL. To use the native
 sequence operation explicitly, call:
 
 ```tcl
@@ -833,8 +879,8 @@ this follows the existing `generate` prompt policy. It preserves persistent
 sampling options and the sampler's current state. `generate` can append another
 prompt and continue afterward. `chat` still resets inference as documented.
 
-The list and token IDs are validated before decoding. Invalid input leaves the
-state untouched. A native decode failure clears the active inference memory and
+The list and token IDs are validated before decoding. Invalid input or failure
+to prepare the batch leaves the state untouched. A native decode failure clears the active inference memory and
 resets the sampler, as in `generate`, since native decode can partially modify
 memory. Snapshots remain available; `snapshot_restore`, `clear_cache` and
 `memory_truncate` retain their existing contracts. A busy or invalid handle is
@@ -882,7 +928,8 @@ mode. IDs range from 0 through `n_seq_max - 1`; sequence 0 is registered at init
 - `delete id`: removes all native memory belonging to the registered sequence
   and unregisters it; returns an empty result. ID 0 cannot be deleted.
 
-Validation errors preserve all sequence positions and memory. Native decode
+Validation or prefill batch-preparation errors preserve all sequence positions,
+memory and cached logits. Native decode
 failure resets **all** sequences because partially processed microbatches may
 remain; registrations survive with position zero. `clear_cache` likewise clears
 all native memory and resets registered positions. Memory queries and
@@ -935,7 +982,8 @@ new `n_past`), `n_tokens` (combined input count), and `native_decode_calls` (1).
 `native_decode_calls` reports the number of public `llama_decode` invocations;
 it does not count llama.cpp's internal microbatches. If a fork has a pending KV
 copy, joint prefill is rejected until a normal sequence decode or `clear_cache`
-resolves it. Any nonzero native decode status follows the established shared
+resolves it. Batch-preparation errors preserve the active sequences and their
+sampling state. Any nonzero native decode status follows the established shared
 context recovery policy and clears all sequence memory and positions; no
 atomicity is promised for native failures.
 
@@ -963,7 +1011,8 @@ prefilled, and their count must not exceed `min(n_seq_max, n_batch)`. One or mor
 IDs are accepted. `optionsBySequence`, when supplied, is a dictionary mapping
 requested sequence IDs to the same sampling dictionaries accepted by
 `sequence ... generate -options`. It can configure only sequences that have not
-started sampling; configuration is persistent for that sequence. When omitted,
+started sampling; configuration is persistent for that sequence. Distinct Tcl
+keys that resolve to the same integer ID are rejected. When omitted,
 the sequence's saved options are used, initially inherited from the handle at
 prefill. No separate sampling-option format is introduced. `batch_step` always
 advances at most one token per sequence, so it does not take `-max_tokens`.
@@ -988,8 +1037,8 @@ nonparticipants retain their positions and logits. A successful decode also
 resolves a pending fork copy. A terminal-only round makes no native decode call
 and does not resolve a pending KV fork.
 
-Validation, sampler-construction and sampling errors leave active sequence
-state unchanged. A nonzero native decode status or missing post-decode logits
+Validation, sampler-construction, sampling and batch-allocation errors leave
+active sequence state unchanged. A nonzero native decode status or missing post-decode logits
 resets all registered sequences, because llama.cpp can have processed internal
 microbatches before failing. Native failures are not atomic. Supported snapshots
 include each sequence's sampler and saved logits. This operation is synchronous shared-round
@@ -1111,10 +1160,13 @@ buffer copy for the next decode. Until that decode succeeds, another fork,
 sequence deletion and snapshot save are rejected; `clear_cache` clears the
 context. After the copy materializes, both branches can generate individually,
 participate in `batch_step`, and be captured by a whole-handle snapshot. The
-operation verifies native position bounds, not KV bytes. A failed verification
-resets all sequence states; if the native copy throws an exception, the handle
-is closed. Allocation, sampler-cloning and validation errors before the native
-call preserve active state. No atomicity or physical memory savings are
+operation proves source prefix coverage before the native copy and checks
+destination bounds after it. Failed post-copy verification resets all sequence
+states. If the native copy throws an exception, the binding deletes the handle
+command and releases the context. If Tcl reports deletion failure, the
+binding invalidates the handle and reports that its Tcl command must be removed.
+Allocation, sampler-cloning and validation errors before the native call
+preserve active state. No atomicity or physical memory savings are
 promised; the branches remain in one native context.
 
 ## Native model controls and adapters
@@ -1155,8 +1207,12 @@ values. `uint64` is returned as an exact decimal Tcl string, including values
 above Tcl 8.6's signed `Tcl_WideInt` range. The GGUF C string getters provide
 NUL-terminated pointers without lengths, so these public functions cannot
 promise preservation of embedded NUL bytes in metadata strings. Returned
-values are copied and do not retain pointers into the GGUF handle. A closed,
-foreign or invalid handle returns a Tcl error. This file reader complements
+values are copied and do not retain pointers into the GGUF handle. A handle
+retains its identity through a Tcl command rename. Closure checks the original
+command token. A closed, foreign or invalid handle returns a Tcl error.
+The binding owns parsed metadata until it publishes the handle. A publication
+failure releases it. Generated identities skip occupied names and report
+exhaustion without wrapping. This file reader complements
 `llama::model_meta`; it does not change its scalar-string contract or report
 effective inference capabilities.
 
@@ -1186,6 +1242,9 @@ Explicit `lora free` rejects attached adapters; explicit `model_free` rejects
 models retained by contexts or adapters. Renaming preserves identity. Deleting
 an adapter or model command releases its command reference; native destruction
 is deferred until all internal owners release it. Handles are interpreter-local.
+The binding retains the model and adapter through handle publication and
+releases them if publication fails. Generated identities skip occupied command
+names and do not wrap. Explicit closure uses the verified Tcl command token.
 Shared-model contexts can have different adapter sets and control vectors;
 inference remains serial with the existing model busy guard.
 
@@ -1333,9 +1392,10 @@ cells or a free-memory estimate. Successful `rm` additionally returns
 `native_return true`; native false becomes a Tcl error. Void native operations
 do not acquire a fabricated native success return value.
 
-Edits require synchronized conventional llama/qwen3 decoder memory, without
-recurrent, hybrid or SWA memory or a pending native update. Changes run on a
-temporary context made with the same model and current adapters/control vector.
+Edits require synchronized conventional llama/qwen3 decoder memory with
+proven prefix coverage, without recurrent, hybrid or SWA memory or a pending
+native update. Changes run on a temporary context made with the same model and
+current adapters/control vector.
 Preparation failures, exceptions and observable postcondition failures preserve
 the active context; arbitrary native aborts are not recoverable Tcl exceptions.
 Queries avoid copying. Existing cheap full reset/delete operations remain
@@ -1348,8 +1408,8 @@ it retains KV but marks the entire handle `native_state_only` and blocks binding
 inference and further edits. Native state reads and memory queries remain
 available; restoring a previously saved tclllama snapshot or explicit clear
 recovers the binding. It does not automatically clear the user's edited KV.
-Min/max alone cannot prove continuity: the pinned header's continuity statement
-does not hold after arbitrary interval removal in the tested native cache.
+The extrema can remain unchanged after interior deletion. Prefix coverage is
+verified for synchronized results without deferred KV work.
 
 `cp` always starts at zero (p0=-1 or 0). With unified memory it can copy a
 short prefix; with separate native streams it requires p1=-1, because upstream

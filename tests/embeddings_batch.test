@@ -43,8 +43,8 @@
 # Lifecycle:
 # ------------------------------------------------------------------------
 #    P1 selects and loads the package and prepares the suite. P2 runs fixture-dependent and
-#    unconditional cases. P3 reports outcomes. Read Failed in the Tcltest summary for the
-#    outcome. This script ends at cleanupTests.
+#    unconditional cases. P3 captures failures, runs cleanupTests and exits nonzero when the
+#    Failed count is positive.
 #
 # ------------------------------------------------------------------------
 # Restrictions:
@@ -392,4 +392,6 @@ test embeddings-batch-native-1.5 {Batched and single embedding contexts sharing 
 } -result {1 1}
 
 # --- P3. Release suite resources and report outcomes
+set failed $::tcltest::numTests(Failed)
 ::tcltest::cleanupTests
+exit [expr {$failed > 0}]

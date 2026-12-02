@@ -1,0 +1,383 @@
+#!/usr/bin/env tclsh
+# ========================================================================
+# extension_lifecycle.test -- Package registration and interpreter isolation
+# Project: Tcl-Llama
+# Module: Binding regression tests
+# License: MIT (repository LICENSE).
+#
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Exercise package registration, native handles, private probes and concurrent
+#    engine information queries.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest suite.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest 2, and a host-compatible tclllama build. Thread is optional.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Reads the selected binding and, for handle and fault cases, existing fixtures.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    The first argument is the package directory. TCLLLAMA_TEST_GGUF supplies a
+#    readable GGUF. TCLLLAMA_TEST_MODEL and TCLLLAMA_TEST_LORA select a compatible
+#    model and adapter. TCLLLAMA_TEST_EMBEDDING_MODEL selects a causal decoder
+#    with explicit MEAN pooling. Fault cases require a TCLLLAMA_TESTING build.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh tests/extension_lifecycle.test ?package-directory?
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    P1 resolves dependencies, P2 runs the cases, and P3 reports Tcltest totals.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Run in a dedicated process. Interpreter and thread tests use separate
+#    interpreters and release their handles and threads.
+#
+# ========================================================================
+
+# --- P1. Resolve the package and fixture constraints
+set packageDir [file normalize [expr {$argc ? [lindex $argv 0] : "build/local"}]]
+# Use the same library as package require, including its filename on this platform.
+set dir $packageDir
+source [file join $dir pkgIndex.tcl]
+unset dir
+set binding [lindex [package ifneeded tclllama 0.1.0] 1]
+set argv {}
+set argc 0
+package require tcltest 2
+namespace import ::tcltest::test
+::tcltest::testConstraint threaded [expr {![catch {package require Thread}]}]
+foreach {constraint variable} {
+    gguf TCLLLAMA_TEST_GGUF
+    model TCLLLAMA_TEST_MODEL
+    adapter TCLLLAMA_TEST_LORA
+    embeddings TCLLLAMA_TEST_EMBEDDING_MODEL
+} {
+    ::tcltest::testConstraint $constraint [expr {
+        [info exists ::env($variable)] && [file isfile $::env($variable)]
+    }]
+}
+
+# --- P2. Exercise synchronous and concurrent interpreter lifecycles
+
+# Start four independent interpreters before loading the binding in this process.
+# All workers report their full dict and, when configured, a released GGUF ID.
+test extension-threads-1.1 {Concurrent package loads and engine queries agree across threads} \
+        -constraints threaded -body {
+    set fixture [expr {[::tcltest::testConstraint gguf] ? $::env(TCLLLAMA_TEST_GGUF) : {}}]
+    set shared tclllamaLifecycle
+    tsv::set $shared start 0
+    tsv::set $shared ready 0
+    tsv::set $shared armed 0
+    set workers {}
+    set reports {}
+    try {
+        for {set i 0} {$i < 4} {incr i} {
+            set worker [thread::create -joinable]
+            lappend workers $worker
+            set job [list apply {{binding shared index fixture} {
+                package require Thread
+                tsv::incr $shared ready
+                while {![tsv::get $shared start]} {after 1}
+                load $binding Tclllama
+                set original [llama::engine_info]
+                for {set iteration 0} {$iteration < 4096} {incr iteration} {
+                    if {[llama::engine_info] ne $original} {
+                        error "engine information changed in worker $index"
+                    }
+                }
+                set handle {}
+                set isolated 1
+                if {$fixture ne {}} {
+                    set canInject [llength [info commands ::tclllama::test::fail_next]]
+                    set inject [expr {$canInject && $index % 2 == 0}]
+                    if {$inject} {::tclllama::test::fail_next gguf_publish}
+                    tsv::incr $shared armed
+                    set deadline [expr {[clock milliseconds] + 5000}]
+                    while {[tsv::get $shared armed] < 4} {
+                        if {[clock milliseconds] >= $deadline} {error "workers did not arm"}
+                        after 1
+                    }
+                    if {$inject} {
+                        set isolated [expr {[catch {llama::gguf_open $fixture} message] &&
+                            [string match {*create GGUF handle} $message]}]
+                    }
+                    set handle [llama::gguf_open $fixture]
+                    llama::gguf_close $handle
+                }
+                list $original $handle $isolated
+            }} $binding $shared $i $fixture]
+            set done ::extensionWorker$i
+            unset -nocomplain $done
+            thread::send -async $worker [list apply {{job} {
+                list [catch {{*}$job} result] $result
+            }} $job] $done
+            lappend reports $done
+        }
+        set deadline [expr {[clock milliseconds] + 5000}]
+        while {[tsv::get $shared ready] < 4 && [clock milliseconds] < $deadline} {after 1}
+        set ready [tsv::get $shared ready]
+        tsv::set $shared start 1
+        set results {}
+        set handles {}
+        set statuses {}
+        foreach done $reports {
+            if {![info exists $done]} {vwait $done}
+            lassign [set $done] status report
+            if {$status} {error $report}
+            lassign $report info handle isolated
+            lappend results $info
+            lappend statuses $isolated
+            if {$handle ne {}} {lappend handles $handle}
+        }
+        set info [lindex $results 0]
+        list $ready [llength [lsort -unique $results]] $statuses \
+            [expr {[dict get $info version] ne {} && [dict get $info system_info] ne {}}] \
+            [expr {[llength [lsort -unique $handles]] == ($fixture eq {} ? 0 : 4)}]
+    } finally {
+        tsv::set $shared start 1
+        foreach worker $workers {
+            thread::release $worker
+            thread::join $worker
+        }
+        tsv::unset $shared
+        foreach done $reports {unset -nocomplain $done}
+    }
+} -result {4 1 {1 1 1 1} 1 1}
+
+# Load conflicts must preserve existing package state and leave fresh namespaces absent.
+test extension-init-1.1 {Version conflict leaves the interpreter unchanged} -body {
+    set child [interp create]
+    try {
+        interp eval $child {package provide tclllama 9.0}
+        set failed [catch {interp eval $child [list load $binding Tclllama]} message]
+        set preserved [interp eval $child {
+            list [package provide tclllama] [namespace exists ::llama] \
+                [namespace exists ::tclllama]
+        }]
+        interp eval $child {package forget tclllama}
+        interp eval $child [list load $binding Tclllama]
+        list $failed [string match {*conflict*} $message] $preserved \
+            [interp eval $child {package present -exact tclllama 0.1.0}]
+    } finally {
+        interp delete $child
+    }
+} -result {1 1 {9.0 0 0} 0.1.0}
+
+# An existing dispatcher name may belong to the application. Preserve the exact
+# command and the namespace on rejection, then load after removing the conflict.
+test extension-init-1.2 {Command conflict preserves existing procedures and namespace state} -body {
+    set child [interp create]
+    try {
+        interp eval $child {
+            namespace eval ::llama {
+                variable marker sentinel
+                proc free args {return application}
+                proc sentinel {} {return sentinel}
+            }
+        }
+        set failed [catch {interp eval $child [list load $binding Tclllama]} message]
+        set preserved [interp eval $child {
+            list [lsort [info commands ::llama::*]] [llama::free anything] \
+                $::llama::marker [package provide tclllama]
+        }]
+        interp eval $child {rename ::llama::free {}}
+        interp eval $child [list load $binding Tclllama]
+        list $failed [string match {*::llama::free already exists} $message] $preserved \
+            [interp eval $child {llama::sentinel}]
+    } finally {
+        interp delete $child
+    }
+} -result {1 1 {{::llama::free ::llama::sentinel} application sentinel {}} sentinel}
+
+# The current interpreter hosts cases using live handles or private probes.
+load $binding Tclllama
+::tcltest::testConstraint probes [expr {
+    [llength [info commands ::tclllama::test::fail_next]] == 1
+}]
+
+test extension-init-1.3 {A private command conflict also rejects the whole load} \
+        -constraints probes -body {
+    set child [interp create]
+    try {
+        interp eval $child {
+            namespace eval ::tclllama::test {
+                proc fail_next args {return sentinel}
+            }
+        }
+        set failed [catch {interp eval $child [list load $binding Tclllama]} message]
+        list $failed [string match {*::tclllama::test::fail_next already exists} $message] \
+            [interp eval $child {
+                list [namespace exists ::llama] [::tclllama::test::fail_next anything] \
+                    [package provide tclllama]
+            }]
+    } finally {
+        interp delete $child
+    }
+} -result {1 1 {0 sentinel {}}}
+
+test extension-handles-1.1 {GGUF publication failure cleans up and real identity survives rename} \
+        -constraints {gguf probes} -body {
+    set path $::env(TCLLLAMA_TEST_GGUF)
+    set before [lsort [info commands {::llama::gguf[0-9]*}]]
+    ::tclllama::test::fail_next gguf_publish
+    set failed [catch {llama::gguf_open $path} message]
+    set intact [expr {$before eq [lsort [info commands {::llama::gguf[0-9]*}]]}]
+    set first [llama::gguf_open $path]
+    regexp {([0-9]+)$} $first -> id
+    set vacancy ::llama::gguf[expr {$id + 1}]
+    proc $vacancy {} {return sentinel}
+    set second [llama::gguf_open $path]
+    try {
+        set expected [llama::gguf $first info]
+        set child [interp create]
+        try {
+            interp eval $child [list load $binding Tclllama]
+            set foreign [catch {interp eval $child [list llama::gguf $first info]}]
+        } finally {
+            interp delete $child
+        }
+        rename $first ::extensionMeta
+        interp alias {} ::extensionMetaAlias {} ::extensionMeta
+        set aliasRejected [catch {llama::gguf ::extensionMetaAlias info}]
+        set equivalent [expr {$expected eq [llama::gguf ::extensionMeta info]}]
+        llama::gguf_close ::extensionMeta
+        list $failed [string match {*create GGUF handle} $message] $intact \
+            [$vacancy] [expr {$second ne $vacancy}] $aliasRejected $equivalent \
+            [catch {llama::gguf $first info}] [catch {llama::gguf ::extensionMeta info}] \
+            $foreign [::tclllama::test::handle_identity]
+    } finally {
+        catch {rename ::extensionMeta {}}
+        catch {rename ::extensionMetaAlias {}}
+        rename $vacancy {}
+        llama::gguf_close $second
+    }
+} -result {1 1 1 sentinel 1 1 1 1 1 1 1}
+
+test extension-handles-1.2 {LoRA releases unpublished ownership and retains an attached deleted adapter} \
+        -constraints {model adapter probes} -body {
+    set path $::env(TCLLLAMA_TEST_LORA)
+    set model [llama::model_load $::env(TCLLLAMA_TEST_MODEL)]
+    set before [lsort [info commands {::llama::lora_[0-9]*}]]
+    try {
+        ::tclllama::test::fail_next lora_publish
+        set failed [catch {llama::lora load $model $path} message]
+        set intact [expr {$before eq [lsort [info commands {::llama::lora_[0-9]*}]]}]
+        llama::model_free $model
+        set model [llama::model_load $::env(TCLLLAMA_TEST_MODEL)]
+        set h [llama::context_create $model 512 -options {n_threads 2 n_threads_batch 2}]
+        try {
+            set first [llama::lora load $model $path]
+            regexp {([0-9]+)$} $first -> id
+            set vacancy ::llama::lora_[expr {$id + 1}]
+            proc $vacancy {} {return sentinel}
+            try {
+                set second [llama::lora load $model $path]
+                set skipped [expr {$second ne $vacancy && [$vacancy] eq "sentinel"}]
+                llama::lora free $second
+            } finally {
+                rename $vacancy {}
+            }
+            rename $first ::extensionAdapter
+            interp alias {} ::extensionAdapterAlias {} ::extensionAdapter
+            set rejected [catch {llama::lora info ::extensionAdapterAlias}]
+            set meta [llama::lora info ::extensionAdapter]
+            set child [interp create]
+            try {
+                interp eval $child [list load $binding Tclllama]
+                set foreign [catch {interp eval $child {llama::lora info ::extensionAdapter}}]
+            } finally {
+                interp delete $child
+            }
+            llama::lora apply $h {{::extensionAdapter 1.0}}
+            set attached [catch {llama::lora free ::extensionAdapter}]
+            rename ::extensionAdapter {}
+            set position [llama::prefill $h {1 3 4}]
+            list $failed [string match {*create LoRA handle} $message] $intact \
+                $skipped $rejected $foreign [dict exists $meta metadata] $attached $position \
+                [catch {llama::lora info $first}]
+        } finally {
+            catch {rename ::extensionAdapterAlias {}}
+            catch {rename ::extensionAdapter {}}
+            llama::context_free $h
+        }
+    } finally {
+        llama::model_free $model
+    }
+} -result {1 1 1 1 1 1 1 1 3 1}
+
+test extension-probes-1.1 {Arming, consuming and deleting a selector affect only its owner} \
+        -constraints {probes model} -body {
+    set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 -options {n_threads 2 n_threads_batch 2}]
+    set child [interp create]
+    try {
+        llama::prefill $h {1 3 4}
+        llama::snapshot_save $h
+        interp eval $child [list load $binding Tclllama]
+        interp eval $child {::tclllama::test::fail_next snapshot_before_swap}
+        interp delete $child
+        set parentOK [catch {llama::snapshot_restore $h}]
+        set child [interp create]
+        interp eval $child [list load $binding Tclllama]
+        set fresh [interp eval $child {::tclllama::test::batch_resources}]
+        set ch [interp eval $child [list llama::init $::env(TCLLLAMA_TEST_MODEL) 512 \
+            -options {n_threads 2 n_threads_batch 2}]]
+        set parentCounts [::tclllama::test::batch_resources]
+        interp eval $child [list llama::prefill $ch {1 3 4}]
+        interp eval $child [list llama::snapshot_save $ch]
+        ::tclllama::test::fail_next snapshot_before_swap
+        set invalid [catch {::tclllama::test::fail_next "snapshot_before_swap\u0000bad"}]
+        set childOK [catch {interp eval $child [list llama::snapshot_restore $ch]}]
+        set parentFailed [catch {llama::snapshot_restore $h} message]
+        list $parentOK $invalid $childOK $parentFailed [string match {*Injected failure*} $message] \
+            [catch {llama::snapshot_restore $h}] \
+            [expr {$parentCounts eq [::tclllama::test::batch_resources]}] $fresh
+    } finally {
+        if {[interp exists $child]} {interp delete $child}
+        llama::free $h
+    }
+} -result {0 1 0 1 1 0 1 {blocks 0 evaluations 0 tcl_refs 0}}
+
+test extension-probes-1.2 {Embedding counters and resets are local to their interpreter} \
+        -constraints {probes embeddings} -body {
+    set child [interp create]
+    try {
+        interp eval $child [list load $binding Tclllama]
+        set before [::tclllama::test::embedding_eval_calls]
+        set path $::env(TCLLLAMA_TEST_EMBEDDING_MODEL)
+        set model [interp eval $child [list llama::model_load $path]]
+        set h [interp eval $child [list llama::embedding_context_create $model 512 \
+            -options {pooling_type mean n_threads 2 n_threads_batch 2}]]
+        interp eval $child [list llama::embed $h {example text}]
+        set changed [interp eval $child {::tclllama::test::embedding_eval_calls}]
+        set parent [::tclllama::test::embedding_eval_calls]
+        ::tclllama::test::embedding_eval_calls reset
+        list $changed [expr {$before == $parent}] \
+            [interp eval $child {::tclllama::test::embedding_eval_calls}] \
+            [interp eval $child {::tclllama::test::embedding_eval_calls reset}]
+    } finally {
+        interp delete $child
+    }
+} -result {1 1 1 0}
+
+# --- P3. Report and propagate the Tcltest status
+set failed $::tcltest::numTests(Failed)
+::tcltest::cleanupTests
+exit [expr {$failed > 0}]

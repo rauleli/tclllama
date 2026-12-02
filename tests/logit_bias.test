@@ -85,6 +85,14 @@ test logit-bias-1.1 {Bias values persist and work with grammar and JSON Schema} 
         set generated [llama::generate $h Hello -reset 1 \
             -options [list logit_bias $biases temperature 0 seed 42] -max_tokens 3]
         set saved [dict get [llama::info $h] sampling logit_bias]
+        set aToken [lindex [llama::tokenize $h a -add_special false] end]
+        set xToken [lindex [llama::tokenize $h x -add_special false] end]
+        set forcedA [llama::generate $h prompt -reset 1 -options [list \
+            grammar {root ::= "a" | "x"} temperature 1 seed 1 \
+            logit_bias [list $aToken 100 $xToken suppress]] -max_tokens 1]
+        set forcedX [llama::generate $h prompt -reset 1 -options [list \
+            grammar {root ::= "a" | "x"} temperature 1 seed 1 \
+            logit_bias [list $xToken 100 $aToken suppress]] -max_tokens 1]
         set grammar [llama::generate $h prompt -reset 1 \
             -options [list grammar {root ::= "ok"} logit_bias [list 0 0.5] temperature 0] \
             -max_tokens 8]
@@ -105,12 +113,13 @@ test logit-bias-1.1 {Bias values persist and work with grammar and JSON Schema} 
             [expr {[dict get $saved 1] == -0.75}] \
             [expr {[dict get $saved 2] eq "suppress"}] \
             [expr {[string length $generated] >= 0}] \
+            [expr {$forcedA eq "a" && $forcedX eq "x"}] \
             [expr {$grammar eq "ok"}] \
             [expr {[string length $structured] > 0}] $mirostatResults
     } finally {
         llama::free $h
     }
-} -result {1 1 1 1 1 1 1 {1 1}}
+} -result {1 1 1 1 1 1 1 1 {1 1}}
 
 # Reject invalid IDs, bias values, canonical ID collisions and malformed lists. Verify preserved
 # settings, restored bias and repeated continuation.

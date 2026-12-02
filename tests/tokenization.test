@@ -107,18 +107,29 @@ test tokenization-1.2 {Special token parsing and BOS insertion are caller contro
         }
     } -result {1 1 1}
 
-# Tokenize a Tcl string containing NUL and assert that more than one token is returned.
+# Compare the tokens after an embedded NUL with the independently tokenized suffix and require
+# at least one token for the NUL itself.
 test tokenization-1.3 {Tcl string lengths preserve embedded NUL input} \
     -constraints model -body {
         set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512]
         try {
             set input "left\u0000right"
             set ids [llama::tokenize $h $input -add_special false]
-            expr {[llength $ids] > 1}
+            set prefix [llama::tokenize $h left -add_special false]
+            set joined [llama::tokenize $h leftright -add_special false]
+            set bytes [llama::detokenize $h $ids -native]
+            set nativeHex [binary encode hex $bytes]
+            set prefixBytes [llama::detokenize $h $prefix -native]
+            set prefixHex [binary encode hex $prefixBytes]
+            set suffixHex [binary encode hex [encoding convertto utf-8 right]]
+            list [expr {[llength $ids] > [llength $prefix]}] \
+                [expr {$ids ne $joined}] \
+                [string match *$suffixHex $nativeHex] \
+                [expr {[string length $nativeHex] > [string length $prefixHex]}]
         } finally {
             llama::free $h
         }
-    } -result 1
+    } -result {1 1 1 1}
 
 # Compare native output bytes with explicit UTF-8 for accented text and require an untouched
 # position.
@@ -205,7 +216,12 @@ test tokenization-1.9 {Native output buffer grows for long special-token sequenc
         set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512]
         try {
             set eos [dict get [llama::vocab $h special] eos]
-            set bytes [llama::detokenize $h [lrepeat 8 $eos] -native -unparse_special true]
+            set tokens [lrepeat 8 $eos]
+            set bytes [llama::detokenize $h $tokens -native -unparse_special true]
+            while {[string length $bytes] <= 64 && [llength $tokens] < 128} {
+                lappend tokens $eos
+                set bytes [llama::detokenize $h $tokens -native -unparse_special true]
+            }
             expr {[string length $bytes] > 64}
         } finally {
             llama::free $h

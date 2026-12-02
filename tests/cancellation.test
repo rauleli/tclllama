@@ -63,6 +63,7 @@ package require tcltest 2
 namespace import ::tcltest::test
 lappend auto_path $packageDir
 package require tclllama 0.1.0
+source [file join [file dirname [info script]] multisequence_fixture.tcl]
 # The model constraint checks variable presence only. Supply a readable model.
 ::tcltest::testConstraint model [info exists ::env(TCLLLAMA_TEST_MODEL)]
 
@@ -254,12 +255,12 @@ proc probeBusy {handle sibling count} {
 #    The live context handle, owned and freed by the caller.
 #
 # Errors:
-#    Errors from init, create, tokenize or batch_prefill propagate. A failure after init can leave
-#        a registered handle because setup has no cleanup before transfer to the caller.
+#    Init errors propagate. Errors after handle creation propagate after the helper frees the
+#        context.
 #
 # Side effects:
-#    Creates a 512-token context with two sequences and two threads, registers sequence one, then
-#        prefills both.
+#    Creates a 512-token context with two sequences, batch size 32 and two threads, registers
+#        sequence one, tokenizes prompts within the batch limit and prefills both.
 #
 # Dependencies:
 #    llama::init, tokenize, sequence and batch_prefill.
@@ -268,12 +269,19 @@ proc probeBusy {handle sibling count} {
 #    TCLLLAMA_TEST_MODEL names a local decoder GGUF.
 proc controlledSequences {} {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 -options {
-        n_seq_max 2 sequence_sampling true n_threads 2 n_threads_batch 2
+        n_seq_max 2 sequence_sampling true n_batch 512 n_threads 2 n_threads_batch 2
     }]
-    llama::sequence $h create 1
-    set tokens [llama::tokenize $h Hello]
-    llama::batch_prefill $h [list [list 0 $tokens] [list 1 $tokens]]
-    return $h
+    try {
+        llama::sequence $h create 1
+        set selected [::tclllama::testfixtures::tokensForBatch $h 512 [list \
+            {a Hello} {x Hello}]]
+        set tokens [lindex [lindex $selected 0] 1]
+        llama::batch_prefill $h [list [list 0 $tokens] [list 1 $tokens]]
+        return $h
+    } on error {message options} {
+        catch {llama::free $h}
+        return -options $options $message
+    }
 }
 
 # --- P2. Execute the case declarations
@@ -306,6 +314,22 @@ test cancellation-1.2 {Immediate cancellation preserves prefill and no token acc
         llama::free $h
     }
 } -result {cancelled {} 0 0 1}
+
+# Force setup to fail after init and verify controlledSequences releases its handle.
+test cancellation-helper-1.1 {Failed sequence fixture setup releases its context handle} \
+    -constraints model -body {
+        set before [lsort [info commands {::llama[0-9]*}]]
+        rename ::llama::batch_prefill ::llama::batch_prefill_native
+        proc ::llama::batch_prefill args {error {injected prefill failure}}
+        try {
+            set failed [catch {controlledSequences} message]
+            set after [lsort [info commands {::llama[0-9]*}]]
+            list $failed $message [expr {$before eq $after}]
+        } finally {
+            rename ::llama::batch_prefill {}
+            rename ::llama::batch_prefill_native ::llama::batch_prefill
+        }
+    } -result {1 {injected prefill failure} 1}
 
 # Poll at counts zero and one. Verify that the streaming callback result is ignored and that
 # collected text equals the nonempty cancelled result.

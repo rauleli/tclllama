@@ -96,21 +96,41 @@ test vocab-1.2 {Invalid token IDs and handles reject cleanly} -constraints model
     }
 } -result {1 1 1}
 
-# Check integer type of the newline sentinel, nonempty tokenization, a trimmed text round trip
-# and successful suppression queries.
+# Compare native suppression IDs with GGUF metadata and check their token IDs. Also verify the
+# newline sentinel type, nonempty tokenization and a trimmed text round trip.
 test vocab-1.3 {Suppressed IDs are a Tcl list and tokenization remains intact} -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512]
     try {
         set suppressed [llama::vocab $h suppress]
+        set metadata [llama::gguf_open $::env(TCLLLAMA_TEST_MODEL)]
+        try {
+            if {[catch {llama::gguf $metadata get tokenizer.ggml.suppress_tokens} entry]} {
+                set expectedSuppressed {}
+            } else {
+                set expectedSuppressed [dict get $entry values]
+            }
+        } finally {
+            llama::gguf_close $metadata
+        }
         set ids [llama::tokenize $h hello]
-        list [string is integer -strict [dict get [llama::vocab $h special] nl]] \
+        set validSuppressed 1
+        foreach token $suppressed {
+            if {![string is integer -strict $token] || $token < 0 || \
+                $token >= [dict get [llama::vocab $h info] n_vocab]} {
+                set validSuppressed 0
+                break
+            }
+        }
+        list [expr {$suppressed eq $expectedSuppressed && $validSuppressed}] \
+            [expr {[llength [lsort -unique $suppressed]] == [llength $suppressed]}] \
+            [string is integer -strict [dict get [llama::vocab $h special] nl]] \
             [expr {[llength $ids] > 0}] \
             [expr {[string trim [llama::detokenize $h $ids]] eq "hello"}] \
             [expr {![catch {llama::vocab $h suppress}]}]
     } finally {
         llama::free $h
     }
-} -result {1 1 1 1}
+} -result {1 1 1 1 1 1}
 
 # --- P3. Capture failures before cleanupTests and return the process status
 set failed $::tcltest::numTests(Failed)

@@ -32,7 +32,9 @@
 #    The first argument selects the package directory (default build/local). TCLLLAMA_TEST_MODEL
 #    selects the fixture. Use a causal decoder with compatible native layout and short
 #    tokenization for the small prefill batches. Context and sequence round trips use the same
-#    model or a context built from the same model handle.
+#    model or a context built from the same model handle. The optional
+#    TCLLLAMA_TEST_OTHER_MODEL selects a second decoder with different weights,
+#    identical KV geometry and a compatible vocabulary for the identity case.
 #
 # ------------------------------------------------------------------------
 # Usage:
@@ -65,11 +67,19 @@ package require tcltest 2
 namespace import ::tcltest::test
 lappend auto_path $packageDir
 package require tclllama 0.1.0
+source [file join [file dirname [info script]] multisequence_fixture.tcl]
 
 # Model cases run only when the selected fixture is an existing file.
 ::tcltest::testConstraint model [expr {
     [info exists ::env(TCLLLAMA_TEST_MODEL)] &&
     [file isfile $::env(TCLLLAMA_TEST_MODEL)]
+}]
+::tcltest::testConstraint other_model [expr {
+    [info exists ::env(TCLLLAMA_TEST_MODEL)] &&
+    [info exists ::env(TCLLLAMA_TEST_OTHER_MODEL)] &&
+    [file isfile $::env(TCLLLAMA_TEST_OTHER_MODEL)] &&
+    [file normalize $::env(TCLLLAMA_TEST_OTHER_MODEL)] ne
+        [file normalize $::env(TCLLLAMA_TEST_MODEL)]
 }]
 
 ##########
@@ -246,8 +256,10 @@ test native-state-context-1.6 {Whole-context multisequence restores remain block
     }]
     try {
         llama::sequence $h create 1
-        set ids0 [llama::tokenize $h {first context sequence}]
-        set ids1 [llama::tokenize $h {second context sequence}]
+        set selected [::tclllama::testfixtures::tokensForBatch $h 32 [list \
+            {{first context sequence} a} {{second context sequence} x}]]
+        set ids0 [lindex [lindex $selected 0] 1]
+        set ids1 [lindex [lindex $selected 1] 1]
         llama::batch_prefill $h [list [list 0 $ids0] [list 1 $ids1]]
         set bytes [llama::state_get $h]
         llama::state_set $h $bytes
@@ -299,28 +311,34 @@ test native-state-context-1.3 {Rejected short state leaves the active context un
     }
 } -result {1 1 1 1}
 
-# Import legacy state and require successful prefill. Restore a binding snapshot and generate,
-# then reimport and clear. Check the flags after restore and clear and the final position.
-test native-state-context-1.4 {clear_cache exits native-only mode and snapshot restore recovers binding state} \
+# Use partial native state to enter the blocked mode, then recover through both exits.
+test native-state-context-1.4 {Snapshot restore and clear_cache recover a blocked handle} \
         -constraints model -body {
     set h [nativeStateLegacyHandle]
     try {
-        llama::prefill $h [llama::tokenize $h {snapshot before native restore}]
+        llama::prefill $h [llama::tokenize $h {snapshot before partial native restore}]
+        set savedPosition [llama::get_context $h]
+        set savedBytes [llama::state_seq_get $h 0]
         llama::snapshot_save $h
-        set bytes [llama::state_get $h]
-        llama::state_set $h $bytes
-        set continued [catch {llama::prefill $h {1}}]
+        set partial [llama::state_seq_get $h 0 -flags partial_only]
+        llama::state_seq_set $h 0 $partial -flags partial_only
+        set blocked [dict get [llama::info $h] native_state_only]
+        set rejected [catch {llama::prefill $h {1}} message]
         llama::snapshot_restore $h
-        set restored [dict get [llama::info $h] native_state_only]
-        set generated [catch {llama::generate $h {continue restored snapshot} -max_tokens 2}]
-        llama::state_set $h $bytes
+        set restored [expr {[llama::get_context $h] == $savedPosition &&
+            [llama::state_seq_get $h 0] eq $savedBytes &&
+            ![dict get [llama::info $h] native_state_only]}]
+        set continued [llama::prefill $h {1}]
+        llama::state_seq_set $h 0 $partial -flags partial_only
+        set blockedAgain [dict get [llama::info $h] native_state_only]
         llama::clear_cache $h
-        set cleared [dict get [llama::info $h] native_state_only]
-        list $continued $restored $generated $cleared [llama::get_context $h]
+        list $blocked $rejected [string match {*Native state*} $message] $restored \
+            [expr {$continued == $savedPosition + 1}] $blockedAgain \
+            [dict get [llama::info $h] native_state_only] [llama::get_context $h]
     } finally {
         llama::free $h
     }
-} -result {0 0 0 0 0}
+} -result {1 1 1 1 1 1 0 0}
 
 # Save a context session file, verify that state_save_file reports token count, compare the
 # returned tokens and position, then exercise new generation.
@@ -377,14 +395,18 @@ test native-state-sequence-1.1 {Sequence state can be restored into a different 
         -options {n_seq_max 2 sequence_sampling true n_batch 16 n_threads 2 n_threads_batch 2}]
     try {
         llama::sequence $h create 1
-        set ids [llama::tokenize $h {sequence state copied to another ID}]
+        set selected [::tclllama::testfixtures::tokensForBatch $h 16 [list \
+            {{sequence state copied to another ID} a}]]
+        set ids [lindex [lindex $selected 0] 1]
         llama::sequence $h prefill 0 $ids
         set bytes [llama::state_seq_get $h 0]
         set emptySize [llama::state_seq_size $h 1]
         set restoredBytes [llama::state_seq_set $h 1 $bytes]
         set destSize [llama::state_seq_size $h 1]
         set restoredPosition [dict get [llama::sequence $h info 1] n_past]
-        llama::sequence $h prefill 1 [llama::tokenize $h {append after native sequence restore}]
+        set append [::tclllama::testfixtures::tokensForBatch $h 16 [list \
+            {{append after native sequence restore} x}]]
+        llama::sequence $h prefill 1 [lindex [lindex $append 0] 1]
         list [expr {$restoredBytes == [string length $bytes]}] \
             [expr {$destSize == [string length $bytes]}] \
             [expr {$emptySize < $destSize}] \
@@ -404,7 +426,9 @@ test native-state-sequence-1.2 {Extended partial-only state flags are exposed; d
         -options {n_seq_max 2 n_batch 16 n_threads 2 n_threads_batch 2}]
     try {
         llama::sequence $h create 1
-        llama::sequence $h prefill 0 [llama::tokenize $h {partial only state flag}]
+        set selected [::tclllama::testfixtures::tokensForBatch $h 16 [list \
+            {{partial only state flag} a}]]
+        llama::sequence $h prefill 0 [lindex [lindex $selected 0] 1]
         set size [llama::state_seq_size $h 0 -flags partial_only]
         set data [llama::state_seq_get $h 0 -flags swa_only]
         set badFlags [catch {llama::state_seq_get $h 0 -flags on_device} message]
@@ -428,13 +452,16 @@ test native-state-sequence-file-1.1 {Sequence state file returns tokens and rest
     set path [nativeStateTempPath]
     try {
         llama::sequence $h create 1
-        set ids [llama::tokenize $h {sequence native state file}]
+        set selected [::tclllama::testfixtures::tokensForBatch $h 16 [list \
+            {{sequence native state file} a}]]
+        set ids [lindex [lindex $selected 0] 1]
         llama::sequence $h prefill 0 $ids
         set written [llama::state_seq_save_file $h 0 $path $ids]
         set result [llama::state_seq_load_file $h 1 $path]
         set restoredPosition [dict get [llama::sequence $h info 1] n_past]
         llama::sequence $h prefill 1 \
-            [llama::tokenize $h {append after native sequence file restore}]
+            [lindex [lindex [::tclllama::testfixtures::tokensForBatch $h 16 [list \
+                {{append after native sequence file restore} x}]] 0] 1]
         llama::sequence $h generate 1 -max_tokens 1
         list [expr {$written > [llength $ids]}] \
             [expr {[dict get $result tokens] eq $ids}] \
@@ -494,24 +521,199 @@ test native-state-sequence-1.5 {Single-sequence native restore accepts new promp
     }
 } -result {1 0 1}
 
-# Reject an unregistered source ID and malformed destination bytes. Compare source info after
-# failure. This case does not compare the destination state.
-test native-state-sequence-1.3 {Invalid IDs and bytes fail before replacing active context state} \
+# Populate distinct source and destination states and compare both after rejection.
+test native-state-sequence-1.3 {Invalid IDs and bytes preserve source and destination} \
         -constraints model -body {
     set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 \
         -options {n_seq_max 2 n_batch 16 n_threads 2 n_threads_batch 2}]
     try {
         llama::sequence $h create 1
-        llama::sequence $h prefill 0 [llama::tokenize $h {sequence state before failure}]
-        set before [llama::sequence $h info 0]
+        llama::sequence $h prefill 0 {1 3 4 5}
+        llama::sequence $h prefill 1 {1 6 7}
+        set source [llama::sequence $h info 0]
+        set sourceBytes [llama::state_seq_get $h 0]
+        set destination [llama::sequence $h info 1]
+        set destinationBytes [llama::state_seq_get $h 1]
         set badId [catch {llama::state_seq_get $h 2}]
         set badState [catch {llama::state_seq_set $h 1 [binary format H* 01]} message]
         list $badId $badState [string match {*rejected or incompletely read*} $message] \
-            [expr {$before eq [llama::sequence $h info 0]}]
+            [expr {$source eq [llama::sequence $h info 0] &&
+                $sourceBytes eq [llama::state_seq_get $h 0]}] \
+            [expr {$destination eq [llama::sequence $h info 1] &&
+                $destinationBytes eq [llama::state_seq_get $h 1]}] \
+            [llama::sequence $h prefill 1 {8}]
     } finally {
         llama::free $h
     }
-} -result {1 1 1 1}
+} -result {1 1 1 1 1 4}
+
+# A sparse state shares the dense state's endpoints and file token count.
+test native-state-continuity-1.1 {All legacy native imports block a prefix with an interior hole} \
+        -constraints model -body {
+    set h [nativeStateLegacyHandle]
+    set session [nativeStateTempPath]
+    set sequence [nativeStateTempPath]
+    try {
+        set ids {1 3 4 5 6 7}
+        llama::prefill $h $ids
+        llama::snapshot_save $h
+        set dense [llama::state_seq_get $h 0]
+        set edit [llama::sequence $h memory rm 0 2 4]
+        set whole [llama::state_get $h]
+        set sparse [llama::state_seq_get $h 0]
+        llama::state_save_file $h $session $ids
+        llama::state_seq_save_file $h 0 $sequence $ids
+        set cases [list [list llama::state_set $h $whole] \
+            [list llama::state_seq_set $h 0 $sparse] \
+            [list llama::state_load_file $h $session] \
+            [list llama::state_seq_load_file $h 0 $sequence]]
+        set results [list [dict get $edit synchronized] \
+            [expr {[string length $sparse] < [string length $dense]}]]
+        foreach import $cases {
+            llama::snapshot_restore $h
+            {*}$import
+            set memory [llama::memory_info $h]
+            lappend results [list [dict get [llama::info $h] native_state_only] \
+                [dict get $memory pos_min] [dict get $memory pos_max] \
+                [catch {llama::prefill $h {8}}] [catch {llama::memory_truncate $h 2}] \
+                [catch {llama::snapshot_save $h}] \
+                [expr {[llama::state_seq_get $h 0] eq $sparse}]]
+        }
+        llama::snapshot_restore $h
+        set shortened [llama::memory_truncate $h 4]
+        set appended [llama::prefill $h {8}]
+        lappend results $shortened $appended
+    } finally {
+        file delete -force -- $session $sequence
+        llama::free $h
+    }
+} -result {0 1 {1 0 5 1 1 1 1} {1 0 5 1 1 1 1} {1 0 5 1 1 1 1} {1 0 5 1 1 1 1} 4 5}
+
+# Test a nonzero destination with an independent native stream and recover its dense snapshot.
+test native-state-continuity-1.2 {Sparse sequence import preserves the multisequence guard} \
+        -constraints model -body {
+    set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 -options {
+        n_seq_max 2 n_batch 16 n_threads 2 n_threads_batch 2 kv_unified false
+    }]
+    try {
+        llama::sequence $h create 1
+        llama::sequence $h prefill 1 {1 3 4 5 6 7}
+        set dense [llama::state_seq_get $h 1]
+        llama::snapshot_save $h
+        llama::sequence $h memory rm 1 2 4
+        set sparse [llama::state_seq_get $h 1]
+        llama::snapshot_restore $h
+        llama::state_seq_set $h 1 $sparse
+        set native [lindex [dict get [llama::sequence $h memory info 1] sequences] 0]
+        set blocked [list [dict get [llama::info $h] native_state_only] \
+            [dict get $native pos_min] [dict get $native pos_max] \
+            [catch {llama::batch_prefill $h {{1 {8}}}}] [catch {llama::snapshot_save $h}]]
+        llama::snapshot_restore $h
+        list $blocked [expr {$dense eq [llama::state_seq_get $h 1]}] \
+            [dict get [llama::info $h] native_state_only] \
+            [llama::sequence $h prefill 1 {8}]
+    } finally {
+        llama::free $h
+    }
+} -result {{1 0 5 1 1} 1 0 7}
+
+# Division produces repeated positions. Match the dense cell count while
+# removing interior positions and confirm the native-only guard still applies.
+test native-state-continuity-1.3 {Repeated cells cannot disguise an interior hole} \
+        -constraints model -body {
+    set h [nativeStateLegacyHandle]
+    try {
+        llama::prefill $h {1 3 4 5 6}
+        set denseSize [llama::state_seq_size $h 0]
+        llama::clear_cache $h
+        llama::prefill $h {1 3 4 5 6 7 8 9}
+        llama::sequence $h memory div 0 0 -1 2
+        llama::prefill $h {10}
+        set divided [llama::state_get $h]
+        llama::state_set $h $divided
+        set covered [dict get [llama::info $h] native_state_only]
+        llama::sequence $h memory rm 0 1 3
+        set sparseSize [llama::state_seq_size $h 0]
+        set sparse [llama::state_get $h]
+        llama::state_set $h $sparse
+        set memory [llama::memory_info $h]
+        list $covered [expr {$denseSize == $sparseSize}] [dict get $memory pos_min] \
+            [dict get $memory pos_max] [dict get [llama::info $h] native_state_only] \
+            [catch {llama::prefill $h {11}}]
+    } finally {
+        llama::free $h
+    }
+} -result {0 1 0 4 1 1}
+
+# Capture the range, options and native bytes before rejecting the zero-token prompt.
+test native-state-transition-1.1 {An empty prompt after prefill preserves active state} \
+        -constraints model -body {
+    set h [nativeStateLegacyHandle]
+    try {
+        llama::prefill $h {1 3 4 5}
+        set context [llama::memory_info $h]
+        set bytes [llama::state_get $h]
+        set sampling [dict get [llama::info $h] sampling]
+        set failed [catch {llama::generate $h {} -options {temperature 0.25}} message]
+        set unchanged [expr {$context eq [llama::memory_info $h] &&
+            $bytes eq [llama::state_get $h] && $sampling eq [dict get [llama::info $h] sampling]}]
+        list $failed $message $unchanged [llama::prefill $h {6}]
+    } finally {
+        llama::free $h
+    }
+} -result {1 {Prompt must produce at least one token} 1 5}
+
+# Verify the pending guard is active, then verify export without an intervening decode.
+test native-state-transition-1.2 {Legacy snapshot restore clears a pending native KV edit} \
+        -constraints model -body {
+    set h [nativeStateLegacyHandle]
+    try {
+        llama::prefill $h {1 3 4 5 6}
+        set bytes [llama::state_seq_get $h 0]
+        llama::snapshot_save $h
+        set edit [llama::sequence $h memory add 0 0 -1 -2]
+        set denied [catch {llama::state_seq_get $h 0}]
+        llama::snapshot_restore $h
+        list [dict get $edit pending] $denied \
+            [dict get [llama::sequence $h memory info 0] pending] \
+            [expr {$bytes eq [llama::state_seq_get $h 0]}] [llama::prefill $h {7}]
+    } finally {
+        llama::free $h
+    }
+} -result {1 1 0 1 6}
+
+# Native formats accept compatible layout across different weights. Only exercise import;
+# a decoded result would not authenticate the producer or validate the inherited KV.
+test native-state-identity-1.1 {Compatible native state formats carry no binding weight identity} \
+        -constraints {model other_model} -body {
+    set source [nativeStateLegacyHandle]
+    set destination [llama::init $::env(TCLLLAMA_TEST_OTHER_MODEL) 512 -options {
+        n_threads 2 n_threads_batch 2
+    }]
+    set session [nativeStateTempPath]
+    set sequence [nativeStateTempPath]
+    try {
+        set ids {1 3 4 5}
+        llama::prefill $source $ids
+        set whole [llama::state_get $source]
+        set single [llama::state_seq_get $source 0]
+        llama::state_save_file $source $session $ids
+        llama::state_seq_save_file $source 0 $sequence $ids
+        set wholeRead [llama::state_set $destination $whole]
+        set seqRead [llama::state_seq_set $destination 0 $single]
+        set wholeFile [llama::state_load_file $destination $session]
+        set seqFile [llama::state_seq_load_file $destination 0 $sequence]
+        list [expr {$wholeRead == [string length $whole]}] \
+            [expr {$seqRead == [string length $single]}] \
+            [expr {[dict get $wholeFile tokens] eq $ids}] \
+            [expr {[dict get $seqFile tokens] eq $ids}] \
+            [llama::get_context $destination] [dict get [llama::info $destination] native_state_only]
+    } finally {
+        file delete -force -- $session $sequence
+        llama::free $destination
+        llama::free $source
+    }
+} -result {1 1 1 1 4 0}
 
 # Try native state export during an output callback and require the busy diagnostic.
 test native-state-busy-1.1 {Native state methods reject callback re-entry} -constraints model -body {

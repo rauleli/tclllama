@@ -31,7 +31,8 @@
 # ------------------------------------------------------------------------
 #    The first argument selects the package directory (default build/lab-testing, relative to
 #    the working directory). model requires an existing TCLLLAMA_TEST_MODEL file.
-#    fault_injection requires the TCLLLAMA_TESTING build exposing fail_next. Use a generative
+#    fault_injection requires the TCLLLAMA_TESTING build exposing fail_next.
+#    TCLLLAMA_TEST_EMBEDDING_MODEL selects a compatible decoder embedding fixture. Use a generative
 #    GGUF whose shared recovery prompt fits twice within the 32-token batch.
 #
 # ------------------------------------------------------------------------
@@ -63,10 +64,15 @@ package require tcltest 2
 namespace import ::tcltest::test
 lappend auto_path $packageDir
 package require tclllama 0.1.0
+source [file join [file dirname [info script]] multisequence_fixture.tcl]
 
 # Model cases require the environment path to name an existing file.
 ::tcltest::testConstraint model [expr {[info exists ::env(TCLLLAMA_TEST_MODEL)] &&
     [file isfile $::env(TCLLLAMA_TEST_MODEL)]}]
+::tcltest::testConstraint embedding_model [expr {
+    [info exists ::env(TCLLLAMA_TEST_EMBEDDING_MODEL)] &&
+    [file isfile $::env(TCLLLAMA_TEST_EMBEDDING_MODEL)]
+}]
 # Production builds omit this test hook and skip all fault cases.
 ::tcltest::testConstraint fault_injection \
     [expr {[llength [info commands ::tclllama::test::fail_next]] == 1}]
@@ -156,10 +162,12 @@ proc failureTestPrefill {handle {prompt {controlled fault path}}} {
 #    llama::sequence, llama::tokenize and llama::batch_prefill.
 #
 # Preconditions:
-#    Two copies of the tokenized shared recovery prompt must fit in n_batch (32).
+#    At least one prompt candidate must tokenize to no more than half of n_batch (32).
 proc failureTestPrefillBoth {handle} {
     llama::sequence $handle create 1
-    set tokens [llama::tokenize $handle {shared recovery prompt}]
+    set selected [::tclllama::testfixtures::tokensForBatch $handle 32 [list \
+        {a Hello {shared recovery prompt}} {x Hello {shared recovery prompt}}]]
+    set tokens [lindex [lindex $selected 0] 1]
     llama::batch_prefill $handle [list [list 0 $tokens] [list 1 $tokens]]
     return $tokens
 }
@@ -207,6 +215,36 @@ test failure-1.2 {Post-copy verification failure invokes the documented global r
         llama::free $h
     }
 } -result {1 {Injected post-copy verification failure; all sequences reset} 1 0 1 1}
+
+# Throw after the native fork may have changed memory. Verify command deletion,
+# a stale handle rejection and release of the context's retained model reference.
+test failure-1.7 {An exception on the native fork path closes and disposes of its handle} \
+    -constraints {model fault_injection} -body {
+    set model [llama::model_load $::env(TCLLLAMA_TEST_MODEL)]
+    set h [llama::context_create $model 512 -options {
+        n_seq_max 2 n_batch 32 n_threads 2 n_threads_batch 2 kv_unified false
+    }]
+    try {
+        llama::sequence $h prefill 0 {1 3 4 5}
+        set retained [catch {llama::model_free $model} retainedMessage]
+        ::tclllama::test::fail_next fork_native_exception
+        set failed [catch {llama::sequence $h fork 0 1} message]
+        set gone [expr {[namespace which -command $h] eq ""}]
+        set stale [catch {llama::sequence $h info 0} staleMessage]
+        set next [llama::context_create $model 512 -options {n_threads 2 n_threads_batch 2}]
+        try {
+            set position [llama::prefill $next {1 3 4}]
+        } finally {
+            llama::context_free $next
+        }
+        set released [catch {llama::model_free $model}]
+        list $retained [string match {*still reference*} $retainedMessage] \
+            $failed $message $gone $stale $staleMessage $position $released
+    } finally {
+        catch {llama::context_free $h}
+        catch {llama::model_free $model}
+    }
+} -result {1 1 1 {Native fork failed; handle closed} 1 1 {Invalid handle} 3 0}
 
 # Inject sequence decode failure in a forked context, check both positions reset and verify
 # generation after re-prefill.
@@ -300,6 +338,251 @@ test failure-1.6 {Failure immediately before context swap preserves active state
         llama::free $h
     }
 } -result {1 {Injected failure before replacing active context} 1 1}
+
+# A rejected legacy restore must keep the pending KV guard until successful publication.
+test failure-1.8 {A failed snapshot restore preserves a pending legacy edit} \
+    -constraints {model fault_injection} -body {
+    set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 -options {n_threads 2 n_threads_batch 2}]
+    try {
+        llama::prefill $h {1 3 4 5 6}
+        llama::snapshot_save $h
+        llama::sequence $h memory add 0 0 -1 -2
+        set before [llama::sequence $h memory info 0]
+        ::tclllama::test::fail_next snapshot_before_swap
+        set failed [catch {llama::snapshot_restore $h} message]
+        set unchanged [expr {$before eq [llama::sequence $h memory info 0]}]
+        set denied [catch {llama::state_get $h}]
+        llama::snapshot_restore $h
+        set pending [dict get [llama::sequence $h memory info 0] pending]
+        list $failed $message $unchanged $denied $pending [llama::get_context $h]
+    } finally {
+        llama::free $h
+    }
+} -result {1 {Injected failure before replacing active context} 1 1 0 5}
+
+# Check both batch allocation stages across all three legacy prompt entry points.
+foreach {point pattern} {
+    batch_outer_arrays {*native token batch}
+    batch_row_storage {*native batch sequence IDs}
+} {
+    test failure-batch-legacy-$point {Prompt acquisition failures preserve the active context} \
+            -constraints {model fault_injection} -body {
+        set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 \
+            -options {n_threads 2 n_threads_batch 2}]
+        try {
+            llama::prefill $h {1 3 4}
+            set before [llama::state_get $h]
+            set options [dict get [llama::info $h] sampling]
+            set original [::tclllama::test::batch_resources]
+            set messages [list [dict create role user content {hello world}]]
+            set checks {}
+            foreach command [list [list llama::prefill $h {5 6}] \
+                    [list llama::generate $h hello -reset true -max_tokens 2] \
+                    [list llama::chat $h $messages -options {temperature 0.2}]] {
+                ::tclllama::test::fail_next $point
+                lappend checks [catch {{*}$command} message] [string match $pattern $message]
+                lappend checks [expr {$before eq [llama::state_get $h] &&
+                    $options eq [dict get [llama::info $h] sampling] &&
+                    [llama::get_context $h] == 3 &&
+                    $original eq [::tclllama::test::batch_resources]}]
+            }
+            list $checks [llama::prefill $h {7}]
+        } finally {
+            llama::free $h
+        }
+    } -result {{1 1 1 1 1 1 1 1 1} 4}
+
+    test failure-batch-multi-$point {Rejected batches leave both branches and samplers intact} \
+            -constraints {model fault_injection} -body {
+        set h [failureTestHandle]
+        try {
+            failureTestPrefillBoth $h
+            llama::snapshot_save $h
+            set overrides {0 {temperature 0 seed 1} 1 {temperature 0 seed 2}}
+            set expected [llama::batch_step $h {0 1} -options $overrides]
+            llama::snapshot_restore $h
+            set source [llama::sequence $h info 0]
+            set destination [llama::sequence $h info 1]
+            set before [llama::state_get $h]
+            set original [::tclllama::test::batch_resources]
+            set checks {}
+            foreach command [list [list llama::sequence $h prefill 1 {5 6}] \
+                    [list llama::batch_prefill $h {{0 {5}} {1 {6}}}] \
+                    [list llama::batch_step $h {0 1} -options $overrides]] {
+                ::tclllama::test::fail_next $point
+                lappend checks [catch {{*}$command} message] [string match $pattern $message]
+                lappend checks [expr {$before eq [llama::state_get $h] &&
+                    $source eq [llama::sequence $h info 0] &&
+                    $destination eq [llama::sequence $h info 1] &&
+                    $original eq [::tclllama::test::batch_resources]}]
+            }
+            set recovered [llama::batch_step $h {0 1} -options $overrides]
+            list $checks [dict get $recovered decoded_tokens] [expr {$expected eq $recovered}]
+        } finally {
+            llama::free $h
+        }
+    } -result {{1 1 1 1 1 1 1 1 1} 2 1}
+}
+
+# Reject a fully constructed replacement at the last preparation point. The
+# prior chain must still continue the trajectory saved with the old grammar.
+test failure-sampling-3.1 {Sampler and options commit together after preparation} \
+        -constraints {model fault_injection} -body {
+    set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 -options {
+        n_threads 2 n_threads_batch 2}]
+    try {
+        llama::generate $h hello -options {
+            grammar {root ::= "123456789012345678901234567890"} temperature 0 seed 7} -max_tokens 2
+        llama::snapshot_save $h
+        set expected [llama::generate $h continue -max_tokens 2]
+        llama::snapshot_restore $h
+        set options [dict get [llama::info $h] sampling]
+        set before [llama::state_get $h]
+        set original [::tclllama::test::batch_resources]
+        set replacement {temperature 0.2 seed 1 grammar {root ::= [a-z]{80}}
+            dry_multiplier 0.5 dry_sequence_breakers {alpha beta}}
+        set messages [list [dict create role user content hello]]
+        set checks {}
+        foreach command [list [list llama::generate $h other -reset true -options $replacement] \
+                [list llama::chat $h $messages -options $replacement]] {
+            ::tclllama::test::fail_next sampling_before_install
+            lappend checks [catch {{*}$command} message] [string match {*bad_alloc*} $message]
+            lappend checks [expr {$options eq [dict get [llama::info $h] sampling] &&
+                $before eq [llama::state_get $h] &&
+                $original eq [::tclllama::test::batch_resources]}]
+        }
+        set recovered [llama::generate $h continue -max_tokens 2]
+        list $checks [expr {[string length $expected] > 0 && $expected eq $recovered}]
+    } finally {
+        llama::free $h
+    }
+} -result {{1 1 1 1 1 1} 1}
+
+# Reject option-copy preparation after loading bytes or file data into a clone.
+test failure-sampling-3.2 {Continuation preparation failure preserves both live sequences} \
+        -constraints {model fault_injection} -body {
+    set h [failureTestHandle]
+    set channel [file tempfile path]
+    close $channel
+    try {
+        llama::sequence $h create 1
+        set tokens {1 3 4 5}
+        llama::sequence $h prefill 0 $tokens
+        llama::sequence $h prefill 1 {1 6 7}
+        set source [llama::state_seq_get $h 0]
+        set dest [llama::state_seq_get $h 1]
+        set info [llama::sequence $h info 1]
+        llama::state_seq_save_file $h 0 $path $tokens
+        set original [::tclllama::test::batch_resources]
+        set checks {}
+        foreach command [list [list llama::state_seq_set $h 1 $source] \
+                [list llama::state_seq_load_file $h 1 $path]] {
+            ::tclllama::test::fail_next sequence_resume_options
+            lappend checks [catch {{*}$command} message] \
+                [string match {*prepare fresh sampler*} $message]
+            lappend checks [expr {$source eq [llama::state_seq_get $h 0] &&
+                $dest eq [llama::state_seq_get $h 1] && $info eq [llama::sequence $h info 1] &&
+                $original eq [::tclllama::test::batch_resources]}]
+        }
+        set result [llama::state_seq_load_file $h 1 $path]
+        list $checks [expr {[dict get $result tokens] eq $tokens}] \
+            [llama::sequence $h prefill 1 {8}]
+    } finally {
+        file delete -- $path
+        llama::free $h
+    }
+} -result {{1 1 1 1 1 1} 1 5}
+
+# Fail while copying a chat message and later while copying options for a replacement
+# snapshot. A saved snapshot must remain usable after both errors.
+test failure-options-3.1 {Chat and snapshot copies unwind without publishing state} \
+        -constraints {model fault_injection} -body {
+    set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 -options {
+        n_threads 2 n_threads_batch 2}]
+    try {
+        llama::prefill $h {1 3 4 5}
+        llama::snapshot_save $h
+        llama::prefill $h {6}
+        set before [llama::state_get $h]
+        set original [::tclllama::test::batch_resources]
+        set messages [list [dict create role user content hello]]
+        ::tclllama::test::fail_next chat_message_copy
+        set chatFailed [catch {llama::chat $h $messages} chatMessage]
+        ::tclllama::test::fail_next snapshot_options
+        set snapshotFailed [catch {llama::snapshot_save $h} snapshotMessage]
+        set unchanged [expr {$original eq [::tclllama::test::batch_resources] &&
+            $before eq [llama::state_get $h] && [llama::get_context $h] == 5}]
+        llama::snapshot_restore $h
+        set position [llama::get_context $h]
+        set result [llama::chat $h $messages -max_tokens 1 -details true]
+        list $chatFailed [string match {Could not prepare chat:*} $chatMessage] \
+            $snapshotFailed [string match {*bad_alloc*} $snapshotMessage] $unchanged \
+            $position [dict exists $result output]
+    } finally {
+        llama::free $h
+    }
+} -result {1 1 1 1 1 4 1}
+
+# Failed DRY defaults initialization must release the acquired model reference
+# and leave no visible handle, including when legacy init owns the model.
+test failure-options-3.2 {Context creation releases a retained model on DRY allocation failure} \
+        -constraints {model fault_injection} -body {
+    set model [llama::model_load $::env(TCLLLAMA_TEST_MODEL)]
+    set before [lsort [info commands {::llama[0-9]*}]]
+    try {
+        set checks {}
+        foreach command [list [list llama::context_create $model 512] \
+                [list llama::init $::env(TCLLLAMA_TEST_MODEL) 512]] {
+            ::tclllama::test::fail_next context_dry_options
+            lappend checks [catch {{*}$command} message] \
+                [string match {Could not prepare context:*} $message] \
+                [expr {$before eq [lsort [info commands {::llama[0-9]*}]]}]
+        }
+        set context [llama::context_create $model 512 -options {n_threads 2 n_threads_batch 2}]
+        set position [llama::prefill $context {1 3}]
+        llama::context_free $context
+        set released [catch {llama::model_free $model}]
+        list $checks $position $released
+    } finally {
+        catch {llama::model_free $model}
+    }
+} -result {{1 1 1 1 1 1} 2 0}
+
+# Test both allocation failures before evaluation and one conversion exception
+# after the first vector has been appended to the private Tcl result.
+test failure-embedding-3.1 {Embedding batch failures release resources and publish no partial result} \
+        -constraints {embedding_model fault_injection} -body {
+    set model [llama::model_load $::env(TCLLLAMA_TEST_EMBEDDING_MODEL)]
+    try {
+        set h [llama::embedding_context_create $model 512 -options {
+            pooling_type mean n_seq_max 2 n_batch 64 n_ubatch 64 n_threads 2 n_threads_batch 2}]
+        try {
+            set texts {{first text} {second text}}
+            set expected [llama::embed_batch $h $texts -format f32le]
+            set checks {}
+            foreach {point pattern evaluations} {
+                batch_outer_arrays {*native token batch} 0
+                batch_row_storage {*native batch sequence IDs} 0
+                embed_batch_result {*bad_alloc*} 1
+            } {
+                set before [::tclllama::test::batch_resources]
+                ::tclllama::test::fail_next $point
+                lappend checks [catch {llama::embed_batch $h $texts -format f32le} message] \
+                    [string match $pattern $message]
+                set after [::tclllama::test::batch_resources]
+                lappend checks [expr {[dict get $after blocks] == [dict get $before blocks] &&
+                    [dict get $after tcl_refs] == [dict get $before tcl_refs] &&
+                    [dict get $after evaluations] - [dict get $before evaluations] == $evaluations}]
+            }
+            list $checks [expr {[llength $expected] == 2 &&
+                $expected eq [llama::embed_batch $h $texts -format f32le]}]
+        } finally {
+            llama::context_free $h
+        }
+    } finally {
+        llama::model_free $model
+    }
+} -result {{1 1 1 1 1 1 1 1 1} 1}
 
 # --- P3. Write Tcltest results and exit with the captured failure status
 set failed $::tcltest::numTests(Failed)

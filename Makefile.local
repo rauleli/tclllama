@@ -19,8 +19,8 @@ all: $(BUILD_DIR)/tclllama.so $(BUILD_DIR)/pkgIndex.tcl
 schema-adapter-test: $(BUILD_DIR)/schema-adapter-test
 	$(BUILD_DIR)/schema-adapter-test
 
-$(BUILD_DIR)/schema-adapter-test: tests/schema_adapter.cpp $(SCHEMA_OBJECTS) $(LLAMA_ARCHIVES) | $(BUILD_DIR)
-	$(CXX) $(CPPFLAGS) -std=c++17 -Wl,--gc-sections "$<" $(SCHEMA_OBJECTS) -Wl,--start-group $(LLAMA_ARCHIVES) -Wl,--end-group -fopenmp -ldl -lpthread -lm -o "$@"
+$(BUILD_DIR)/schema-adapter-test: tests/schema_adapter.cpp tests/test_check.h $(SCHEMA_OBJECTS) $(LLAMA_ARCHIVES) | $(BUILD_DIR)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -std=c++17 -Wl,--gc-sections "$<" $(SCHEMA_OBJECTS) -Wl,--start-group $(LLAMA_ARCHIVES) -Wl,--end-group -fopenmp -ldl -lpthread -lm -o "$@"
 
 # Synthetic native sampler history regression; no model is required.
 sampler-history-test: $(BUILD_DIR)/sampler-history-test
@@ -38,13 +38,13 @@ gguf-fixture: $(BUILD_DIR)/gguf-fixture
 $(BUILD_DIR)/gguf-fixture: tests/gguf_fixture.cpp $(LLAMA_ARCHIVES) | $(BUILD_DIR)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -std=c++11 "$<" -Wl,--start-group $(LLAMA_ARCHIVES) -Wl,--end-group -fopenmp -ldl -lpthread -lm -o "$@"
 
-$(BUILD_DIR)/sampler-history-test: tests/sampler_history.cpp $(LLAMA_ARCHIVES) | $(BUILD_DIR)
+$(BUILD_DIR)/sampler-history-test: tests/sampler_history.cpp tests/test_check.h $(LLAMA_ARCHIVES) | $(BUILD_DIR)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -std=c++11 "$<" -Wl,--start-group $(LLAMA_ARCHIVES) -Wl,--end-group -fopenmp -ldl -lpthread -lm -o "$@"
 
-$(BUILD_DIR)/logit-bias-test: tests/logit_bias.cpp generic/sampling_guard.h $(LLAMA_ARCHIVES) | $(BUILD_DIR)
+$(BUILD_DIR)/logit-bias-test: tests/logit_bias.cpp tests/test_check.h generic/sampling_guard.h $(LLAMA_ARCHIVES) | $(BUILD_DIR)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -std=c++11 "$<" -Wl,--start-group $(LLAMA_ARCHIVES) -Wl,--end-group -fopenmp -ldl -lpthread -lm -o "$@"
 
-$(BUILD_DIR)/sampling-strategies-test: tests/sampling_strategies.cpp $(LLAMA_ARCHIVES) | $(BUILD_DIR)
+$(BUILD_DIR)/sampling-strategies-test: tests/sampling_strategies.cpp tests/test_check.h $(LLAMA_ARCHIVES) | $(BUILD_DIR)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -std=c++11 "$<" -Wl,--start-group $(LLAMA_ARCHIVES) -Wl,--end-group -fopenmp -ldl -lpthread -lm -o "$@"
 
 $(BUILD_DIR):
@@ -78,5 +78,5 @@ $(BUILD_DIR)/lora-fixture: tests/lora_fixture.cpp $(LLAMA_ARCHIVES) | $(BUILD_DI
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) "$<" -Wl,--start-group $(LLAMA_ARCHIVES) -Wl,--end-group -fopenmp -ldl -lpthread -lm -o "$@"
 
 # Run the probe explicitly with a GGUF path; it is not part of model-free checks.
-$(BUILD_DIR)/control-vector-test: tests/control_vector.cpp $(LLAMA_ARCHIVES) | $(BUILD_DIR)
+$(BUILD_DIR)/control-vector-test: tests/control_vector.cpp tests/test_check.h $(LLAMA_ARCHIVES) | $(BUILD_DIR)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) "$<" -Wl,--start-group $(LLAMA_ARCHIVES) -Wl,--end-group -fopenmp -ldl -lpthread -lm -o "$@"

@@ -11,21 +11,21 @@
  *     and run ./stream-buffer-test.
  * Lifecycle: Each scenario initializes its own TextBuffer, pushes byte spans, and flushes
  *     with finish. Buffers and strings are destroyed on return.
- * Restrictions: Run with assertions enabled. No interpreter, model, callback or concurrent
+ * Restrictions: Run with runtime checks enabled. No interpreter, model, callback or concurrent
  *     access is used.
  *
  * ========================================================================
  */
 #include "../generic/stream_buffer.h"
-#include <cassert>
+#include "test_check.h"
 #include <string>
 
 // ---------- Directed scenarios ----------
 
 /**
  * @brief Check streaming text assembly and termination with synthetic byte pieces.
- * @retval 0 The five assembled-output scenarios passed with assertions enabled.
- * @note A failed assertion aborts. Standard library allocation exceptions are uncaught.
+ * @retval 0 The five assembled-output scenarios passed with runtime checks enabled.
+ * @note A failed runtime check exits nonzero. Standard library allocation exceptions are uncaught.
  * @par Ownership
  * Each buffer owns its retained bytes. Input spans are borrowed for push calls.
  * The output string owns the chunks accumulated for comparison.
@@ -42,31 +42,31 @@ int main() {
     TextBuffer utf;
     std::string text;
     text += utf.push("A\xf0\x9f", 3);
-    assert(text == "A");
+    TEST_CHECK(text == "A");
     text += utf.push("\x98\x80", 2);
     text += utf.finish();
-    assert(text == "A\xf0\x9f\x98\x80");
+    TEST_CHECK(text == "A\xf0\x9f\x98\x80");
     // --- P2. Recognize a split stop marker and discard subsequent bytes
     TextBuffer marker;
     text = marker.push("hello <|im_", 11);
     text += marker.push("end|>ignored", 12);
     text += marker.finish();
-    assert(marker.stopped() && text == "hello ");
+    TEST_CHECK(marker.stopped() && text == "hello ");
     // --- P3. Flush a partial stop marker as visible text
     TextBuffer partial;
     text = partial.push("visible <end", 12);
     text += partial.finish();
-    assert(text == "visible <end");
+    TEST_CHECK(text == "visible <end");
     // --- P4. Retain all 1000 bytes of an ordinary long piece
     TextBuffer long_piece;
     std::string long_text(1000, 'x');
     text = long_piece.push(long_text.data(), long_text.size());
     text += long_piece.finish();
-    assert(text == long_text);
+    TEST_CHECK(text == long_text);
     // --- P5. Flush each byte of an incomplete UTF-8 tail as U+FFFD
     TextBuffer incomplete;
     text = incomplete.push("ok\xe2\x82", 4);
     text += incomplete.finish();
-    assert(text == "ok\xef\xbf\xbd\xef\xbf\xbd");
+    TEST_CHECK(text == "ok\xef\xbf\xbd\xef\xbf\xbd");
     return 0;
 }

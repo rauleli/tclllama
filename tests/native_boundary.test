@@ -1,0 +1,247 @@
+# ========================================================================
+# native_boundary.test
+# Project: Tcl-Llama
+# Module: Native tokenizer and embedding boundary regression
+# License: MIT (repository LICENSE).
+#
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Verify that native tokenizer errors and incompatible embedding attention
+#    return through Tcl and that contexts can still be used or released.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest suite. Reports cases and exits nonzero on failures.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest 2, tclllama 0.1.0 and four compatible synthetic GGUFs.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Reads the selected package and model files.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    The tokenizer fixture is a causal decoder with incomplete byte fallback
+#    and a recognized chatml template. The other fixtures are a noncausal
+#    BERT encoder, a causal Llama decoder, and a llama-embed model with a
+#    noncausal default. The three embedding fixtures support MEAN pooling.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh tests/native_boundary.test package-dir tokenizer.gguf encoder.gguf decoder.gguf
+#        llama-embed.gguf
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    P1 loads the package. P2 exercises tokenizer and embedding failures
+#    and successful controls. Each case releases its own handles.
+#    P3 reports the results and exits.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Run in a separate process so a termination remains visible as a test
+#    failure. Vector oracles check shape and consistency, not semantic quality.
+#
+# ========================================================================
+
+# --- P1. Load the package and validate fixture arguments
+if {$argc != 5} {
+    error "usage: native_boundary.test package-dir tokenizer.gguf encoder.gguf decoder.gguf llama-embed.gguf"
+}
+lassign $argv packageDir tokenizerModel encoderModel decoderModel llamaEmbedModel
+foreach modelPath [list $tokenizerModel $encoderModel $decoderModel $llamaEmbedModel] {
+    if {![file isfile $modelPath]} {
+        error "missing test fixture: $modelPath"
+    }
+}
+set argv {}
+set argc 0
+package require tcltest 2
+namespace import ::tcltest::test
+lappend auto_path $packageDir
+package require tclllama 0.1.0
+
+# --- P2. Exercise native failures and valid controls
+# Seed the state with a valid token ID. A failed prompt must preserve the
+# position and permit another prefill on the same handle.
+test native-boundary-tokenize-1.1 {Tokenizer exceptions preserve state} -body {
+    set handle [llama::init $tokenizerModel 512 -options {n_threads 2 n_threads_batch 2}]
+    try {
+        llama::prefill $handle {3}
+        set checks {}
+        set conversation [list [dict create role user content hello]]
+        set invocations [list \
+            [list llama::tokenize $handle hello] \
+            [list llama::generate $handle hello -reset true] \
+            [list llama::chat $handle $conversation]]
+        foreach invocation $invocations {
+            set code [catch $invocation message]
+            lappend checks $code [string match {Native tokenization failed*} $message] \
+                [dict get [llama::info $handle] n_past]
+        }
+        lappend checks [llama::prefill $handle {4}]
+    } finally {
+        llama::free $handle
+    }
+    list $checks [llength [info commands $handle]]
+} -result {{1 1 1 1 1 1 1 1 1 2} 0}
+
+# The first batch text is a recognized special token and the second throws.
+# The same embedding context must still accept the first text afterwards.
+test native-boundary-tokenize-1.2 {Embedding tokenizer errors allow reuse and release} -body {
+    set model [llama::model_load $tokenizerModel]
+    try {
+        set context [llama::embedding_context_create $model 512 -options {
+            attention_type causal pooling_type mean n_seq_max 2 n_batch 64 n_ubatch 64
+            n_threads 2 n_threads_batch 2
+        }]
+        try {
+            set singleCode [catch {llama::embed $context hello} singleMessage]
+            set batchCode [catch {
+                llama::embed_batch $context {<s> hello} -parse_special true -add_special false
+            } batchMessage]
+            set vector [llama::embed $context <s> -parse_special true -add_special false]
+            set dimension [dict get [llama::info $context] model n_embd_out]
+            set singleError [string match {Native tokenization failed*} $singleMessage]
+            set batchError [string match {Native tokenization failed*} $batchMessage]
+            set checks [list $singleCode $singleError $batchCode $batchError \
+                [expr {[llength $vector] == $dimension && $dimension > 0}]]
+        } finally {
+            llama::context_free $context
+        }
+    } finally {
+        llama::model_free $model
+    }
+    list $checks [llength [info commands $context]] [llength [info commands $model]]
+} -result {{1 1 1 1 1} 0 0}
+
+# Check both sides of the attention rule and recover on the same model.
+# Positive cases exercise model defaults and explicit attention.
+foreach {kind modelPath rejected accepted} [list \
+        Decoder $decoderModel non_causal causal \
+        Encoder $encoderModel causal non_causal] {
+    test native-boundary-embeddings-$kind-1.1 {Reject attention mismatch and reuse the model} -body {
+        set model [llama::model_load $modelPath]
+        set options {pooling_type mean n_seq_max 2 n_batch 64 n_ubatch 64
+            n_threads 2 n_threads_batch 2}
+        try {
+            set rejectedOptions [dict replace $options attention_type $rejected]
+            set status [catch {
+                llama::embedding_context_create $model 512 -options $rejectedOptions
+            } diagnostic]
+            if {$status != 1} {
+                llama::context_free $diagnostic
+            }
+            set attentionError "$kind embedding contexts require * attention"
+            set checks [list $status [string match $attentionError $diagnostic]]
+            foreach attention [list model $accepted] {
+                set acceptedOptions [dict replace $options attention_type $attention]
+                set context [llama::embedding_context_create $model 512 -options $acceptedOptions]
+                try {
+                    set text {a short text}
+                    set vector [llama::embed $context $text]
+                    set vectors [llama::embed_batch $context [list $text $text]]
+                    set dimension [dict get [llama::info $context] model n_embd_out]
+                    lappend checks [expr {[llength $vector] == $dimension && $dimension > 0}]
+                    lappend checks [expr {[llength $vectors] == 2 &&
+                        [llength [lindex $vectors 0]] == $dimension &&
+                        [lindex $vectors 0] eq [lindex $vectors 1]}]
+                } finally {
+                    llama::context_free $context
+                }
+            }
+        } finally {
+            llama::model_free $model
+        }
+        list $checks [llength [info commands $model]]
+    } -result {{1 1 1 1 1 1} 0}
+}
+
+# Override the model default to noncausal so the check must use native state.
+test native-boundary-embeddings-decoder-1.2 {Reject an incompatible model attention default} -body {
+    set model [llama::model_load $decoderModel -options {
+        kv_overrides {{llama.attention.causal bool false}}
+    }]
+    try {
+        set status [catch {
+            llama::embedding_context_create $model 512 -options {
+                attention_type model pooling_type mean n_threads 2 n_threads_batch 2
+            }
+        } diagnostic]
+        if {$status != 1} {
+            llama::context_free $diagnostic
+        }
+        set expected {Decoder embedding contexts require causal attention}
+        set checks [list $status [expr {$diagnostic eq $expected}]]
+        set context [llama::embedding_context_create $model 512 -options {
+            attention_type causal pooling_type mean n_threads 2 n_threads_batch 2
+        }]
+        try {
+            lappend checks [expr {[llength [llama::embed $context {a short text}]] > 0}]
+        } finally {
+            llama::context_free $context
+        }
+    } finally {
+        llama::model_free $model
+    }
+    list $checks [llength [info commands $model]]
+} -result {{1 1 1} 0}
+
+# A noncausal llama-embed graph can encode even when the engine reports
+# decoder capability and allocates native inference memory.
+foreach attention {model non_causal} {
+    test native-boundary-llama-embed-$attention-1.1 {Evaluate llama-embed singly and in a batch} -body {
+        set model [llama::model_load $llamaEmbedModel]
+        try {
+            set options {pooling_type mean n_seq_max 2 n_batch 64 n_ubatch 64
+                n_threads 2 n_threads_batch 2}
+            dict set options attention_type $attention
+            set context [llama::embedding_context_create $model 512 -options $options]
+            try {
+                set info [llama::info $context]
+                set input {a short text}
+                set single [llama::embed $context $input]
+                set batch [llama::embed_batch $context [list $input {another input}]]
+                set dimension [dict get $info model n_embd_out]
+                set finite 1
+                foreach vector [linsert $batch 0 $single] {
+                    foreach value $vector {
+                        if {![expr {abs($value) < Inf}]} {
+                            set finite 0
+                        }
+                    }
+                }
+                set maxDifference 0.0
+                foreach a $single b [lindex $batch 0] {
+                    set maxDifference [expr {max($maxDifference, abs($a - $b))}]
+                }
+                set checks [list \
+                    [dict get $info model architecture] \
+                    [dict get $info context effective causal_attn] \
+                    [llength $single] [lmap vector $batch {llength $vector}] \
+                    [expr {$dimension > 0 && [llength $single] == $dimension}] \
+                    $finite [expr {$maxDifference <= 1e-4}]]
+            } finally {
+                llama::context_free $context
+            }
+        } finally {
+            llama::model_free $model
+        }
+        list $checks [llength [info commands $context]] [llength [info commands $model]]
+    } -result {{llama-embed 0 2048 {2048 2048} 1 1 1} 0 0}
+}
+
+# --- P3. Report failures before Tcltest resets its counters
+set failures $::tcltest::numTests(Failed)
+::tcltest::cleanupTests
+exit [expr {$failures != 0}]

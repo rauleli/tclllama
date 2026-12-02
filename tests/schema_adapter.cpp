@@ -10,22 +10,22 @@
  * Usage: Run make -f Makefile.local schema-adapter-test.
  * Lifecycle: The adapter borrows each input and returns an independent grammar string.
  *     Returned temporaries are discarded within the test.
- * Restrictions: Run with assertions enabled. No Tcl interpreter, model, grammar equivalence
+ * Restrictions: Run with runtime checks enabled. No Tcl interpreter, model, grammar equivalence
  *     check or grammar evaluation is involved.
  *
  * ========================================================================
  */
 #include "../generic/schema_adapter.h"
-#include <cassert>
+#include "test_check.h"
 #include <stdexcept>
 
 // ---------- Directed scenarios ----------
 
 /**
  * @brief Check the supported JSON Schema subset with static input strings.
- * @retval 0 All ten rejections and two nonempty grammar checks passed with assertions enabled.
+ * @retval 0 All ten rejections and two nonempty grammar checks passed with runtime checks enabled.
  * @note The rejection loop accepts std::invalid_argument only. Other exceptions are
- *       uncaught, including failures outside that loop. Assertion failures abort.
+ *       uncaught, including failures outside that loop. A failed runtime check exits nonzero.
  * @par Ownership
  * Input strings have static storage. The adapter does not retain them. Grammar
  * strings and caught exception objects are managed by the C++ runtime.
@@ -53,11 +53,11 @@ int main() {
         } catch (const std::invalid_argument &) {
             failed = true;
         }
-        assert(failed);
+        TEST_CHECK(failed);
     }
     // --- P2. Require nonempty output for a string enum and a bounded integer array
-    assert(!ConvertJsonSchema(R"({"type":"string","enum":["a","b"]})").empty());
-    assert(!ConvertJsonSchema(
+    TEST_CHECK(!ConvertJsonSchema(R"({"type":"string","enum":["a","b"]})").empty());
+    TEST_CHECK(!ConvertJsonSchema(
         R"({"type":"array","items":{"type":"integer"},"minItems":1,"maxItems":2})")
             .empty());
     return 0;

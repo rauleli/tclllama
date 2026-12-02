@@ -1,0 +1,218 @@
+#!/usr/bin/env tclsh
+# ========================================================================
+# input_validation.test -- Numeric and text boundary regressions
+# Project: Tcl-Llama
+# Module: Binding regression tests
+# License: MIT (repository LICENSE).
+#
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Exercise exact integer inputs, sampling text, chat and legacy pieces.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest suite.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest 2, a compatible binding and the selected GGUF fixtures.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Reads only the selected package and fixture directories.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    Arguments select the package directory, a causal model, a metadata GGUF,
+#    the 255/256/257 template directory, absent and unsupported template models,
+#    and a decoder with both a zero byte and a 300-byte display piece.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh tests/input_validation.test pkg model metadata templates absent unsupported pieces
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    Load Tcltest and the binding, run tests with isolated contexts, then exit
+#    with the failure status.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    The second-render failure case requires a TCLLLAMA_TESTING build.
+#
+# ========================================================================
+
+if {$argc != 7} {
+    error "usage: input_validation.test package-dir model metadata templates absent unsupported pieces"
+}
+lassign $argv pkg model metadata templates absent unsupported pieces
+set argv {}
+set argc 0
+package require tcltest 2
+namespace import ::tcltest::test
+lappend auto_path $pkg
+package require tclllama 0.1.0
+
+test input-integers-1.1 {Reject wrapped context, sampling and token operands before mutation} -body {
+    set invalid [catch {llama::init $model -4294966784} context]
+    if {!$invalid} {llama::free $context}
+    set badOption [catch {llama::init $model 512 -options {n_batch -4294967264}} context]
+    if {!$badOption} {llama::free $context}
+    set h [llama::init $model 0x200 -options {n_threads 2 n_threads_batch 2}]
+    try {
+        llama::prefill $h {1 0b11 0o4}
+        set bytes [llama::state_get $h]
+        set options [dict get [llama::info $h] sampling]
+        set checks {}
+        foreach command [list [list llama::prefill $h {-4294967295}] \
+                [list llama::generate $h hello -options {seed 4294967295}] \
+                [list llama::generate $h hello -max_tokens -18446744073709551615] \
+                [list llama::detokenize $h {-4294967295}] \
+                [list llama::vocab $h token -4294967295]] {
+            lappend checks [catch {{*}$command}]
+        }
+        list $invalid $badOption $checks [expr {$bytes eq [llama::state_get $h] &&
+            $options eq [dict get [llama::info $h] sampling]}] [llama::prefill $h {0x5}]
+    } finally {llama::free $h}
+} -result {1 1 {1 1 1 1 1} 1 4}
+
+test input-integers-1.2 {GGUF ranges use exact signed-wide values and preserve normal slices} -body {
+    set h [llama::gguf_open $metadata]
+    try {
+        set checks {}
+        foreach operand {-18446744073709551615 18446744073709551615 9223372036854775808 \
+                0xffffffffffffffff -0xffffffffffffffff 18446744073709551617 -9223372036854775808} {
+            lappend checks [catch {llama::gguf $h keys -offset $operand -limit 1}] \
+                [catch {llama::gguf $h keys -limit $operand}]
+        }
+        list $checks [expr {[llama::gguf $h keys -offset 0x0000000000000001 -limit 1] eq
+            [llama::gguf $h keys -offset 1 -limit 1]}] \
+            [expr {[llama::gguf $h keys -limit 10000] eq
+            [llama::gguf $h keys -limit 0x0000000000002710]}]
+    } finally {llama::gguf_close $h}
+} -result {{1 1 1 1 1 1 1 1 1 1 1 1 1 1} 1 1}
+
+test input-batch-step-1.1 {Reject equivalent sequence keys before sampling} -body {
+    set h [llama::init $model 512 -options {n_seq_max 2 sequence_sampling true n_threads 2}]
+    try {
+        llama::sequence $h prefill 0 {1 3 4}
+        set bytes [llama::state_seq_get $h 0]
+        set metadata [llama::sequence $h info 0]
+        set failed [catch {llama::batch_step $h {0} -options {0 {seed 1} 0x0 {seed 2}}} message]
+        set intact [expr {$bytes eq [llama::state_seq_get $h 0] &&
+            $metadata eq [llama::sequence $h info 0]}]
+        set next [llama::batch_step $h {0} -options {0b0 {temperature 0 seed 1}}]
+        list $failed [string match {*duplicate sequence ID*} $message] $intact \
+            [dict get $next native_decode_calls]
+    } finally {llama::free $h}
+} -result {1 1 1 1}
+
+test input-sampling-1.1 {Reject logical NUL and retain the established positive minima} -body {
+    set h [llama::init $model 512 -options {n_threads 2}]
+    try {
+        llama::prefill $h {1 3}
+        set bytes [llama::state_get $h]
+        set checks {}
+        foreach {option value} [list grammar "root ::= \"a\"\u0000" json_schema "{}\u0000" \
+                dry_sequence_breakers [list "a\u0000b"]] {
+            lappend checks [catch {llama::generate $h hello -options [list $option $value]} msg] \
+                [string match {*NUL*} $msg]
+        }
+        foreach option {temperature_exponent repeat_penalty} {
+            lappend checks [catch {llama::generate $h hello -options [list $option 9.99e-7]}]
+        }
+        set intact [expr {$bytes eq [llama::state_get $h]}]
+        set result [llama::generate $h hello -control {apply {{count} {return 0}}} -details true \
+            -options {temperature_exponent 1e-6 repeat_penalty 1e-6 dry_sequence_breakers {é ∶}}]
+        list $checks $intact [dict get $result reason]
+    } finally {llama::free $h}
+} -result {{1 1 1 1 1 1 1 1} 1 cancelled}
+
+test input-chat-1.1 {All three template lengths render the same recognized prompt} -body {
+    set checks {}
+    set messages {{role user content Hello}}
+    foreach length {255 256 257} {
+        set h [llama::init [file join $templates template-$length.gguf] 512 -options {n_threads 2}]
+        try {
+            set result [llama::chat $h $messages -details true -control {apply {{count} {return 0}}}]
+            lappend checks [dict get $result reason] [llama::get_context $h]
+        } finally {llama::free $h}
+    }
+    list [lmap {reason count} $checks {set reason}] \
+        [expr {[llength [lsort -unique [lmap {reason count} $checks {set count}]]] == 1 &&
+            [lindex $checks 1] > 0}]
+} -result {{cancelled cancelled cancelled} 1}
+
+test input-chat-1.2 {Absent template evaluates the documented role and assistant fallback} -body {
+    set h [llama::init $absent 512 -options {n_threads 2}]
+    try {
+        set control {apply {{count} {return 0}}}
+        set result [llama::chat $h {{role user content Hello} {role assistant content {}}} \
+            -details true -control $control]
+        set bytes [llama::state_seq_get $h 0]
+        set position [llama::get_context $h]
+        llama::generate $h "user: Hello\nassistant: \nassistant: " -reset true -control $control
+        list [dict get $result reason] [expr {$position == [llama::get_context $h]}] \
+            [expr {$bytes eq [llama::state_seq_get $h 0]}]
+    } finally {llama::free $h}
+} -result {cancelled 1 1}
+
+test input-chat-1.3 {Unsupported template preserves the active prefix} -body {
+    set h [llama::init $unsupported 512 -options {n_threads 2}]
+    try {
+        llama::prefill $h {1 3}
+        set trapped [catch {llama::chat $h {{role user content Hello}}} message]
+        list $trapped $message [llama::prefill $h {4}]
+    } finally {llama::free $h}
+} -result {1 {Template application failed} 3}
+
+::tcltest::testConstraint testing [expr {[llength [info commands ::tclllama::test::fail_next]] > 0}]
+test input-chat-1.4 {Reject a mismatched second render before decode or option publication} \
+        -constraints testing -body {
+    set h [llama::init $model 512 -options {n_threads 2}]
+    try {
+        llama::prefill $h {1 3}
+        set state [llama::state_get $h]
+        set stats [::tclllama::test::batch_resources]
+        set options [dict get [llama::info $h] sampling]
+        ::tclllama::test::fail_next chat_render_length
+        set trapped [catch {llama::chat $h {{role user content Hello}} -options {temperature 0}} m]
+        list $trapped $m [expr {$stats eq [::tclllama::test::batch_resources] &&
+            $state eq [llama::state_get $h] && $options eq [dict get [llama::info $h] sampling]}]
+    } finally {llama::free $h}
+} -result {1 {Chat template render length changed} 1}
+
+test input-detokenize-1.1 {Legacy strings retain content after NUL and every byte of a long piece} -body {
+    set h [llama::init $pieces 512 -options {n_threads 2}]
+    try {
+        set ids {}
+        foreach text {a <0x00> b} {
+            set found -1
+            for {set i 0} {$i < [dict get [llama::info $h] n_vocab]} {incr i} {
+                if {[dict get [llama::vocab $h token $i] text] eq $text} {
+                    set found $i
+                    break
+                }
+            }
+            lappend ids $found
+        }
+        lassign $ids a zero b
+        set legacy [llama::detokenize $h $ids]
+        set long [llama::detokenize $h [list $a 279 $b]]
+        list [string length $legacy] [binary encode hex $legacy] [binary encode hex [llama::detokenize $h $ids -native]] \
+            [string length $long] [expr {$long eq [llama::detokenize $h [list $a 279 $b] -native]}] \
+            [llama::detokenize $h [list $a $b]]
+    } finally {llama::free $h}
+} -result {3 610062 610062 302 1 ab}
+
+set failed $::tcltest::numTests(Failed)
+::tcltest::cleanupTests
+exit [expr {$failed > 0}]

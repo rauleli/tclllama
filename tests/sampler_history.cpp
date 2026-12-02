@@ -24,8 +24,8 @@
  * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
  * @par Lifecycle:
  * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
- *     Create the active, cloned, fresh and peer samplers, then free all four
- *     after measurement. A partial setup failure exits before freeing acquired samplers.
+ *     Create the active, cloned, fresh and peer samplers. Scoped owners release
+ *     every successfully created sampler even when setup or a runtime check fails.
  *
  * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
  * @par Restrictions:
@@ -37,6 +37,7 @@
 #include "llama.h"
 #include <cmath>
 #include <cstdio>
+#include <memory>
 
 // ---------- Fixture helpers ----------
 
@@ -76,9 +77,9 @@ static float score_token(llama_sampler *sampler, llama_token token) {
  * @retval 0 All seven measured logits match their expectations within 0.001.
  * @retval 1 Active sampler creation failed or a logit comparison failed.
  * @retval 2 At least one clone or the fresh sampler could not be created.
- * @note Native exceptions are not converted to status codes.
+ * @note Native exceptions are not converted to status codes. Runtime checks return nonzero.
  * @par Ownership
- * The test owns four independent samplers and releases them on the measurement path.
+ * The test owns four independent samplers and releases them on every return path.
  * @par Side effects
  * Mutates the active and cloned histories and writes the measured logits to stdout.
  *
@@ -90,27 +91,30 @@ static float score_token(llama_sampler *sampler, llama_token token) {
  */
 int main() {
     // --- P1. Accept token 7 in the active sampler and construct the peers
-    llama_sampler *active = llama_sampler_init_penalties(16, 8, 2.0f, 0.0f, 0.0f);
+    using Sampler = std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)>;
+    Sampler active(llama_sampler_init_penalties(16, 8, 2.0f, 0.0f, 0.0f),
+        llama_sampler_free);
     if (!active)
         return 1;
-    llama_sampler_accept(active, 7);
-    llama_sampler *cloned = llama_sampler_clone(active);
-    llama_sampler *fresh = llama_sampler_init_penalties(16, 8, 2.0f, 0.0f, 0.0f);
-    llama_sampler *peer = cloned ? llama_sampler_clone(cloned) : nullptr;
+    llama_sampler_accept(active.get(), 7);
+    Sampler cloned(llama_sampler_clone(active.get()), llama_sampler_free);
+    Sampler fresh(llama_sampler_init_penalties(16, 8, 2.0f, 0.0f, 0.0f),
+        llama_sampler_free);
+    Sampler peer(cloned ? llama_sampler_clone(cloned.get()) : nullptr, llama_sampler_free);
     if (!cloned || !fresh || !peer)
         return 2;
     // --- P2. Compare inherited history with a freshly constructed sampler
-    float before = score(active);
-    float copied = score(cloned);
-    float rebuilt = score(fresh);
+    float before = score(active.get());
+    float copied = score(cloned.get());
+    float rebuilt = score(fresh.get());
     // --- P3. Accept token 8 in the clone and check isolation
-    llama_sampler_accept(cloned, 8);
-    float active_after_clone_change = score_token(active, 8);
-    float clone_after_change = score_token(cloned, 8);
-    float peer_after_clone_change = score_token(peer, 8);
+    llama_sampler_accept(cloned.get(), 8);
+    float active_after_clone_change = score_token(active.get(), 8);
+    float clone_after_change = score_token(cloned.get(), 8);
+    float peer_after_clone_change = score_token(peer.get(), 8);
     // --- P4. Check reset, print the scores and release samplers
-    llama_sampler_reset(active);
-    float cleared = score(active);
+    llama_sampler_reset(active.get());
+    float cleared = score(active.get());
     std::printf("accepted=%.1f cloned=%.1f rebuilt=%.1f reset=%.1f clone_isolated=%.1f/%.1f/%.1f\n",
         before,
         copied,
@@ -119,10 +123,6 @@ int main() {
         active_after_clone_change,
         clone_after_change,
         peer_after_clone_change);
-    llama_sampler_free(active);
-    llama_sampler_free(cloned);
-    llama_sampler_free(fresh);
-    llama_sampler_free(peer);
     return !(std::fabs(before - 1.0f) < 0.001f && std::fabs(copied - 1.0f) < 0.001f &&
              std::fabs(rebuilt - 2.0f) < 0.001f && std::fabs(cleared - 2.0f) < 0.001f &&
              std::fabs(active_after_clone_change - 2.0f) < 0.001f &&

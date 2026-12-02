@@ -43,8 +43,8 @@
 # Lifecycle:
 # ------------------------------------------------------------------------
 #    P1 consumes the package argument and loads Tcltest and the binding. P2 runs the fixture
-#    cases and any unconditional validation. P3 reports results. Read Failed in the Tcltest
-#    summary for the suite outcome. This script ends at cleanupTests.
+#    cases and any unconditional validation. P3 captures failures, runs cleanupTests and exits
+#    nonzero when the Failed count is positive.
 #
 # ------------------------------------------------------------------------
 # Restrictions:
@@ -361,4 +361,6 @@ test memory-advanced-1.9 {Cross-stream ranged copies and unregistered IDs are re
 } -result {1 1 4 0}
 
 # --- P3. Report Tcltest outcomes
+set failed $::tcltest::numTests(Failed)
 ::tcltest::cleanupTests
+exit [expr {$failed > 0}]

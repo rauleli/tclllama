@@ -63,6 +63,7 @@ package require tcltest 2
 namespace import ::tcltest::test
 lappend auto_path $packageDir
 package require tclllama 0.1.0
+source [file join [file dirname [info script]] multisequence_fixture.tcl]
 # Model cases run only when the selected fixture is an existing file.
 ::tcltest::testConstraint model [expr {[info exists ::env(TCLLLAMA_TEST_MODEL)] &&
     [file isfile $::env(TCLLLAMA_TEST_MODEL)]}]
@@ -133,10 +134,12 @@ proc snapshotMultiHandle {sampling} {
 #    llama::sequence, llama::tokenize and llama::batch_prefill.
 #
 # Preconditions:
-#    Both copies of the prompt must fit the combined n_batch limit of 24.
+#    A candidate prompt must tokenize to no more than half of n_batch (24).
 proc snapshotMultiPrefill {handle} {
     llama::sequence $handle create 1
-    set tokens [llama::tokenize $handle {snapshot branch}]
+    set selected [::tclllama::testfixtures::tokensForBatch $handle 24 [list \
+        {a {snapshot branch}} {x {snapshot branch}}]]
+    set tokens [lindex [lindex $selected 0] 1]
     llama::batch_prefill $handle [list [list 0 $tokens] [list 1 $tokens]]
     return [llength $tokens]
 }

@@ -36,8 +36,7 @@
  * @par Lifecycle:
  * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
  *     Initialize the backend, load one model and run two contexts in the same process.
- *     The normal path frees both contexts, the model, then the backend. Early returns
- *     after acquisition bypass some or all native teardown.
+ *     Scoped owners release both contexts, the model and backend on every return path.
  *
  * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
  * @par Restrictions:
@@ -49,9 +48,41 @@
  * ========================================================================
  */
 #include "llama.h"
+#include "test_check.h"
 #include <vector>
 #include <cmath>
 #include <cstdio>
+#include <memory>
+
+/**
+ * @brief Own backend initialization for the lifetime of main.
+ * @par Ownership
+ * The instance owns one process backend initialization and releases it on destruction.
+ * @par Side effects
+ * The constructor initializes backend state; the destructor releases it.
+ */
+class BackendGuard {
+public:
+    /**
+     * @brief Initialize the native backend.
+     */
+    BackendGuard() { llama_backend_init(); }
+
+    /**
+     * @brief Release the native backend.
+     */
+    ~BackendGuard() { llama_backend_free(); }
+
+    /**
+     * @brief Prevent duplicate ownership of one backend initialization.
+     */
+    BackendGuard(const BackendGuard &) = delete;
+
+    /**
+     * @brief Prevent duplicate ownership of one backend initialization.
+     */
+    BackendGuard &operator=(const BackendGuard &) = delete;
+};
 
 // ---------- Directed scenarios ----------
 
@@ -67,9 +98,11 @@
  * @retval 6 The initial L1 distance is zero or non-finite.
  * @retval 7 Vector removal or the comparison decode failed.
  * @retval 8 Restored L1 distance is not below 0.001, including a NaN comparison.
+ * @retval 9 The model has no positive vector dimension or fewer than two layers.
  * @note Allocation and engine exceptions are not translated into exit codes.
  * @par Ownership
- * The process owns the model and contexts. The contexts depend on the model.
+ * Scoped owners release the process backend, model and contexts on every return path.
+ * The contexts depend on the model.
  * The input vector owns its elements, which the engine copies into backend storage.
  * The batch borrows the stack token. Logits and vocabulary are borrowed from the
  * corresponding context and model. Context a is left untouched while b is decoded
@@ -90,13 +123,14 @@
  */
 int main(int argc, char **argv) {
     // --- P1. Check the argument and load the CPU model
-    if (argc != 2)
+    if (!test_check(argc == 2, "argc == 2", __LINE__))
         return 2;
-    llama_backend_init();
+    BackendGuard backend;
     auto mp = llama_model_default_params();
     mp.n_gpu_layers = 0;
-    llama_model *m = llama_model_load_from_file(argv[1], mp);
-    if (!m)
+    std::unique_ptr<llama_model, decltype(&llama_model_free)> m(
+        llama_model_load_from_file(argv[1], mp), llama_model_free);
+    if (!test_check(m != nullptr, "model load succeeded", __LINE__))
         return 3;
     // --- P2. Create equivalent contexts and apply the vector to context b
     auto cp = llama_context_default_params();
@@ -105,38 +139,49 @@ int main(int argc, char **argv) {
     cp.n_ubatch = 16;
     cp.n_threads = 2;
     cp.n_threads_batch = 2;
-    llama_context *a = llama_init_from_model(m, cp), *b = llama_init_from_model(m, cp);
-    if (!a || !b)
+    std::unique_ptr<llama_context, decltype(&llama_free)> a(
+        llama_init_from_model(m.get(), cp), llama_free);
+    std::unique_ptr<llama_context, decltype(&llama_free)> b(
+        llama_init_from_model(m.get(), cp), llama_free);
+    if (!test_check(a && b, "both contexts were created", __LINE__))
         return 4;
-    int dim = llama_model_n_embd(m), layers = llama_model_n_layer(m);
+    int dim = llama_model_n_embd(m.get()), layers = llama_model_n_layer(m.get());
+    if (!test_check(dim > 0 && layers > 1, "model dimensions support a control vector", __LINE__))
+        return 9;
     std::vector<float> vector((size_t)dim * (layers - 1), 0.0f);
     vector[0] = 1.0f;
-    int rc = llama_set_adapter_cvec(b, vector.data(), vector.size(), dim, 1, 1);
+    int rc = llama_set_adapter_cvec(b.get(), vector.data(), vector.size(), dim, 1, 1);
     // --- P3. Decode token 1 in both contexts and measure the L1 change
     llama_token token = 1;
     auto batch = llama_batch_get_one(&token, 1);
-    if (rc || llama_decode(a, batch) || llama_decode(b, batch))
+    if (!test_check(rc == 0, "control vector was applied", __LINE__) ||
+        !test_check(llama_decode(a.get(), batch) == 0, "context a decoded", __LINE__) ||
+        !test_check(llama_decode(b.get(), batch) == 0, "context b decoded", __LINE__))
         return 5;
-    const float *x = llama_get_logits_ith(a, -1), *y = llama_get_logits_ith(b, -1);
+    const float *x = llama_get_logits_ith(a.get(), -1);
+    const float *y = llama_get_logits_ith(b.get(), -1);
+    if (!test_check(x != nullptr && y != nullptr, "decoded logits are available", __LINE__))
+        return 5;
     double difference = 0;
-    int n = llama_vocab_n_tokens(llama_model_get_vocab(m));
+    int n = llama_vocab_n_tokens(llama_model_get_vocab(m.get()));
+    if (!test_check(n > 0, "model vocabulary is nonempty", __LINE__))
+        return 5;
     for (int i = 0; i < n; ++i)
         difference += std::fabs((double)x[i] - y[i]);
-    if (!std::isfinite(difference) || difference == 0)
+    if (!test_check(std::isfinite(difference) && difference != 0,
+            "control vector changed finite logits", __LINE__))
         return 6;
     // --- P4. Clear context b, remove the vector and measure restored logits
-    llama_memory_clear(llama_get_memory(b), true);
-    if (llama_set_adapter_cvec(b, NULL, 0, dim, 1, 1) || llama_decode(b, batch))
+    llama_memory_clear(llama_get_memory(b.get()), true);
+    if (!test_check(llama_set_adapter_cvec(b.get(), NULL, 0, dim, 1, 1) == 0,
+            "control vector removal succeeded", __LINE__) ||
+        !test_check(llama_decode(b.get(), batch) == 0, "restoration decode succeeded", __LINE__))
         return 7;
-    y = llama_get_logits_ith(b, -1);
+    y = llama_get_logits_ith(b.get(), -1);
     double restored = 0;
     for (int i = 0; i < n; ++i)
         restored += std::fabs((double)x[i] - y[i]);
     // --- P5. Print both distances, release resources and evaluate restoration
     std::printf("nonzero vector logits L1=%g; removed vector L1=%g\n", difference, restored);
-    llama_free(a);
-    llama_free(b);
-    llama_model_free(m);
-    llama_backend_free();
-    return restored < 0.001 ? 0 : 8;
+    return test_check(restored < 0.001, "restored logits are within tolerance", __LINE__) ? 0 : 8;
 }

@@ -43,8 +43,8 @@
 # Lifecycle:
 # ------------------------------------------------------------------------
 #    P1 resolves the package, consumes command-line arguments and loads Tcltest and the binding.
-#    P2 runs constrained and unconditional cases. P3 reports the results. Finishes with
-#    cleanupTests; the Tcltest Failed count is the suite outcome.
+#    P2 runs constrained and unconditional cases. P3 captures Tcltest failures, cleans up, then
+#    exits nonzero if the Failed count is positive.
 #
 # ------------------------------------------------------------------------
 # Restrictions:
@@ -198,4 +198,6 @@ test model-loading-1.4 {Zero tensor weights delegate fallback; int64 boundaries 
     return ok
 } -result ok
 # --- P3. Write Tcltest results
+set failed $::tcltest::numTests(Failed)
 ::tcltest::cleanupTests
+exit [expr {$failed > 0}]
