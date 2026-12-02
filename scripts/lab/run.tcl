@@ -58,413 +58,13 @@
 # ------------------------------------------------------------------------
 #    Use trusted commands, packages and models compatible with the host. Model paths use
 #    recorded digests as filenames by default and do not trigger downloads. The per-suite
-#    timeout does not bound build, inspection or benchmark commands. Skip and unsupported rows
+#    timeout does not bound build or benchmark commands. Inspection applies a five-second limit
+#    plus one second for TERM handling to each external diagnostic. Skip and unsupported rows
 #    affect aggregation according to the scenario.
 #
 # ========================================================================
 
-##########
-##########
-## Namespace: ::labRun
-## Description: Collect results and adapt Tcltest suites to the campaign.
-## Public API: None. Helpers support the script entry point.
-## Internal groups: TSV, child commands, model paths and suite supervision.
-## State: rows holds buffered four-field records. repoRoot is a path replacement prefix.
-##    defaultTimeout is 1200 seconds. config is declared without an initial value and unused
-##    here.
-## Dependencies: Tcl core. The test adapter requires GNU timeout and Bash.
-## Lifecycle: Initialized before the CLI. Rows are cleared by the caller after each scenario.
-## Restrictions: Use in the owning interpreter. Hardware validation evaluates only this
-##    namespace prefix.
-namespace eval ::labRun {
-    variable config
-    variable rows {}
-    variable repoRoot {}
-    variable defaultTimeout 1200
-
-    ##########
-    # ::labRun::record
-    #
-    # Description:
-    #    Buffer one campaign row.
-    #
-    # Syntax:
-    #    ::labRun::record scenario target status detail
-    #
-    # Arguments:
-    #    scenario - Scenario label.
-    #    target - Test or artifact label.
-    #    status - Caller status, conventionally pass, fail, skip or unsupported.
-    #    detail - Diagnostic text.
-    #
-    # Returns:
-    #    The updated list of rows.
-    #
-    # Errors:
-    #    TCL_ERROR if the existing rows value is not a valid list.
-    #
-    # Side effects:
-    #    Flattens target and detail, replacing configured repository and home substrings, then
-    #        appends a record. This does not sanitize separate logs.
-    proc record {scenario target status detail} {
-        variable rows
-        variable repoRoot
-        set replacements [list "\t" { } "\r" { } "\n" { }]
-        if {$repoRoot ne {}} {
-            lappend replacements $repoRoot {$REPO}
-        }
-        if {[info exists ::env(HOME)] && $::env(HOME) ne {}} {
-            lappend replacements $::env(HOME) {~}
-        }
-        set cleanTarget [string map $replacements $target]
-        set cleanDetail [string map $replacements $detail]
-        lappend rows [list $scenario $cleanTarget $status $cleanDetail]
-    }
-
-    ##########
-    # ::labRun::command
-    #
-    # Description:
-    #    Run a command synchronously and record its result.
-    #
-    # Syntax:
-    #    ::labRun::command scenario target logPath argv ?separateStderr?
-    #
-    # Arguments:
-    #    scenario - Campaign label.
-    #    target - Result label.
-    #    logPath - Output path.
-    #    argv - Trusted Tcl exec word list.
-    #    separateStderr - Boolean, default 0 merges stderr with stdout.
-    #
-    # Returns:
-    #    1 for successful exec, 0 for a caught failure.
-    #
-    # Errors:
-    #    Exec failures become fail records. Invalid boolean or a failure recording a row can
-    #        propagate.
-    #
-    # Side effects:
-    #    Truncates the destination logs, runs the child without a local timeout and buffers a status
-    #        row.
-    #
-    # Dependencies:
-    #    Tcl exec and record.
-    #
-    # Preconditions:
-    #    The log directory exists and is writable.
-    proc command {scenario target logPath argv {separateStderr 0}} {
-        if {$separateStderr} {
-            set redirect [list 2> "${logPath}.stderr"]
-        } else {
-            set redirect [list 2>@1]
-        }
-        if {[catch {exec {*}$argv > $logPath {*}$redirect} message]} {
-            record $scenario $target fail $message
-            return 0
-        }
-        record $scenario $target pass "log=[file tail $logPath]"
-        return 1
-    }
-
-    ##########
-    # ::labRun::blobPath
-    #
-    # Description:
-    #    Construct the digest-derived blob path.
-    #
-    # Syntax:
-    #    ::labRun::blobPath store digest
-    #
-    # Arguments:
-    #    store - Blob directory.
-    #    digest - Bare hash text.
-    #
-    # Returns:
-    #    Filesystem path store/sha256-<digest>.
-    #
-    # Errors:
-    #    None expected for valid arguments.
-    #
-    # Side effects:
-    #    None. Performs no lookup, download or digest validation.
-    proc blobPath {store digest} {
-        return [file join $store "sha256-$digest"]
-    }
-
-    ##########
-    # ::labRun::validTimeout
-    #
-    # Description:
-    #    Recognize the supported per-suite time limit.
-    #
-    # Syntax:
-    #    ::labRun::validTimeout seconds
-    #
-    # Arguments:
-    #    seconds - Proposed canonical decimal integer in seconds.
-    #
-    # Returns:
-    #    1 when the value has no leading zero or sign and lies in 1..2147483647, otherwise 0.
-    #
-    # Errors:
-    #    None expected for a Tcl value.
-    #
-    # Side effects:
-    #    None.
-    proc validTimeout {seconds} {
-        return [expr {[regexp {^[1-9][0-9]{0,9}$} $seconds] && $seconds <= 2147483647}]
-    }
-
-    ##########
-    # ::labRun::suiteProcessDetail
-    #
-    # Description:
-    #    Classify abnormal exec completion using Tcl status and supervisor diagnostics.
-    #
-    # Syntax:
-    #    ::labRun::suiteProcessDetail errorCode monitorPath
-    #
-    # Arguments:
-    #    errorCode - Tcl exec errorcode list.
-    #    monitorPath - Separate GNU timeout diagnostics file.
-    #
-    # Returns:
-    #    Space-separated detail starting with reason=timeout, execution_error or process_exit.
-    #        Includes exit or signal when present, timeout_signal for TERM/KILL found in the monitor
-    #        and monitor basename for nonempty monitor data.
-    #
-    # Errors:
-    #    Read failures become an unreadable-monitor diagnostic. Malformed errorCode lists can raise
-    #        TCL_ERROR.
-    #
-    # Side effects:
-    #    Reads and closes an available monitor for CHILDSTATUS or CHILDKILLED.
-    #
-    # Dependencies:
-    #    GNU timeout verbose signal names and a stream reserved for supervisor diagnostics.
-    #
-    # Processing flow:
-    #    P1. Decode Tcl status and read relevant monitor output.
-    #    P2. Record the child exit status or signal.
-    #    P3. Choose a reason and render the detail.
-    proc suiteProcessDetail {errorCode monitorPath} {
-        # --- P1. Decode Tcl status and read relevant monitor output
-        lassign $errorCode kind pid value
-        set detail {}
-        set monitor {}
-        if {$kind in {CHILDSTATUS CHILDKILLED} && [file isfile $monitorPath]} {
-            if {[catch {
-                set input [open $monitorPath r]
-                try {
-                    set monitor [string trim [read $input]]
-                } finally {
-                    close $input
-                }
-            }]} {
-                set monitor {supervisor log unreadable}
-            }
-        }
-        # --- P2. Record the child exit status or signal
-        if {$kind eq "CHILDSTATUS"} {
-            lappend detail "exit=$value"
-        } elseif {$kind eq "CHILDKILLED"} {
-            lappend detail "signal=$value"
-        }
-        # The suite cannot write to this stream after the Bash wrapper
-        # redirects its stderr. Signal names from GNU timeout are unlocalized.
-        # --- P3. Choose a reason and render the detail
-        set sent [lindex [regexp -all -inline {\m(?:TERM|KILL)\M} $monitor] end]
-        if {$sent ne {}} {
-            lappend detail "timeout_signal=SIG$sent"
-            set reason timeout
-        } elseif {$kind ne "CHILDSTATUS" || $monitor ne {}} {
-            set reason execution_error
-        } else {
-            set reason process_exit
-        }
-        if {$monitor ne {}} {
-            lappend detail "monitor=[file tail $monitorPath]"
-        }
-        return [join [linsert $detail 0 "reason=$reason"] { }]
-    }
-
-    ##########
-    # ::labRun::testSuite
-    #
-    # Description:
-    #    Supervise a Tcltest child and classify its output.
-    #
-    # Syntax:
-    #    ::labRun::testSuite testPath packageDir tclsh model embedding decoder chat logDir label
-    #        ?extraEnv? ?timeoutSeconds?
-    #
-    # Arguments:
-    #    testPath - Test file.
-    #    packageDir - Package search directory and suite argument.
-    #    tclsh - Interpreter path.
-    #    model - Generative model path or empty.
-    #    embedding - Embedding model path or empty.
-    #    decoder - Decoder model path or empty.
-    #    chat - Suite chat environment value.
-    #    logDir - Writable log directory.
-    #    label - Scenario and log prefix.
-    #    extraEnv - Extra environment name/value pairs, default empty.
-    #    timeoutSeconds - Canonical seconds, default empty selects defaultTimeout (1200).
-    #
-    # Returns:
-    #    1 for a successful process with one consistent summary and passing cases. Returns 0 for
-    #        fail or all skipped.
-    #
-    # Errors:
-    #    Missing tools, invalid limits, launch errors, signals, timeout, unreadable logs or invalid
-    #        results are recorded. A failed valid summary takes priority over an ordinary nonzero
-    #        child exit. Unexpected Tcl configuration and reporting errors may propagate.
-    #
-    # Side effects:
-    #    Starts a child through Bash and GNU timeout. Writes a combined suite log and a separate
-    #        supervisor monitor. Sets model variables explicitly, including empty values, and
-    #        applies extra overrides. Buffers a result row.
-    #
-    # Dependencies:
-    #    GNU timeout, Bash, env, validTimeout, suiteProcessDetail and record.
-    #
-    # Preconditions:
-    #    Supply trusted paths and environment values with a writable output directory.
-    #
-    # Processing flow:
-    #    P1. Prepare logs and child environment.
-    #    P2. Validate tools and the effective per-suite limit.
-    #    P3. Supervise the child and separate supervisor diagnostics.
-    #    P4. Read the suite log and validate its summary.
-    #    P5. Classify test failures, process exits and passing or skipped cases.
-    proc testSuite {testPath packageDir tclsh model embedding decoder chat logDir label {extraEnv {}} {timeoutSeconds {}}} {
-        variable defaultTimeout
-        # --- P1. Prepare logs and child environment
-        set suite [file rootname [file tail $testPath]]
-        set logPath [file join $logDir "$label-$suite.log"]
-        set monitorPath "${logPath}.monitor"
-        set envCommand [list env "TCLLIBPATH=$packageDir"]
-        foreach {key value} [list \
-            TCLLLAMA_TEST_MODEL $model \
-            TCLLLAMA_TEST_EMBEDDING_MODEL $embedding \
-            TCLLLAMA_TEST_DECODER_MODEL $decoder \
-            TCLLLAMA_TEST_CHAT $chat] {
-            # Set blank values explicitly so inherited model paths cannot leak
-            # into scenarios that intentionally omit a decoder or embedding.
-            lappend envCommand "$key=$value"
-        }
-        foreach {key value} $extraEnv {
-            lappend envCommand "$key=$value"
-        }
-        # --- P2. Validate tools and the effective per-suite limit
-        set bash [auto_execok bash]
-        if {[auto_execok timeout] eq {} || $bash eq {}} {
-            record $label $suite fail {reason=execution_error GNU timeout or Bash unavailable}
-            return 0
-        }
-        if {$timeoutSeconds eq {}} {
-            set timeoutSeconds $defaultTimeout
-        }
-        if {![validTimeout $timeoutSeconds]} {
-            record $label $suite fail {reason=execution_error invalid suite timeout}
-            return 0
-        }
-        # Replace Bash with the test process, so timeout supervises the actual
-        # suite and can escalate to KILL if it ignores TERM.
-        # --- P3. Supervise the child and separate supervisor diagnostics
-        lappend envCommand timeout --verbose --signal=TERM --kill-after=5s ${timeoutSeconds}s \
-            {*}$bash -c {
-                shopt -s execfail
-                exec -- "$@" 2>&1
-                status=$?
-                printf '%s\n' suite_exec_failed >&2
-                exit "$status"
-            } suite "$tclsh" $testPath $packageDir
-        set exitStatus 0
-        set processFailure {}
-        if {[catch {exec {*}$envCommand > $logPath 2> $monitorPath} message options]} {
-            set errorCode [dict get $options -errorcode]
-            set processFailure [suiteProcessDetail $errorCode $monitorPath]
-            if {![string match {reason=process_exit *} $processFailure]} {
-                record $label $suite fail "$processFailure; log=[file tail $logPath]"
-                return 0
-            }
-            set exitStatus [lindex $errorCode 2]
-        }
-        # --- P4. Read the suite log and validate its summary
-        if {[catch {
-            set input [open $logPath r]
-            try {
-                set output [read $input]
-            } finally {
-                close $input
-            }
-        } message]} {
-            record $label $suite fail "reason=execution_error exit=$exitStatus; cannot read log: $message"
-            return 0
-        }
-        set pattern \
-            {(?n)^([^\r\n]*)Total[ \t]+([0-9]+)[ \t]+Passed[ \t]+([0-9]+)[ \t]+Skipped[ \t]+([0-9]+)[ \t]+Failed[ \t]+([0-9]+)[ \t]*\r?$}
-        set matches [regexp -all -inline $pattern $output]
-        set validSummary 0
-        if {[llength $matches] == 6} {
-            lassign $matches summary prefix total passed skipped failed
-            set validSummary [expr {$total == $passed + $skipped + $failed}]
-        }
-        # --- P5. Classify test failures, process exits and passing or skipped cases
-        if {$validSummary && $failed > 0} {
-            record $label $suite fail \
-                "reason=test_failure exit=$exitStatus; $summary; log=[file tail $logPath]"
-            return 0
-        }
-        if {$processFailure ne {}} {
-            record $label $suite fail "$processFailure; log=[file tail $logPath]"
-            return 0
-        }
-        if {!$validSummary} {
-            record $label $suite fail \
-                "reason=invalid_summary exit=0; missing, ambiguous or inconsistent Tcltest summary; log=[file tail $logPath]"
-            return 0
-        }
-        if {$passed == 0} {
-            record $label $suite skip "exit=0; $summary; no cases passed; log=[file tail $logPath]"
-            return 0
-        }
-        record $label $suite pass "exit=0; log=[file tail $logPath]; $summary"
-        return 1
-    }
-
-    ##########
-    # ::labRun::writeResults
-    #
-    # Description:
-    #    Append buffered rows to the campaign TSV.
-    #
-    # Syntax:
-    #    ::labRun::writeResults path
-    #
-    # Arguments:
-    #    path - Existing results path or a path that can be created.
-    #
-    # Returns:
-    #    Empty string.
-    #
-    # Errors:
-    #    Open, write and close errors propagate. A close failure may replace an earlier error.
-    #
-    # Side effects:
-    #    Appends rows without a header or buffer reset. Closes the channel in finally.
-    proc writeResults {path} {
-        variable rows
-        set channel [open $path a]
-        try {
-            foreach row $rows {puts $channel [join $row "\t"]}
-        } finally {
-            close $channel
-        }
-    }
-}
+source [file join [file dirname [info script]] run_helpers.tcl]
 
 # Print the supported command-line options. Called for `-help` and parse errors.
 ##########
@@ -509,10 +109,13 @@ proc usage {} {
   -qwen-model PATH      second generative model override
   -embedding-model PATH embedding model override (default: MiniLM blob)
   -decoder-model PATH   decoder embedding model override (default: Qwen blob)
+  -boundary-fixtures LIST  tokenizer, encoder, decoder and llama-embed GGUF paths
+  -input-fixtures LIST     sampling, metadata, template directory, absent-template,
+                           unsupported-template and token-piece fixture paths
   -help                 show this message
 
-The runner does not download models or infer hardware support from another
-feature. Missing models/builds are reported as skip or unsupported.}
+The runner uses local models and reports unavailable capabilities in its TSV.
+Missing required special fixtures produce a configuration failure.}
 }
 
 # --- P1. Parse campaign options and validate the suite timeout
@@ -538,6 +141,8 @@ set options [dict create \
     -model {} \
     -qwen-model {} \
     -embedding-model {} \
+    -boundary-fixtures {} \
+    -input-fixtures {} \
     -decoder-model {}]
 if {[lsearch -exact $argv -help] >= 0} {usage; exit 0}
 if {$argc % 2} {usage; exit 2}
@@ -615,6 +220,9 @@ close $resultChannel
 set logDir [file join [file dirname $resultPath] [file rootname [file tail $resultPath]]-logs]
 file mkdir $logDir
 set success 1
+set ggufCommand [list make -f Makefile.local "LLAMA_DIR=[dict get $options -llama-src]" \
+    "LLAMA_BUILD=[dict get $options -llama-build-dir]" "BUILD_DIR=$packageDir" \
+    "CXX=[dict get $options -cxx]" "CXXFLAGS=[dict get $options -cxxflags]" gguf-fixture]
 foreach {key value} [list \
     repository {$REPO} \
     model_store {configured model store} \
@@ -689,6 +297,10 @@ foreach scenario [dict get $options -scenarios] {
                 ::labRun::record regression package unsupported {build directory has no tclllama.so; use scenario build}
                 set success 0
             } else {
+                set ggufReady [::labRun::command regression gguf-fixture \
+                    [file join $logDir regression-gguf-fixture.log] $ggufCommand]
+                if {!$ggufReady} {set success 0}
+                set regressionEnv [list TCLLLAMA_TEST_LLAMA_SRC [dict get $options -llama-src]]
                 foreach fixture [list [list llama $model] [list qwen $qwenModel]] {
                     lassign $fixture label fixturePath
                     if {![file isfile $fixturePath]} {
@@ -697,9 +309,18 @@ foreach scenario [dict get $options -scenarios] {
                         continue
                     }
                     foreach testPath [lsort [glob -nocomplain [file join $repo tests *.test]]] {
+                        if {[file tail $testPath] in {
+                            failure_injection.test native_boundary.test input_validation.test
+                        }} {
+                            continue
+                        }
+                        if {!$ggufReady && [file tail $testPath] eq "gguf.test"} {
+                            ::labRun::record $label gguf skip {reason=gguf_fixture_build_failed}
+                            continue
+                        }
                         if {![::labRun::testSuite $testPath $packageDir \
                             [dict get $options -tclsh] $fixturePath $embedding $fixturePath 1 \
-                            $logDir $label {} $suiteTimeout]} {set success 0}
+                            $logDir $label $regressionEnv $suiteTimeout]} {set success 0}
                     }
                 }
                 foreach fixture [list [list minilm $embedding] [list nomic $decoder]] {
@@ -715,6 +336,14 @@ foreach scenario [dict get $options -scenarios] {
                             [dict get $options -tclsh] {} $fixturePath {} 0 \
                             $logDir $label {} $suiteTimeout]} {set success 0}
                     }
+                }
+                foreach {suite fixtureOption passes} {
+                    native_boundary.test -boundary-fixtures 7
+                    input_validation.test -input-fixtures 8
+                } {
+                    if {![::labRun::specialSuite $repo $suite $packageDir \
+                        [dict get $options -tclsh] [dict get $options $fixtureOption] \
+                        $logDir regression-special $suiteTimeout $passes]} {set success 0}
                 }
             }
         }
@@ -759,6 +388,7 @@ foreach scenario [dict get $options -scenarios] {
                         set testPath [file join $repo tests $testName]
                         if {![file isfile $fixturePath]} {
                             ::labRun::record testing $testName skip "model blob unavailable: $fixturePath"
+                            set success 0
                         } elseif {![::labRun::testSuite $testPath $testingDir \
                             [dict get $options -tclsh] $fixturePath $embedding $fixturePath 0 \
                             $logDir "testing-$label" {} $suiteTimeout]} {
@@ -766,6 +396,9 @@ foreach scenario [dict get $options -scenarios] {
                         }
                     }
                 }
+                if {![::labRun::specialSuite $repo input_validation.test $testingDir \
+                    [dict get $options -tclsh] [dict get $options -input-fixtures] \
+                    $logDir testing-special $suiteTimeout 9]} {set success 0}
             }
         }
         sanitizers {
@@ -821,7 +454,7 @@ foreach scenario [dict get $options -scenarios] {
         }
         native {
             # Run native checks plus packaged GGUF and offline registry suites as available.
-            foreach target {sampler-history-test logit-bias-test sampling-strategies-test schema-adapter-test gguf-fixture} {
+            foreach target {sampler-history-test logit-bias-test sampling-strategies-test schema-adapter-test} {
                 set command [list make -f Makefile.local "LLAMA_DIR=[dict get $options -llama-src]" \
                     "LLAMA_BUILD=[dict get $options -llama-build-dir]" "BUILD_DIR=$packageDir" $target]
                 if {![::labRun::command native $target [file join $logDir "$target.log"] $command]} {set success 0}
@@ -833,9 +466,17 @@ foreach scenario [dict get $options -scenarios] {
             } elseif {![::labRun::command native stream_buffer [file join $logDir stream_buffer.log] [list $streamTest]]} {
                 set success 0
             }
+            set ggufReady [::labRun::command native gguf-fixture \
+                [file join $logDir gguf-fixture.log] $ggufCommand]
+            if {!$ggufReady} {set success 0}
             if {[file isfile [file join $packageDir tclllama.so]]} {
-                set testPath [file join $repo tests gguf.test]
-                if {![::labRun::testSuite $testPath $packageDir [dict get $options -tclsh] {} {} {} 0 $logDir native {} $suiteTimeout]} {set success 0}
+                if {$ggufReady} {
+                    set testPath [file join $repo tests gguf.test]
+                    if {![::labRun::testSuite $testPath $packageDir [dict get $options -tclsh] \
+                        {} {} {} 0 $logDir native {} $suiteTimeout]} {set success 0}
+                } else {
+                    ::labRun::record native gguf skip {reason=gguf_fixture_build_failed}
+                }
             }
             if {![::labRun::testSuite [file join $repo tests registry.test] $packageDir \
                 [dict get $options -tclsh] {} {} {} 0 $logDir native {} $suiteTimeout]} {set success 0}

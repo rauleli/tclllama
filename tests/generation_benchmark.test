@@ -42,7 +42,8 @@
 # Lifecycle:
 # ------------------------------------------------------------------------
 #    P1 creates the synthetic model and package. P2 runs the benchmark in a child and checks the
-#    TSV. P3 removes the scratch directory and reports results.
+#    TSV. P3 removes the scratch directory, captures Tcltest failures, and exits nonzero if any
+#    test failed.
 #
 # ------------------------------------------------------------------------
 # Restrictions:
@@ -130,4 +131,6 @@ test generation-benchmark-1.1 {requested cap and actual decoded count differ} -b
 
 # --- P3. Remove the fixtures and report the results
 ::tcltest::removeDirectory benchmark-mock
+set failed $::tcltest::numTests(Failed)
 ::tcltest::cleanupTests
+exit [expr {$failed > 0}]

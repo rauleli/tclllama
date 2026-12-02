@@ -8,7 +8,7 @@
 # ------------------------------------------------------------------------
 # Description:
 # ------------------------------------------------------------------------
-#    Exercise real process supervision around synthetic summaries and CLI option parsing.
+#    Exercise process supervision, CLI options and GGUF dependency dispatch with synthetic inputs.
 #
 # ------------------------------------------------------------------------
 # Public API:
@@ -25,7 +25,7 @@
 # Files:
 # ------------------------------------------------------------------------
 #    Creates a scratch directory for scripts, suite logs, supervisor diagnostics and a TSV.
-#    Reads the runner prefix before its exact comment boundary.
+#    Loads the runner helper library without invoking the campaign CLI.
 #
 # ------------------------------------------------------------------------
 # Configuration:
@@ -41,8 +41,8 @@
 # ------------------------------------------------------------------------
 # Lifecycle:
 # ------------------------------------------------------------------------
-#    P1 imports the runner adapter and allocates fixtures. P2 runs process, summary and CLI
-#    cases. P3 removes fixtures and emits Tcltest totals.
+#    P1 loads the runner adapter and allocates fixtures. P2 runs process, summary and CLI
+#    cases. P3 removes fixtures, captures Tcltest failures, and exits nonzero if any test failed.
 #
 # ------------------------------------------------------------------------
 # Restrictions:
@@ -56,16 +56,9 @@ set argv {}
 set argc 0
 package require tcltest 2
 namespace import ::tcltest::test
-# --- P1. Load the adapter namespace using the source marker
+# --- P1. Load the adapter namespace without invoking the runner CLI
 set repo [file normalize [file join [file dirname [info script]] ..]]
-set f [open [file join $repo scripts lab run.tcl] r]
-set source [read $f]
-close $f
-set boundary [string first "\n# Print the supported command-line options." $source]
-if {$boundary < 0} {
-    error "laboratory namespace boundary missing"
-}
-eval [string range $source 0 [expr {$boundary - 1}]]
+source [file join $repo scripts lab run_helpers.tcl]
 set tmp [::tcltest::makeDirectory lab-summary]
 
 ##########
@@ -217,6 +210,116 @@ test timeout-option {CLI accepts an override and records the configured limit} -
     }
 } -result 1
 
+# Exercise the special suite dispatcher.
+test special-suite-configuration {missing special assets fail before Tcltest starts} -body {
+    set ::labRun::rows {}
+    set ok [::labRun::specialSuite $repo input_validation.test $tmp [info nameofexecutable] \
+        [list $tmp $tmp $tmp $tmp $tmp $tmp] $tmp special-missing 7 8]
+    list $ok [lindex [lindex $::labRun::rows end] 2] \
+        [string match {reason=missing_fixtures*} [lindex [lindex $::labRun::rows end] 3]] \
+        [file exists [file join $tmp special-missing-input_validation.log]]
+} -result {0 fail 1 0}
+
+test special-suite-arguments {the child receives fixture paths as separate words and must cover its profile} -body {
+    set mini [file join $tmp mini]
+    file mkdir [file join $mini tests]
+    set fixturePath [file join $mini {model with spaces.gguf}]
+    close [open $fixturePath w]
+    foreach length {255 256 257} {
+        close [open [file join $mini template-$length.gguf] w]
+    }
+    set script [open [file join $mini tests input_validation.test] w]
+    puts $script {
+        if {$argc != 7 || [file tail [lindex $argv 1]] ne {model with spaces.gguf}} {
+            error {fixture arguments were not forwarded}
+        }
+        puts {input_validation.test: Total 9 Passed 8 Skipped 1 Failed 0}
+    }
+    close $script
+    set fixtures [list $fixturePath $fixturePath $mini $fixturePath $fixturePath $fixturePath]
+    set ::labRun::rows {}
+    set prod [::labRun::specialSuite $mini input_validation.test $tmp [info nameofexecutable] \
+        $fixtures $tmp special-production 7 8]
+    set instr [::labRun::specialSuite $mini input_validation.test $tmp [info nameofexecutable] \
+        $fixtures $tmp special-instrumented 7 9]
+    list $prod $instr [string match {reason=insufficient_coverage*} \
+        [lindex [lindex $::labRun::rows end] 3]]
+} -result {1 0 1}
+
+
+##########
+# ::ggufDispatchFixture
+#
+# Description: Run the regression entry point with a clean synthetic package and helper target.
+# Syntax: ::ggufDispatchFixture name recipe
+# Arguments: name - Scratch directory name; recipe - Make recipe for the helper target.
+# Returns: Runner exit code, helper status, dependent and unrelated suite log presence,
+#     and whether the TSV recorded the expected dependency skip.
+# Errors: Scratch file and unexpected process errors propagate.
+# Side effects: Creates fixture files and runs Make and Tcl children in a private directory.
+# Dependencies: Make, Tcltest, the lab runner and global repo and tmp.
+proc ggufDispatchFixture {name recipe} {
+    global repo tmp
+    set mini [file join $tmp $name]
+    set packageDir [file join $mini package]
+    set result [file join $mini results.tsv]
+    file mkdir $packageDir [file join $mini tests]
+    set model [file join $mini model.gguf]
+    foreach path [list $model [file join $packageDir tclllama.so] \
+            [file join $mini template-255.gguf] [file join $mini template-256.gguf] \
+            [file join $mini template-257.gguf]] {
+        close [open $path w]
+    }
+    set output [open [file join $mini Makefile.local] w]
+    puts $output "gguf-fixture:\n\t$recipe"
+    close $output
+    foreach {suite count} {gguf 1 other 1 embeddings 1 embeddings_batch 1
+            native_boundary 7 input_validation 8} {
+        set output [open [file join $mini tests "$suite.test"] w]
+        if {$suite eq "gguf"} {
+            puts $output {
+                if {![file isfile [file join [lindex $argv 0] gguf-fixture]]} {
+                    error {helper missing when GGUF child started}
+                }
+            }
+        }
+        puts $output [list puts "$suite.test: Total $count Passed $count Skipped 0 Failed 0"]
+        close $output
+    }
+    set code 0
+    if {[catch {exec [info nameofexecutable] [file join $repo scripts lab run.tcl] \
+            -repo $mini -build-dir $packageDir -scenarios regression -results $result \
+            -model $model -qwen-model $model -embedding-model $model -decoder-model $model \
+            -boundary-fixtures [lrepeat 4 $model] \
+            -input-fixtures [list $model $model $mini $model $model $model] 2>@1} message options]} {
+        if {[lindex [dict get $options -errorcode] 0] ne "CHILDSTATUS"} {
+            return -options $options $message
+        }
+        set code [lindex [dict get $options -errorcode] 2]
+    }
+    set input [open $result r]
+    try {
+        set rows [read $input]
+    } finally {
+        close $input
+    }
+    regexp -line {^regression\tgguf-fixture\t([^\t]+)\t} $rows -> status
+    set logs [file join $mini results-logs]
+    return [list $code $status [file exists [file join $logs llama-gguf.log]] \
+        [file exists [file join $logs llama-other.log]] \
+        [string match "*llama\tgguf\tskip\treason=gguf_fixture_build_failed\n*" $rows]]
+}
+
+test gguf-helper-clean {Regression builds the helper before launching the dependent child} -body {
+    ggufDispatchFixture gguf-clean {touch "$(BUILD_DIR)/gguf-fixture"}
+} -result {0 pass 1 1 0}
+
+test gguf-helper-failed {A failed helper build skips the dependent child and fails the campaign} -body {
+    ggufDispatchFixture gguf-failed {false}
+} -result {1 fail 0 1 1}
+
 # --- P3. Remove the fixtures and report results
 ::tcltest::removeDirectory lab-summary
+set failed $::tcltest::numTests(Failed)
 ::tcltest::cleanupTests
+exit [expr {$failed > 0}]

@@ -43,7 +43,8 @@
 # Lifecycle:
 # ------------------------------------------------------------------------
 #    P1 validates arguments and loads the package. P2 builds the corpus and obtains batch and
-#    individual vectors. P3 aggregates prefix errors and norms. P4 frees context then model.
+#    individual vectors. P3 aggregates errors, defined cosines and norms. P4 frees context then
+#    model.
 #    Invalid CLI input exits 2. Dimension or numeric errors can terminate before all rows are
 #    emitted.
 #
@@ -51,8 +52,8 @@
 # Restrictions:
 # ------------------------------------------------------------------------
 #    The complete eight-text corpus must fit one native batch. All three rows reuse that batch,
-#    without timing separate batches or using a native counter. The reported differences and
-#    cosine compare numeric outputs, without measuring semantic quality.
+#    without timing separate batches or using a native counter. The minimum cosine is NA when no
+#    comparison has a defined cosine. Metrics compare numeric outputs, not semantic quality.
 #
 # ========================================================================
 
@@ -73,119 +74,7 @@ if {![file isfile $modelPath]} {
 lappend auto_path $packageDir
 package require tclllama 0.1.0
 
-##########
-##########
-## Namespace: ::embeddingCharacterize
-## Description: Provide coordinate-level comparisons for characterization.
-## Public API: None. Helpers support the script entry point.
-## Internal groups: Absolute and relative error, cosine, Euclidean norm.
-## State: No persistent namespace variables.
-## Dependencies: Tcl numeric commands.
-## Lifecycle: Helpers live in the standalone script interpreter.
-## Restrictions: Calculations use Tcl double arithmetic on the native list results.
-namespace eval ::embeddingCharacterize {}
-
-##########
-# ::embeddingCharacterize::compare
-#
-# Description:
-#    Compare same-length coordinate lists.
-#
-# Syntax:
-#    ::embeddingCharacterize::compare left right
-#
-# Arguments:
-#    left - Batched numeric vector.
-#    right - Individual numeric reference.
-#
-# Returns:
-#    Dictionary with valid, max_abs, max_relative and cosine. Unequal lengths or non-finite values
-#        that reach the finite check yield valid 0. Relative error ignores reference magnitudes at
-#        or below 1e-8. An unavailable relative error or zero-norm cosine is NA.
-#
-# Errors:
-#    Invalid list/numeric input and Tcl arithmetic failures propagate.
-#
-# Side effects:
-#    None.
-#
-# Preconditions:
-#    Use finite lists within the numeric range of double arithmetic.
-#
-# Processing flow:
-#    P1. Reject unequal lengths and initialize accumulators.
-#    P2. Accumulate coordinate errors, dot product and squared norms.
-#    P3. Compute cosine when defined and emit the comparison.
-proc ::embeddingCharacterize::compare {left right} {
-    # --- P1. Reject unequal lengths and initialize accumulators
-    if {[llength $left] != [llength $right]} {
-        return [dict create valid 0 max_abs NA max_relative NA cosine NA]
-    }
-    set maxAbsolute 0.0
-    set maxRelative 0.0
-    set hasRelative 0
-    set dot 0.0
-    set leftNorm 0.0
-    set rightNorm 0.0
-    # --- P2. Accumulate coordinate errors, dot product and squared norms
-    foreach a $left b $right {
-        set a [expr {double($a)}]
-        set b [expr {double($b)}]
-        if {![expr {abs($a) < Inf && abs($b) < Inf}]} {
-            return [dict create valid 0 max_abs NA max_relative NA cosine NA]
-        }
-        set difference [expr {abs($a - $b)}]
-        if {$difference > $maxAbsolute} {
-            set maxAbsolute $difference
-        }
-        if {abs($b) > 1.0e-8} {
-            set relative [expr {$difference / abs($b)}]
-            if {$relative > $maxRelative} {
-                set maxRelative $relative
-            }
-            set hasRelative 1
-        }
-        set dot [expr {$dot + $a * $b}]
-        set leftNorm [expr {$leftNorm + $a * $a}]
-        set rightNorm [expr {$rightNorm + $b * $b}]
-    }
-    # --- P3. Compute cosine when defined and emit the comparison
-    if {$leftNorm <= 0.0 || $rightNorm <= 0.0} {
-        set cosine NA
-    } else {
-        set cosine [expr {$dot / sqrt($leftNorm * $rightNorm)}]
-    }
-    return [dict create valid 1 max_abs $maxAbsolute \
-        max_relative [expr {$hasRelative ? $maxRelative : "NA"}] cosine $cosine]
-}
-
-##########
-# ::embeddingCharacterize::norm
-#
-# Description:
-#    Compute a Euclidean norm without modifying the vector.
-#
-# Syntax:
-#    ::embeddingCharacterize::norm vector
-#
-# Arguments:
-#    vector - Numeric Tcl list.
-#
-# Returns:
-#    Square root of the sum of squared coordinates.
-#
-# Errors:
-#    Tcl numeric and list errors propagate.
-#
-# Side effects:
-#    None.
-proc ::embeddingCharacterize::norm {vector} {
-    set squared 0.0
-    foreach value $vector {
-        set squared [expr {$squared + double($value) * double($value)}]
-    }
-    return [expr {sqrt($squared)}]
-}
+source [file join [file dirname [info script]] embeddings_characterize_helpers.tcl]
 
 # --- P2. Prepare the corpus and evaluate both routes
 set texts [list \
@@ -224,14 +113,14 @@ try {
     # --- P3. Aggregate coordinate errors, cosine and batched-vector norms
     # Prefix rows share an eight-text batch. The call columns describe the
     # selected comparison workload rather than timing or counting new calls.
-    # Minimum cosine starts at 1.0 and only incorporates defined cosines.
+    # Minimum cosine includes defined comparisons and is NA when none are defined.
     puts "model\tdimension\ttexts\ttokens\tbatch_native_calls\tindividual_native_calls\tmax_abs_error\tmax_relative_error_gt_1e-8\tminimum_cosine\tmin_l2_norm\tmax_l2_norm"
     foreach count {2 4 8} {
         set totalTokens 0
         set maxAbsolute 0.0
         set maxRelative 0.0
         set hasRelative 0
-        set minimumCosine 1.0
+        set cosines {}
         set minNorm Inf
         set maxNorm 0.0
         set valid 1
@@ -253,9 +142,8 @@ try {
                 }
                 set hasRelative 1
             }
-            if {[dict get $comparison cosine] ne "NA" &&
-                [dict get $comparison cosine] < $minimumCosine} {
-                set minimumCosine [dict get $comparison cosine]
+            if {[dict get $comparison cosine] ne "NA"} {
+                lappend cosines [dict get $comparison cosine]
             }
             set currentNorm [::embeddingCharacterize::norm [lindex $batched $i]]
             if {$currentNorm < $minNorm} {
@@ -268,6 +156,7 @@ try {
         if {!$valid} {
             error "invalid vector dimensions or non-finite output in first $count texts"
         }
+        set minimumCosine [::embeddingCharacterize::minimumCosine $cosines]
         set relative [expr {$hasRelative ? $maxRelative : "NA"}]
         puts [join [list $modelLabel $dimension $count $totalTokens 1 $count \
             $maxAbsolute $relative $minimumCosine $minNorm $maxNorm] "\t"]

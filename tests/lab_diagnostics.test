@@ -1,0 +1,183 @@
+#!/usr/bin/env tclsh
+# ========================================================================
+# lab_diagnostics.test -- Laboratory statistics, fallback and timeout checks
+# Project: Tcl-Llama
+# Module: Laboratory regression tests
+# License: MIT (repository LICENSE).
+#
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Check even and odd median absolute deviations, undefined characterization values,
+#    absent resource fields and bounded external diagnostic execution.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest suite. Prints Tcltest results.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest 2, Bash and GNU timeout. No binding package, model or hardware is required.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Loads explicit helper libraries and creates a temporary probe report.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    The timeout regression temporarily sets the inspection deadline to one second.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh tests/lab_diagnostics.test
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    P1 loads helper libraries and allocates a scratch directory. P2 runs numeric, fallback and
+#    timeout cases. P3 removes the scratch directory and exits nonzero on Tcltest failures.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    The external timeout test runs only a local sleep process and does not inspect the host.
+#
+# ========================================================================
+
+set argv {}
+set argc 0
+package require tcltest 2
+namespace import ::tcltest::test
+set repo [file normalize [file join [file dirname [info script]] ..]]
+source [file join $repo tests embeddings_benchmark_helpers.tcl]
+source [file join $repo scripts lab generation_benchmark_helpers.tcl]
+source [file join $repo tests embeddings_characterize_helpers.tcl]
+source [file join $repo tests lifecycle_resources_helpers.tcl]
+source [file join $repo scripts lab inspect_helpers.tcl]
+set tmp [::tcltest::makeDirectory lab-diagnostics]
+
+test embedding-even-mad {even samples use the median of deviations} -body {
+    set summary [::embeddingBenchmark::distribution {1 3 5 9}]
+    list [dict get $summary median_ms] [dict get $summary mad_ms]
+} -result {4.0 2.0}
+
+test generation-even-mad {generation samples use the same even median rule} -body {
+    ::generationBenchmark::distribution {1 3 5 9}
+} -result {4.0 2.0}
+
+test odd-mad-control {odd samples retain the ordinary middle deviation} -body {
+    set summary [::embeddingBenchmark::distribution {1 2 100}]
+    list [dict get $summary median_ms] [dict get $summary mad_ms] \
+        [::generationBenchmark::distribution {1 2 100}]
+} -result {2 1 {2 1}}
+
+test empty-embedding-sample {an empty latency sample is rejected} -body {
+    catch {::embeddingBenchmark::distribution {}}
+} -result 1
+
+test empty-generation-sample {an empty generation sample is rejected} -body {
+    catch {::generationBenchmark::distribution {}}
+} -result 1
+
+test no-defined-cosine {all undefined comparisons render as NA} -body {
+    set values {}
+    foreach unused {1 2 3} {
+        set comparison [::embeddingCharacterize::compare {0 0} {0 0}]
+        lappend values [dict get $comparison cosine]
+    }
+    ::embeddingCharacterize::minimumCosine $values
+} -result NA
+
+test minimum-defined-cosine {undefined values do not hide a defined minimum} -body {
+    ::embeddingCharacterize::minimumCosine {NA 0.7 -0.2 NA 0.1}
+} -result -0.2
+
+test malformed-cosine {invalid characterization values fail explicitly} -body {
+    catch {::embeddingCharacterize::minimumCosine {NA unavailable}}
+} -result 1
+
+test missing-resource-fields {absent rollup values have stable n/a fields} -body {
+    lifecycleResourceFields [dict create rss_kib 100 hwm_kib 120 \
+        gguf_maps 0 gguf_size_kib 0 gguf_rss_kib 0 gguf_pss_kib 0]
+} -result {100 120 n/a n/a n/a n/a n/a n/a}
+
+test incomplete-resource-report {a report accepts absent smaps rollup counters} -body {
+    rename lifecycleMeasure lifecycleMeasureOriginal
+    proc lifecycleMeasure {modelPath} {
+        return [dict create rss_kib 100 hwm_kib 120 gguf_maps 0 \
+            gguf_size_kib 0 gguf_rss_kib 0 gguf_pss_kib 0]
+    }
+    set code [catch {lifecycleReport fixture 1 before_init} result]
+    rename lifecycleMeasure {}
+    rename lifecycleMeasureOriginal lifecycleMeasure
+    list $code [dict get $result rss_kib]
+} -result {0 100}
+
+test external-probe-timeout {a hung local diagnostic is classified as unsupported promptly} -body {
+    set previous $::labInspect::commandTimeoutSeconds
+    set ::labInspect::commandTimeoutSeconds 1
+    set report [open [file join $tmp timeout.tsv] w+]
+    try {
+        set started [clock milliseconds]
+        ::labInspect::probeCommand $report timeout [auto_execok sleep] {5}
+        flush $report
+        seek $report 0
+        set row [read $report]
+    } finally {
+        close $report
+        set ::labInspect::commandTimeoutSeconds $previous
+    }
+    list [string match "timeout\tunsupported\t*timeout*" [string trim $row]] \
+        [expr {[clock milliseconds] - $started < 4000}]
+} -result {1 1}
+
+test external-probe-positive {a short diagnostic keeps its pass result} -body {
+    set report [open [file join $tmp success.tsv] w+]
+    try {
+        ::labInspect::probeCommand $report short [auto_execok true] {}
+        flush $report
+        seek $report 0
+        string match "short\tpass\t*" [read $report]
+    } finally {
+        close $report
+    }
+} -result 1
+
+test external-probe-kill {a diagnostic that ignores TERM is still classified as a timeout} -body {
+    set previous $::labInspect::commandTimeoutSeconds
+    set ::labInspect::commandTimeoutSeconds 1
+    set channel [open [file join $tmp escalated.tsv] w+]
+    try {
+        set started [clock milliseconds]
+        ::labInspect::probeCommand $channel escalated bash {-c {trap '' TERM; exec sleep 8}}
+        set elapsed [expr {[clock milliseconds] - $started}]
+        seek $channel 0
+        set row [read $channel]
+        list [string match "escalated\tunsupported\t*exceeded*timeout*" $row] \
+            [expr {$elapsed >= 1000 && $elapsed < 5000}]
+    } finally {
+        close $channel
+        set ::labInspect::commandTimeoutSeconds $previous
+    }
+} -result {1 1}
+
+test external-probe-exit-code {exit 124 and tool stderr do not imitate the timeout supervisor} -body {
+    set channel [open [file join $tmp child-exit.tsv] w+]
+    try {
+        ::labInspect::probeCommand $channel child bash {-c {echo 'sending signal KILL' >&2; exit 124}}
+        seek $channel 0
+        string match "child\tunsupported\t*returned an error*" [read $channel]
+    } finally {
+        close $channel
+    }
+} -result 1
+
+::tcltest::removeDirectory lab-diagnostics
+set failed $::tcltest::numTests(Failed)
+::tcltest::cleanupTests
+exit [expr {$failed > 0}]

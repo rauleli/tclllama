@@ -19,14 +19,13 @@
 # ------------------------------------------------------------------------
 # Dependencies:
 # ------------------------------------------------------------------------
-#    Tcl 8.6, Tcltest 2. Uses only the namespace prefix of validate_hardware.tcl. The
+#    Tcl 8.6, Tcltest 2. Sources hardware_helpers.tcl without starting the validator CLI. The
 #    missing-evidence case can attempt to load Tcllib json.
 #
 # ------------------------------------------------------------------------
 # Files:
 # ------------------------------------------------------------------------
-#    Reads validate_hardware.tcl and evaluates the text before its set repo boundary. Negative
-#    cases use nonexistent paths.
+#    Loads the explicit hardware helper library. Negative cases use nonexistent paths.
 #
 # ------------------------------------------------------------------------
 # Configuration:
@@ -41,8 +40,8 @@
 # ------------------------------------------------------------------------
 # Lifecycle:
 # ------------------------------------------------------------------------
-#    P1 imports the helper namespace by its source boundary. P2 evaluates fixtures and emits
-#    Tcltest totals.
+#    P1 imports the helper namespace directly. P2 evaluates fixtures. P3 captures
+#    Tcltest failures, cleans up and exits nonzero if any test failed.
 #
 # ------------------------------------------------------------------------
 # Restrictions:
@@ -57,13 +56,7 @@ set argc 0
 package require tcltest 2
 namespace import ::tcltest::test
 # --- P1. Load the decision helpers without starting the CLI
-set script [file join [file dirname [info script]] .. scripts lab validate_hardware.tcl]
-set f [open $script r]; set text [read $f]; close $f
-set boundary [string first "\nset repo " $text]
-if {$boundary < 0} {
-    error "hardware namespace boundary missing"
-}
-eval [string range $text 0 [expr {$boundary - 1}]]
+source [file join [file dirname [info script]] .. scripts lab hardware_helpers.tcl]
 
 # --- P2. Classify synthetic CPU, GPU and build evidence
 # Missing CPU flags yield not_run.
@@ -159,4 +152,6 @@ test archive-coverage-missing {a missing compiled object fails closed} -body {
     catch {::hardwareValidation::requireArchiveCoverage {target/a.o 1 target/b.o 1} {target/a.o 1} target/ lib.a}
 } -result 1
 
+set failed $::tcltest::numTests(Failed)
 ::tcltest::cleanupTests
+exit [expr {$failed > 0}]

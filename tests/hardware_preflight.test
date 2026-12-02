@@ -8,8 +8,8 @@
 # ------------------------------------------------------------------------
 # Description:
 # ------------------------------------------------------------------------
-#    Check that missing or unreadable verbose logs stop the CPU baseline validator before
-#    package build or load.
+#    Check source path identity and verify that missing or unreadable verbose logs stop the CPU
+#    baseline validator before package build or load.
 #
 # ------------------------------------------------------------------------
 # Public API:
@@ -19,8 +19,8 @@
 # ------------------------------------------------------------------------
 # Dependencies:
 # ------------------------------------------------------------------------
-#    Tcl 8.6, Tcltest 2. Git, GNU timeout, cc, x86_64, and a clean pinned llama.cpp sibling
-#    checkout gate both tests. Tcllib json is used on the unreadable-log path when available.
+#    Tcl 8.6, Tcltest 2. Git, GNU timeout and realpath, cc, x86_64, and a clean pinned llama.cpp
+#    checkout gate the cases. Tcllib json is used on the unreadable-log path when available.
 #
 # ------------------------------------------------------------------------
 # Files:
@@ -31,7 +31,8 @@
 # ------------------------------------------------------------------------
 # Configuration:
 # ------------------------------------------------------------------------
-#    Clears CLI arguments. Selects cpu-baseline with separate output locations. The real helper
+#    TCLLLAMA_TEST_LLAMA_SRC overrides the default checkout next to the repository. Clears CLI
+#    arguments and selects cpu-baseline with separate output locations. The real helper
 #    is guarded by CPUID.
 #
 # ------------------------------------------------------------------------
@@ -42,8 +43,9 @@
 # ------------------------------------------------------------------------
 # Lifecycle:
 # ------------------------------------------------------------------------
-#    P1 creates the fixture and sets pinnedEngine. P2 starts two validator children and checks
-#    exit status and report rows. P3 removes the scratch directory and reports results.
+#    P1 creates the fixture and sets pinnedEngine. P2 starts validator children and checks
+#    exit status and report rows. P3 removes the scratch directory, captures Tcltest failures and
+#    exits nonzero if any test failed.
 #
 # ------------------------------------------------------------------------
 # Restrictions:
@@ -63,14 +65,22 @@ set root [::tcltest::makeDirectory hardware-preflight]
 set engine [file normalize [file join $root engine]]
 file mkdir $engine
 set source [file normalize [file join $repo ../llama.cpp]]
+if {[info exists ::env(TCLLLAMA_TEST_LLAMA_SRC)]} {
+    set source $::env(TCLLLAMA_TEST_LLAMA_SRC)
+}
 set pinned 1719dbb0ee7bdaf56de083079d3613bb670160a5
 set available [expr {$::tcl_platform(machine) eq "x86_64" &&
     [auto_execok timeout] ne {} && [auto_execok cc] ne {} &&
+    [auto_execok realpath] ne {} &&
     ![catch {exec git -C $source rev-parse HEAD} revision] &&
     [string trim $revision] eq $pinned &&
     ![catch {exec git -C $source status --porcelain} sourceStatus] &&
     [string trim $sourceStatus] eq {}}]
 ::tcltest::testConstraint pinnedEngine $available
+set sourceAlias [file join $root aliased-checkout]
+if {$available} {
+    file link -symbolic $sourceAlias [exec realpath -e -- $source]
+}
 set cache [open [file join $engine CMakeCache.txt] w]
 puts $cache "CMAKE_HOME_DIRECTORY:INTERNAL=$source"
 puts $cache {CMAKE_POSITION_INDEPENDENT_CODE:BOOL=ON}
@@ -120,7 +130,7 @@ proc preflight {name extra expected} {
     return [list $code [file exists [file join $out package]] [expr {[string first $expected $report] >= 0}]]
 }
 
-# --- P2. Run missing and invalid log preflight cases
+# --- P2. Run source identity and log preflight cases
 # Assert exit 1, no package and a not_run provenance row without -build-log.
 test no-log {missing log stops before build or load} -constraints pinnedEngine -body {
     preflight no-log {} "profile_config\tcpu-baseline\tnot_run"
@@ -131,6 +141,16 @@ test bad-log {invalid log stops before build or load} -constraints pinnedEngine 
         "profile_config\tcpu-baseline\tfail"
 } -result {1 0 1}
 
+test alias-source {an alias of the cached checkout reaches the missing log gate}         -constraints pinnedEngine -body {
+    preflight alias-source [list -llama-src $sourceAlias] "profile_config\tcpu-baseline\tnot_run"
+} -result {1 0 1}
+
+test mismatched-source {a different explicit directory stops before package build}         -constraints pinnedEngine -body {
+    preflight mismatched-source [list -llama-src $root]         {engine CMake source does not match requested checkout}
+} -result {1 0 1}
+
 # --- P3. Remove the fixture and report results
 ::tcltest::removeDirectory hardware-preflight
+set failed $::tcltest::numTests(Failed)
 ::tcltest::cleanupTests
+exit [expr {$failed > 0}]

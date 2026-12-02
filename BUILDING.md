@@ -109,11 +109,21 @@ for model in llama qwen; do
         qwen)  model_path=/path/to/qwen3-1.7b.gguf ;;
     esac
     for suite in tests/*.test; do
+        case "$suite" in
+            tests/failure_injection.test|tests/native_boundary.test|tests/input_validation.test)
+                continue ;;
+        esac
         TCLLLAMA_TEST_MODEL="$model_path" TCLLLAMA_TEST_CHAT=1 \
             tclsh "$suite" build/local || exit 1
     done
 done
 ```
+
+Run the two fixture-specific suites separately. Supply the synthetic fixtures
+in the same order as the runner options below. Use the production package for
+`native_boundary.test` and run `input_validation.test` with both production
+and instrumented packages. Run `failure_injection.test` in the instrumented
+profile.
 
 The current Tcl suites cover arguments, compatibility, context continuity,
 GBNF, lifecycle, logit bias, sampling, JSON Schema, native context/sequence
@@ -175,6 +185,8 @@ tclsh scripts/lab/run.tcl -scenarios engine-build \
     -engine-options '-DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON'
 tclsh scripts/lab/run.tcl -scenarios 'build regression testing native sanitizers benchmark' \
     -build-dir build/lab-cpu -test-build-dir build/lab-testing \
+    -boundary-fixtures 'tokenizer.gguf encoder.gguf decoder.gguf llama-embed.gguf' \
+    -input-fixtures 'sampling.gguf metadata.gguf templates no-template.gguf unsupported-template.gguf pieces.gguf' \
     -llama-build-dir build/llama-lab \
     -cxx g++ -cxxflags '-O2' -threads 4 -repetitions 5 -timeout 1200 \
     -results build/lab-results/cpu.tsv
@@ -196,16 +208,31 @@ passes. Use `-timeout N` to set each Tcltest suite's limit in whole seconds
 (1–2147483647, default 1200). GNU `timeout` sends TERM at the deadline
 and allows five seconds before sending KILL. The runner uses Bash to keep
 supervisor diagnostics separate from suite output.
+The `regression` and `native` scenarios prepare `gguf-fixture` with the
+selected build directory, engine and compiler before dispatching `gguf.test`.
+A failed helper build fails the campaign and skips the dependent suite while
+leaving unrelated suites eligible to run.
+
 The TSV keeps its existing statuses and records the reason, exit status
 and signal when available. Supervisor diagnostics are written to the
 adjacent `.log.monitor` file.
+
+Replace the example fixture names with paths to the matching local synthetic
+GGUFs. Relative paths are resolved from the repository root. Each fixture
+option takes an ordered Tcl list. The `templates` directory must contain
+`template-255.gguf`, `template-256.gguf` and `template-257.gguf`. The
+`regression` scenario runs the boundary and input suites once per production
+package, requiring seven and eight passes respectively. The `testing`
+scenario requires nine input passes, including the instrumented second-render
+case, and runs the fault-injection suite. Missing special fixtures produce a
+`reason=missing_fixtures` result before the child starts.
 The native CPU runner does not claim AVX/AVX2, AVX-512, or GPU coverage merely
 because a later host reports those features.
 
 `scripts/lab/validate_hardware.tcl` runs bounded validation using existing lab
 suites. CPU certification requires a fresh output directory, a clean static PIC
 llama.cpp build, its complete verbose build log, `compile_commands.json`, Tcl
-8.6, Tcllib `json`, GNU `ar`, `timeout`, `sha256sum`, `mktemp`, and the Llama 1B and
+8.6, Tcllib `json`, GNU `ar`, `realpath`, `timeout`, `sha256sum`, `mktemp`, and the Llama 1B and
 MiniLM blobs. Supply the log from the same build, for example:
 
 ```sh
@@ -216,6 +243,12 @@ tclsh scripts/lab/validate_hardware.tcl -profile cpu-avx2 \
     -llama-build /path/to/avx2-llama-build \
     -build-log /path/to/other-build-logs/llama-build.log -output /private/another-new-run
 ```
+
+The validator resolves the source checkout recorded in `CMakeCache.txt`.
+Use `-llama-src PATH` to require a specific checkout. A symbolic link to the
+same checkout is accepted. Source inputs must resolve inside the verified tree
+or the CMake build directory for generated files. The configure log's Git
+abbreviation must resolve to the full pinned commit in that checkout.
 
 It checks the pinned source revision, selected CMake cache and compiler command
 records, matches every recorded compiler invocation to the verbose log, checks

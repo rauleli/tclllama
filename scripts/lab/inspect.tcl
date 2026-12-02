@@ -19,8 +19,8 @@
 # ------------------------------------------------------------------------
 # Dependencies:
 # ------------------------------------------------------------------------
-#    Tcl 8.6. Optional Linux procfs and os-release, g++ or c++, lscpu, nvidia-smi, rocm-smi,
-#    clinfo, ldd and tclllama 0.1.0.
+#    Tcl 8.6, GNU timeout and Bash. Optional Linux procfs and os-release, g++ or c++, lscpu, nvidia-smi,
+#    rocm-smi, clinfo, ldd and tclllama 0.1.0.
 #
 # ------------------------------------------------------------------------
 # Files:
@@ -51,174 +51,13 @@
 # Restrictions:
 # ------------------------------------------------------------------------
 #    CPU reporting uses the first flags line. Device enumeration and reported flags do not
-#    verify instruction execution, OS extended register state or backend compute. Optional
-#    commands run synchronously without a local deadline. Reports can contain host and path
-#    data.
+#    verify instruction execution, OS extended register state or backend compute. External
+#    diagnostic commands are bounded to five seconds plus a one-second TERM grace period. Reports
+#    can contain host and path data.
 #
 # ========================================================================
 
-##########
-##########
-## Namespace: ::labInspect
-## Description: Write report rows and gather optional inputs.
-## Public API: None. Helpers support the script entry point.
-## Internal groups: TSV, host files, tools and package queries.
-## State: No persistent state. Package inspection may change auto_path.
-## Dependencies: Tcl core, caller output, optional commands and package.
-## Lifecycle: Initialized once before inspection. Opens and closes its own input channels.
-## Restrictions: Callers own the report channel.
-namespace eval ::labInspect {
-    ##########
-    # ::labInspect::row
-    #
-    # Description:
-    #    Write one TSV row with flattened value and reason fields.
-    #
-    # Syntax:
-    #    ::labInspect::row channel key state value reason
-    #
-    # Arguments:
-    #    channel - Writable report channel.
-    #    key - Probe identifier.
-    #    state - Caller status.
-    #    value - Observation.
-    #    reason - Diagnostic or empty string.
-    #
-    # Returns:
-    #    Empty string.
-    #
-    # Errors:
-    #    Output errors propagate.
-    #
-    # Side effects:
-    #    Replaces tabs and line breaks in value and reason only, then writes one row.
-    proc row {channel key state value reason} {
-        set clean [string map [list "\t" { } "\r" { } "\n" { }] $value]
-        set why [string map [list "\t" { } "\r" { } "\n" { }] $reason]
-        puts $channel "$key\t$state\t$clean\t$why"
-    }
-
-    ##########
-    # ::labInspect::probeCommand
-    #
-    # Description:
-    #    Run a discovered diagnostic synchronously and report its outcome.
-    #
-    # Syntax:
-    #    ::labInspect::probeCommand channel key command arguments
-    #
-    # Arguments:
-    #    channel - Writable report channel.
-    #    key - Probe key.
-    #    command - Executable word accepted by auto_execok and exec.
-    #    arguments - Tcl list of argument words.
-    #
-    # Returns:
-    #    Empty string.
-    #
-    # Errors:
-    #    Lookup or execution failure becomes unsupported. Report output errors propagate.
-    #
-    # Side effects:
-    #    Runs the command without a deadline, merges stderr into stdout, and emits trimmed output on
-    #        success.
-    proc probeCommand {channel key command arguments} {
-        if {[auto_execok $command] eq {}} {
-            row $channel $key unsupported {} "$command is unavailable"
-            return
-        }
-        if {[catch {exec -keepnewline $command {*}$arguments 2>@1} output]} {
-            row $channel $key unsupported $output "$command returned an error"
-            return
-        }
-        row $channel $key pass [string trim $output] {}
-    }
-
-    ##########
-    # ::labInspect::readFile
-    #
-    # Description:
-    #    Read a complete host metadata file if readable.
-    #
-    # Syntax:
-    #    ::labInspect::readFile path
-    #
-    # Arguments:
-    #    path - Input file path.
-    #
-    # Returns:
-    #    Text contents or an empty string for an unreadable or empty file.
-    #
-    # Errors:
-    #    Open, read and close failures propagate after the readability check.
-    #
-    # Side effects:
-    #    Opens input read-only and closes it in finally.
-    proc readFile {path} {
-        if {![file readable $path]} {
-            return {}
-        }
-        set input [open $path r]
-        try {
-            set contents [read $input]
-        } finally {
-            close $input
-        }
-        return $contents
-    }
-
-    ##########
-    # ::labInspect::probePackage
-    #
-    # Description:
-    #    Report package load status and available native introspection.
-    #
-    # Syntax:
-    #    ::labInspect::probePackage channel packageDir
-    #
-    # Arguments:
-    #    channel - Writable report channel.
-    #    packageDir - Candidate package search directory or empty string to omit.
-    #
-    # Returns:
-    #    Empty string.
-    #
-    # Errors:
-    #    Load and native query errors are written as rows. Channel errors propagate.
-    #
-    # Side effects:
-    #    Appends the directory to auto_path, may load tclllama, and queries engine information,
-    #        backends and devices. Does not confirm the loaded path.
-    #
-    # Dependencies:
-    #    tclllama 0.1.0 for native queries.
-    proc probePackage {channel packageDir} {
-        if {$packageDir eq {}} {
-            return
-        }
-        if {![file isdirectory $packageDir]} {
-            row $channel tclllama unsupported {} "package directory not found: $packageDir"
-            return
-        }
-        lappend ::auto_path [file normalize $packageDir]
-        if {[catch {package require tclllama 0.1.0} message]} {
-            row $channel tclllama fail $message {package load failed}
-            return
-        }
-        row $channel tclllama pass [package provide tclllama] {}
-        foreach {key command} {
-            engine_info {llama::engine_info}
-            backend_info {llama::backend_info}
-            devices {llama::devices}
-        } {
-            if {[catch {{*}$command} value]} {
-                row $channel "llama_$key" unsupported $value {native query failed}
-            } else {
-                row $channel "llama_$key" pass $value {}
-            }
-        }
-    }
-}
+source [file join [file dirname [info script]] inspect_helpers.tcl]
 
 # --- P1. Parse options and acquire the report channel
 set packageDir {}
