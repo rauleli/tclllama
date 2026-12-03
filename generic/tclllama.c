@@ -2885,16 +2885,41 @@ static int PreparePromptBatch(Tcl_Interp *interp,
 }
 
 /**
- * @brief Decode prepared prompt rows for sequence zero.
+ * @brief Decode prepared prompt rows for sequence zero in native batches.
  * @param[in,out] state Live generation handle.
- * @param[in] batch Borrowed prompt batch from PreparePromptBatch.
- * @return Native status. Success clears the pending KV flag.
+ * @param[in] batch Nonempty prompt batch borrowed from PreparePromptBatch.
+ * @return Zero on success, the first decode failure status, or -1 if noncausal
+ *     attention would require splitting the prompt.
+ * Each view preserves the prepared token order, absolute positions and output
+ * flags. Only the final prompt token requests logits. For causal attention,
+ * llama.cpp subdivides each batch as needed using the effective n_ubatch.
+ * No sampler or binding position is changed here. Success clears the pending KV
+ * flag. On failure, the caller resets inference, including any decoded prefix.
  */
 static int DecodePromptBatch(LlamaState *state, const llama_batch &batch) {
-    const int status = EvaluateBatch(state, batch);
-    if (status == 0)
-        state->sequence_fork_pending = false;
-    return status;
+    const int32_t batch_limit = llama_n_batch(state->ctx);
+    if (!llama_get_causal_attn(state->ctx) &&
+        static_cast<uint32_t>(batch.n_tokens) > llama_n_ubatch(state->ctx)) {
+        return -1;
+    }
+
+    for (int32_t offset = 0; offset < batch.n_tokens;) {
+        const int32_t count = std::min(batch_limit, batch.n_tokens - offset);
+        const llama_batch view = {count,
+            batch.token + offset,
+            nullptr,
+            batch.pos + offset,
+            batch.n_seq_id + offset,
+            batch.seq_id + offset,
+            batch.logits + offset};
+        const int status = EvaluateBatch(state, view);
+        if (status != 0) {
+            return status;
+        }
+        offset += count;
+    }
+    state->sequence_fork_pending = false;
+    return 0;
 }
 
 /**
@@ -3415,7 +3440,7 @@ static int Llama_Generate_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_O
         Tcl_SetObjResult(interp, Tcl_NewStringObj("Prompt must produce at least one token", -1));
         return TCL_ERROR;
     }
-    if (past + n_tok >= state->n_ctx) {
+    if (n_tok >= state->n_ctx - past) {
         char msg[256];
         snprintf(msg,
             sizeof(msg),

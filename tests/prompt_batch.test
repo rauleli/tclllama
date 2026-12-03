@@ -1,0 +1,223 @@
+#!/usr/bin/env tclsh
+# ========================================================================
+# prompt_batch.test -- Prompt evaluation across native batch boundaries
+# Project: Tcl-Llama
+# Module: Binding regression tests
+# License: MIT (repository LICENSE).
+#
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Exercise generate and chat with prompts that fit in the context. Also
+#    check continuation, overflow and the explicit prefill limit.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest suite. Prints case results and an aggregate summary.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest 2, tclllama 0.1.0 and a local causal decoder GGUF.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Loads the selected package and reads the configured GGUF.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    TCLLLAMA_TEST_MODEL names the decoder fixture. Cases skip if it is absent.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh tests/prompt_batch.test ?packageDir? ?tcltestOptions?
+#    The default package directory is build/local.
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    Loads one model and gives each test independent contexts, released in
+#    Tcltest cleanup. Exits 1 if a case fails and 0 otherwise.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Use a decoder with contiguous native KV positions and a supported chat
+#    template or the binding's default renderer.
+# ========================================================================
+
+package require Tcl 8.6
+set packageDir [file normalize [expr {$argc ? [lindex $argv 0] : "build/local"}]]
+set argv [lrange $argv 1 end]
+set argc [llength $argv]
+package require tcltest 2
+namespace import ::tcltest::test
+lappend auto_path $packageDir
+package require tclllama 0.1.0
+set hasModel [expr {
+    [info exists ::env(TCLLLAMA_TEST_MODEL)] && [file isfile $::env(TCLLLAMA_TEST_MODEL)]
+}]
+::tcltest::testConstraint model $hasModel
+
+##########
+# ::promptBatchContext
+#
+# Description: Create a 512-token context with the requested logical batch.
+# Syntax: ::promptBatchContext model batchSize
+# Arguments: model - Shared model handle. batchSize - Requested n_batch.
+# Returns: A context owned by the caller, with effective n_ubatch 16.
+# Errors: Propagates binding errors and rejects unexpected effective limits.
+# Side effects: Allocates inference resources for the shared model.
+proc ::promptBatchContext {model batchSize} {
+    set context [llama::context_create $model 512 -options [dict create         n_threads 4 n_threads_batch 4 n_batch $batchSize n_ubatch 16]]
+    set effective [dict get [llama::info $context] context effective]
+    if {[dict get $effective n_batch] != $batchSize || [dict get $effective n_ubatch] != 16} {
+        llama::context_free $context
+        error "unexpected effective batch sizes: $effective"
+    }
+    return $context
+}
+
+##########
+# ::promptBatchText
+#
+# Description: Find a mixed-token prompt whose effective tokenization has the given length.
+# Syntax: ::promptBatchText context count addSpecial
+# Arguments: context - Tokenizer handle. count - Target length. addSpecial - BOS policy.
+# Returns: The verified prompt text.
+# Errors: Propagates tokenizer errors or reports that the fixture cannot produce the length.
+# Side effects: None.
+proc ::promptBatchText {context count addSpecial} {
+    foreach pattern {{ a b c d} abcd { a} a} {
+        set text [string repeat $pattern $count]
+        for {set length 1} {$length <= [string length $text]} {incr length} {
+            set prompt [string range $text 0 [expr {$length - 1}]]
+            set tokens [llama::tokenize $context $prompt -add_special $addSpecial]
+            if {[llength $tokens] == $count} {
+                return $prompt
+            }
+        }
+    }
+    error "could not construct a $count-token prompt"
+}
+
+##########
+# ::promptBatchPosition
+#
+# Description: Read the binding position and native KV bounds for sequence zero.
+# Syntax: ::promptBatchPosition context
+# Arguments: context - Live single-sequence inference handle.
+# Returns: A list of n_past, inclusive native minimum and inclusive native maximum.
+# Errors: Propagates binding errors.
+# Side effects: None.
+proc ::promptBatchPosition {context} {
+    set memory [llama::memory_info $context]
+    return [list [llama::get_context $context] [dict get $memory pos_min]         [dict get $memory pos_max]]
+}
+
+if {$hasModel} {
+    set model [llama::model_load $::env(TCLLLAMA_TEST_MODEL)]
+}
+try {
+    foreach {case count} {B01 31 B02 32 B03 33 B04 101} {
+        test prompt-batch-$case "Generate from $count effective tokens with n_batch 32" \
+            -constraints model -setup {
+                set small [promptBatchContext $model 32]
+                set large [promptBatchContext $model 512]
+            } -body {
+                set prompt [promptBatchText $small $count true]
+                set switches {-max_tokens 1 -details true -options {temperature 0 seed 42}}
+                set reference [llama::generate $large $prompt {*}$switches]
+                set actual [llama::generate $small $prompt {*}$switches]
+                set past [expr {$count + [dict get $actual generated_tokens]}]
+                list [expr {$actual eq $reference}]                     [expr {$count == [dict get [llama::info $small] telemetry n_eval]}]                     [expr {[promptBatchPosition $small] eq [list $past 0 [expr {$past - 1}]]}] \
+                    [expr {[promptBatchPosition $small] eq [promptBatchPosition $large]}]
+            } -cleanup {
+                llama::context_free $large
+                llama::context_free $small
+            } -result {1 1 1 1}
+    }
+
+    test prompt-batch-B05 {Chat compares a multi-turn history across logical batch sizes} \
+        -constraints model -setup {
+            set small [promptBatchContext $model 32]
+            set large [promptBatchContext $model 512]
+        } -body {
+            set content [promptBatchText $small 80 false]
+            set history [list [dict create role user content $content]                 [dict create role assistant content Hello] [dict create role user content Continue]]
+            set switches {-max_tokens 1 -details true -options {temperature 0 seed 42}}
+            set reference [llama::chat $large $history {*}$switches]
+            set actual [llama::chat $small $history {*}$switches]
+            set count [dict get [llama::info $large] telemetry n_eval]
+            set past [expr {$count + [dict get $actual generated_tokens]}]
+            list [expr {$count > 32 && $count < 512}] [expr {$actual eq $reference}]                 [expr {$count == [dict get [llama::info $small] telemetry n_eval]}]                 [expr {[promptBatchPosition $small] eq [list $past 0 [expr {$past - 1}]]}] \
+                [expr {[promptBatchPosition $small] eq [promptBatchPosition $large]}]
+        } -cleanup {
+            llama::context_free $large
+            llama::context_free $small
+        } -result {1 1 1 1 1}
+
+    test prompt-batch-B06 {Continuation preserves its KV prefix and active grammar progress} \
+        -constraints model -setup {
+            set small [promptBatchContext $model 32]
+            set large [promptBatchContext $model 512]
+        } -body {
+            set grammar {root ::= "abcdefghijk!?"}
+            set options [dict create grammar $grammar temperature 0 seed 42]
+            set first [llama::generate $small Hello -max_tokens 1 -details true -options $options]
+            set referenceFirst [llama::generate $large Hello -max_tokens 1 -details true                 -options $options]
+            set past [llama::get_context $small]
+            set prompt [promptBatchText $small 69 false]
+            set actual [llama::generate $small $prompt -max_tokens 1 -details true]
+            set reference [llama::generate $large $prompt -max_tokens 1 -details true]
+            set prefix "[dict get $first output][dict get $actual output]"
+            set expected [expr {$past + 69 + [dict get $actual generated_tokens]}]
+            list [expr {$first eq $referenceFirst && [dict get $first generated_tokens] == 1}]                 [expr {$actual eq $reference && [dict get $actual generated_tokens] == 1}]                 [expr {[string length $prefix] > [string length [dict get $first output]] &&
+                    [string first $prefix abcdefghijk!?] == 0}]                 [expr {69 == [dict get [llama::info $small] telemetry n_eval]}]                 [expr {[promptBatchPosition $small] eq [list $expected 0 [expr {$expected - 1}]]}]                 [expr {[promptBatchPosition $small] eq [promptBatchPosition $large]}]
+        } -cleanup {
+            llama::context_free $large
+            llama::context_free $small
+        } -result {1 1 1 1 1 1}
+
+    test prompt-batch-B07 {Context overflow preserves active KV, position and sampling options} \
+        -constraints model -setup {
+            set small [promptBatchContext $model 32]
+        } -body {
+            llama::generate $small Hello -max_tokens 1 -options {temperature 0 seed 42}
+            set previousState [llama::state_get $small]
+            set previousPosition [promptBatchPosition $small]
+            set previousSampling [dict get [llama::info $small] sampling]
+            set prompt [promptBatchText $small 513 true]
+            set code [catch {llama::generate $small $prompt -reset true                 -options {temperature 1}} message options]
+            set history [list [dict create role user content $prompt]]
+            set chatCode [catch {llama::chat $small $history -options {temperature 1}} chatMessage]
+            list $code [dict get $options -errorcode]                 [expr {$message eq {Context overflow: n_past=0 + n_tok=513 >= n_ctx=512}}]                 $chatCode [expr {$chatMessage eq {Context overflow in chat}}]                 [expr {$previousState eq [llama::state_get $small]}]                 [expr {$previousPosition eq [promptBatchPosition $small]}]                 [expr {$previousSampling eq [dict get [llama::info $small] sampling]}]
+        } -cleanup {
+            llama::context_free $small
+        } -result {1 NONE 1 1 1 1 1 1}
+
+    test prompt-batch-prefill {Explicit prefill retains its one-batch contract} \
+        -constraints model -setup {
+            set small [promptBatchContext $model 32]
+        } -body {
+            set prompt [promptBatchText $small 33 true]
+            set tokens [llama::tokenize $small $prompt -add_special true]
+            set past [llama::prefill $small [lrange $tokens 0 31]]
+            set code [catch {llama::prefill $small $tokens} message]
+            list $past $code $message [promptBatchPosition $small]
+        } -cleanup {
+            llama::context_free $small
+        } -result {32 1 {token list must contain between 1 and n_batch tokens} {32 0 31}}
+} finally {
+    if {$hasModel} {
+        llama::model_free $model
+    }
+}
+
+set failed $::tcltest::numTests(Failed)
+::tcltest::cleanupTests
+exit [expr {$failed > 0}]

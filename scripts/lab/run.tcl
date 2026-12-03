@@ -440,7 +440,7 @@ foreach scenario [dict get $options -scenarios] {
                         [list llama $model] \
                         [list qwen $qwenModel]] {
                         lassign $fixture label fixturePath
-                        foreach testName {lifecycle.test failure_injection.test shared_model.test sequence_text.test streaming.test grammar.test} {
+                        foreach testName {lifecycle.test failure_injection.test shared_model.test sequence_text.test streaming.test grammar.test prompt_batch.test} {
                             set testPath [file join $repo tests $testName]
                             if {[file isfile $fixturePath]} {
                                 if {![::labRun::testSuite $testPath $sanitizerDir \

@@ -246,6 +246,12 @@ most once, and `-max_tokens` cannot be combined with `-options num_predict`.
 Stop token IDs must be integers in the loaded model vocabulary range.
 If `generate` tokenizes the resulting prompt to zero tokens, it returns a Tcl
 error before changing the active context or applying sampling overrides.
+In causal generation, `generate` and `chat` accept prompts longer than the
+effective `n_batch` by decoding consecutive batches. The engine applies
+`n_ubatch` within each native batch. The full tokenized input must fit in
+the remaining context and leave at least one position for generation.
+If prompt decoding fails, active inference is reset, including any prompt
+prefix already decoded.
 For both `generate` and `chat`, prompt-batch allocation and any replacement
 sampler are prepared before changing options, resetting context or decoding.
 A preparation failure preserves the active context, sampler and settings.

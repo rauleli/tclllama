@@ -127,8 +127,8 @@ profile.
 
 The current Tcl suites cover arguments, compatibility, context continuity,
 GBNF, lifecycle, logit bias, sampling, JSON Schema, native context/sequence
-state, snapshots, strategies, streaming and shared native models with
-independent contexts. The test names and test files are the source of truth for
+state, snapshots, strategies, prompt batching, streaming and shared native
+models with independent contexts. The test names and test files are the source of truth for
 coverage; passing these suites does not establish universal model
 compatibility.
 
