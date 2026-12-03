@@ -1,0 +1,7 @@
+/* Export the Tcl loader entry and bind all engine/common symbols locally. */
+{
+    global:
+        Tclllama_Init;
+    local:
+        *;
+};

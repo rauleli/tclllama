@@ -16,6 +16,8 @@ TCLSH = @TCLSH_PROG@
 LLAMA_INCLUDES = @LLAMA_INCLUDES@
 LLAMA_DIR = @LLAMA_DIR@
 LLAMA_ARCHIVES = @LLAMA_ARCHIVES@
+LLAMA_BUILD_DIR = @llama_build_path@
+STATIC_COMMON = @STATIC_COMMON@
 CFLAGS = @CFLAGS@
 CFLAGS_DEFAULT = @CFLAGS_DEFAULT@
 CFLAGS_WARNING = @CFLAGS_WARNING@
@@ -30,6 +32,7 @@ PKG_LIB_FILE = @PKG_LIB_FILE@
 
 BUILD_DIR = .
 PKG_INSTALL_DIR = $(DESTDIR)$(libdir)/$(PACKAGE_NAME)$(PACKAGE_VERSION)
+NATIVE_INSTALL_FILES = native-build.txt LICENSE.tclllama LICENSE.llama.cpp LICENSE.nlohmann-json
 SHLIB = $(PKG_LIB_FILE)
 SHA256_SHLIB = sha256$(TCL_SHLIB_SUFFIX)
 SHA256_FAULTS = $(BUILD_DIR)/sha256-faults
@@ -37,13 +40,28 @@ SHA256_CXXFLAGS = $(CFLAGS) $(PKG_CFLAGS) -std=c++11 -pthread $(TCL_INCLUDE_SPEC
 
 SCHEMA_NAMES = json json-schema json-schema-to-grammar unicode common trie
 SCHEMA_OBJS = $(addprefix $(BUILD_DIR)/native-,$(addsuffix .o,$(SCHEMA_NAMES)))
+ENGINE_ARCHIVES = $(LLAMA_ARCHIVES)
+
+ifeq ($(STATIC_COMMON),yes)
+# The upstream archives provide Schema and chat together. The link retains
+# the internal chat entry even before the binding has a consumer for it.
+SCHEMA_OBJS = $(BUILD_DIR)/static_common.o
+ENGINE_ARCHIVES := $(addprefix $(LLAMA_BUILD_DIR)/common/,libllama-common.a libllama-common-base.a) \
+	$(LLAMA_ARCHIVES)
+NATIVE_EXPORTS = $(srcdir)/generic/static_common.map
+NATIVE_LINK_FLAGS = -Wl,-z,defs,-z,text,--version-script=$(NATIVE_EXPORTS) \
+	-Wl,--require-defined=tclllama_common_chat_entry
+NATIVE_LINK_INPUTS = $(NATIVE_EXPORTS) native-build.txt
+NATIVE_CHECK = check-static-common
+endif
+
 OBJS = $(BUILD_DIR)/tclllama.o \
 	$(SCHEMA_OBJS) $(BUILD_DIR)/schema_adapter.o
 
 COMMON_FLAGS = $(CPPFLAGS) $(CFLAGS) $(PKG_CFLAGS) \
 	-DUSE_TCL_STUBS -I. $(TCL_INCLUDE_SPEC) \
 	$(LLAMA_INCLUDES) $(SHLIB_CFLAGS)
-ENGINE_LIBS = -Wl,--start-group $(LLAMA_ARCHIVES) -Wl,--end-group \
+ENGINE_LIBS = -Wl,--start-group $(ENGINE_ARCHIVES) -Wl,--end-group \
 	-fopenmp -ldl -lpthread -lm -lcrypto
 
 all: $(SHLIB) pkgIndex.tcl sha256
@@ -60,9 +78,22 @@ $(SHA256_FAULTS): $(srcdir)/tests/sha256_faults.cpp $(srcdir)/generic/sha256.c
 	$(CXX) $(CPPFLAGS) $(SHA256_CXXFLAGS) $(LDFLAGS) "$<" $(TCL_LIB_SPEC) \
 		-Wl,-rpath,"$(TCL_RUNTIME_DIR)" -lcrypto -o "$@"
 
-$(SHLIB): $(OBJS) $(LLAMA_ARCHIVES) Makefile
-	$(CXX) -shared $(LDFLAGS) -Wl,--gc-sections -o $@ $(OBJS) \
+$(SHLIB): $(OBJS) $(ENGINE_ARCHIVES) $(NATIVE_LINK_INPUTS) Makefile | $(NATIVE_CHECK)
+	$(CXX) -shared $(LDFLAGS) $(NATIVE_LINK_FLAGS) -Wl,--gc-sections -o $@ $(OBJS) \
 		$(TCL_STUB_LIB_SPEC) $(LIBS) $(ENGINE_LIBS)
+
+ifeq ($(STATIC_COMMON),yes)
+check-static-common:
+	@manifest=$$($(SHELL) "$(srcdir)/scripts/static_common_manifest.sh" \
+		"$(LLAMA_DIR)" "$(LLAMA_BUILD_DIR)" "$(CXX)") && \
+		printf '%s\n' "$$manifest" | cmp -s native-build.txt - || \
+		{ echo "Static common inputs changed. Re-run configure after rebuilding llama-common." >&2; exit 1; }
+
+$(BUILD_DIR)/static_common.o: $(srcdir)/generic/static_common.cpp Makefile | check-static-common
+	$(CXX) $(COMMON_FLAGS) -std=c++17 -fvisibility=hidden -c $< -o $@
+
+.PHONY: check-static-common
+endif
 
 $(BUILD_DIR)/tclllama.o: $(srcdir)/generic/tclllama.c \
 		$(srcdir)/generic/stream_buffer.h $(srcdir)/generic/sampling_guard.h \
@@ -87,19 +118,31 @@ install: all
 	install -m 755 $(SHA256_SHLIB) $(PKG_INSTALL_DIR)/$(SHA256_SHLIB)
 	install -m 644 pkgIndex.tcl $(PKG_INSTALL_DIR)/pkgIndex.tcl
 	install -m 644 $(srcdir)/library/*.tcl $(PKG_INSTALL_DIR)/
+ifeq ($(STATIC_COMMON),yes)
+	install -m 644 native-build.txt $(PKG_INSTALL_DIR)/native-build.txt
+	sha256sum -- "$(SHLIB)" >> $(PKG_INSTALL_DIR)/native-build.txt
+	install -m 644 "$(srcdir)/LICENSE" $(PKG_INSTALL_DIR)/LICENSE.tclllama
+	install -m 644 "$(LLAMA_DIR)/LICENSE" $(PKG_INSTALL_DIR)/LICENSE.llama.cpp
+	cat "$(srcdir)/generic/static_common_notices.txt" >> $(PKG_INSTALL_DIR)/LICENSE.llama.cpp
+	install -m 644 "$(LLAMA_DIR)/licenses/LICENSE-jsonhpp" $(PKG_INSTALL_DIR)/LICENSE.nlohmann-json
+else
+	rm -f $(addprefix $(PKG_INSTALL_DIR)/,$(NATIVE_INSTALL_FILES))
+endif
 
 uninstall:
 	rm -f $(PKG_INSTALL_DIR)/$(SHLIB) $(PKG_INSTALL_DIR)/$(SHA256_SHLIB) $(PKG_INSTALL_DIR)/pkgIndex.tcl
 	for file in $(srcdir)/library/*.tcl; do \
 		name=$${file##*/}; rm -f $(PKG_INSTALL_DIR)/$$name; \
 	done
+	rm -f $(addprefix $(PKG_INSTALL_DIR)/,$(NATIVE_INSTALL_FILES))
 	-rmdir $(PKG_INSTALL_DIR) 2>/dev/null || true
 
 clean:
-	rm -f $(OBJS) $(SHLIB) $(BUILD_DIR)/sha256.o $(SHA256_SHLIB) $(SHA256_FAULTS)
+	rm -f $(OBJS) $(addprefix $(BUILD_DIR)/native-,$(addsuffix .o,$(SCHEMA_NAMES))) \
+		$(BUILD_DIR)/static_common.o $(SHLIB) $(BUILD_DIR)/sha256.o $(SHA256_SHLIB) $(SHA256_FAULTS)
 
 distclean: clean
-	rm -f Makefile pkgIndex.tcl tclllama_version.h config.status config.log config.cache
+	rm -f Makefile pkgIndex.tcl tclllama_version.h native-build.txt config.status config.log config.cache
 
 help:
 	@echo "Targets: all, sha256, test-sha256, install, uninstall, clean, distclean"

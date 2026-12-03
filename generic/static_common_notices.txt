@@ -1,0 +1,8 @@
+
+Additional MIT notices for code distributed under the terms above:
+
+- llamafile SGEMM (ggml/src/ggml-cpu/llamafile/sgemm.cpp)
+  Copyright 2024 Mozilla Foundation
+
+- YaRN rotary scaling (ggml/src/ggml-cpu/ops.cpp)
+  Copyright (c) 2023 Jeffrey Quesnelle and Bowen Peng.

@@ -641,6 +641,8 @@ ac_header_c_list=
 ac_subst_vars='LTLIBOBJS
 TCL_SHLIB_SUFFIX
 TCL_INCLUDE_SPEC
+STATIC_COMMON
+llama_build_path
 LLAMA_ARCHIVES
 LLAMA_DIR
 LLAMA_INCLUDES
@@ -762,6 +764,7 @@ with_tcl
 with_tcl8
 with_llama
 with_llama_build
+enable_static_common
 with_tclinclude
 enable_threads
 enable_shared
@@ -1400,6 +1403,8 @@ Optional Features:
   --disable-option-checking  ignore unrecognized --enable/--with options
   --disable-FEATURE       do not include FEATURE (same as --enable-FEATURE=no)
   --enable-FEATURE[=ARG]  include FEATURE [ARG=yes]
+  --enable-static-common  use the pinned llama-common static PIC CPU build
+                          (Linux ELF, opt-in)
   --enable-threads        build with threads (default: on)
   --enable-shared         build and link with shared libraries (default: on)
   --enable-stubs          build and link with stub libraries. Always true for
@@ -5622,6 +5627,38 @@ esac
 fi
 
 
+# Check whether --enable-static-common was given.
+if test ${enable_static_common+y}
+then :
+  enableval=$enable_static_common; STATIC_COMMON="$enableval"
+else case e in #(
+  e) STATIC_COMMON=no ;;
+esac
+fi
+
+case $STATIC_COMMON in #(
+  yes|no) :
+     ;; #(
+  *) :
+    as_fn_error $? "--enable-static-common accepts only yes or no" "$LINENO" 5 ;;
+esac
+if test "$STATIC_COMMON" = yes
+then :
+
+        llama_path=$(cd "$llama_path" && pwd -P) ||
+        as_fn_error $? "cannot resolve the llama.cpp source tree" "$LINENO" 5
+    llama_build_path=$(cd "$llama_build_path" && pwd -P) ||
+        as_fn_error $? "cannot resolve the llama.cpp CMake build tree" "$LINENO" 5
+    { printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking the pinned static PIC common build" >&5
+printf %s "checking the pinned static PIC common build... " >&6; }
+    "$SHELL" "$srcdir/scripts/static_common_manifest.sh" \
+        "$llama_path" "$llama_build_path" "$CXX" >conftest.static-common ||
+        as_fn_error $? "invalid llama.cpp build for --enable-static-common; see BUILDING.md" "$LINENO" 5
+    { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: verified" >&5
+printf "%s\n" "verified" >&6; }
+
+fi
+
 LLAMA_INCLUDES="-I$llama_path/include -I$llama_path/ggml/include -I$llama_path/common -I$llama_path/vendor"
 LLAMA_DIR="$llama_path"
 LLAMA_ARCHIVES="$llama_build_path/src/libllama.a $llama_build_path/ggml/src/libggml.a $llama_build_path/ggml/src/libggml-cpu.a $llama_build_path/ggml/src/libggml-base.a"
@@ -9406,8 +9443,20 @@ printf "%s\n" "${TCLSH_PROG}" >&6; }
 
 
 
+
+
 ac_config_files="$ac_config_files Makefile pkgIndex.tcl tclllama_version.h"
 
+if test "$STATIC_COMMON" = yes
+then :
+
+    mv -f conftest.static-common native-build.txt ||
+        as_fn_error $? "could not write the native build manifest" "$LINENO" 5
+
+else case e in #(
+  e) rm -f native-build.txt ;;
+esac
+fi
 cat >confcache <<\_ACEOF
 # This file is a shell script that caches the results of configure
 # tests run on this system so they can be shared between configure

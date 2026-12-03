@@ -28,6 +28,26 @@ AC_ARG_WITH([llama-build],
     [llama_build_path="$withval"],
     [llama_build_path="$llama_path/build-1719dbb-static-pic"])
 
+AC_ARG_ENABLE([static-common],
+    [AS_HELP_STRING([--enable-static-common],
+        [use the pinned llama-common static PIC CPU build (Linux ELF, opt-in)])],
+    [STATIC_COMMON="$enableval"],
+    [STATIC_COMMON=no])
+AS_CASE([$STATIC_COMMON], [yes|no], [],
+    [AC_MSG_ERROR([--enable-static-common accepts only yes or no])])
+AS_IF([test "$STATIC_COMMON" = yes], [
+    dnl Make and the conventional archive list use absolute paths without whitespace.
+    llama_path=$(cd "$llama_path" && pwd -P) ||
+        AC_MSG_ERROR([cannot resolve the llama.cpp source tree])
+    llama_build_path=$(cd "$llama_build_path" && pwd -P) ||
+        AC_MSG_ERROR([cannot resolve the llama.cpp CMake build tree])
+    AC_MSG_CHECKING([the pinned static PIC common build])
+    "$SHELL" "$srcdir/scripts/static_common_manifest.sh" \
+        "$llama_path" "$llama_build_path" "$CXX" >conftest.static-common ||
+        AC_MSG_ERROR([invalid llama.cpp build for --enable-static-common; see BUILDING.md])
+    AC_MSG_RESULT([verified])
+])
+
 LLAMA_INCLUDES="-I$llama_path/include -I$llama_path/ggml/include -I$llama_path/common -I$llama_path/vendor"
 LLAMA_DIR="$llama_path"
 LLAMA_ARCHIVES="$llama_build_path/src/libllama.a $llama_build_path/ggml/src/libggml.a $llama_build_path/ggml/src/libggml-cpu.a $llama_build_path/ggml/src/libggml-base.a"
@@ -58,10 +78,16 @@ AC_SUBST([SHLIB_CFLAGS])
 AC_SUBST([LLAMA_INCLUDES])
 AC_SUBST([LLAMA_DIR])
 AC_SUBST([LLAMA_ARCHIVES])
+AC_SUBST([llama_build_path])
+AC_SUBST([STATIC_COMMON])
 AC_SUBST([TCL_INCLUDE_SPEC])
 AC_SUBST([TCL_SHLIB_SUFFIX])
 AC_SUBST([TCL_LIB_SPEC])
 AC_SUBST([TCL_STUB_LIB_SPEC])
 
 AC_CONFIG_FILES([Makefile pkgIndex.tcl tclllama_version.h])
+AS_IF([test "$STATIC_COMMON" = yes], [
+    mv -f conftest.static-common native-build.txt ||
+        AC_MSG_ERROR([could not write the native build manifest])
+], [rm -f native-build.txt])
 AC_OUTPUT

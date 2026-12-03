@@ -87,6 +87,68 @@ or universal binary claim. The llama.cpp archives must be PIC-enabled and
 compatible with the target CPU. Use `--with-tcl` to point at a directory
 containing `tclConfig.sh` when Tcl is outside standard system paths.
 
+### Opt-in static common/chat profile on Linux ELF
+
+`--enable-static-common` composes the pinned upstream `llama-common` with
+the same llama.cpp and ggml CPU archives. The Tcl JSON Schema adapter uses
+that single provider in place of the six conventional support objects.
+The internal chat entry is linked for subsequent native work. The Tcl
+command set, legacy chat behavior and `llama::engine_info` keys are the same
+as in the conventional build. The advanced module exports `Tclllama_Init`
+and uses Tcl Stubs.
+
+Create a separate CMake build from a clean Git checkout of llama.cpp at
+`1719dbb0ee7bdaf56de083079d3613bb670160a5`. This example uses GNU tools, an
+x86-64 baseline with SSE2, and the host's OpenMP runtime. Keep engine source
+and build paths free of spaces and shell metacharacters.
+
+```sh
+cmake -S "$engine_src" -B "$engine_build" \
+    -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+    '-DCMAKE_C_FLAGS=-march=x86-64 -mtune=generic' \
+    '-DCMAKE_CXX_FLAGS=-march=x86-64 -mtune=generic' \
+    -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF -DGGML_SSE42=OFF \
+    -DGGML_AVX=OFF -DGGML_AVX2=OFF -DGGML_AVX_VNNI=OFF -DGGML_AVX512=OFF \
+    -DGGML_FMA=OFF -DGGML_F16C=OFF -DGGML_BMI2=OFF \
+    -DLLAMA_BUILD_COMMON=ON -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_APP=OFF \
+    -DLLAMA_BUILD_UI=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
+    -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_MTMD=OFF \
+    -DLLAMA_OPENSSL=OFF -DLLAMA_SUBPROCESS=OFF -DLLAMA_LLGUIDANCE=OFF
+cmake --build "$engine_build" --target llama-common --parallel 4
+
+mkdir -p "$tea_build"
+cd "$tea_build"
+"$binding_src/configure" --enable-static-common --prefix="$prefix" \
+    --with-tcl="$tcl_config_dir" --with-llama="$engine_src" \
+    --with-llama-build="$engine_build"
+make -j2
+make install
+```
+
+Set the shell variables to absolute paths before running the example.
+Use the same C++ compiler for both build steps. Configure checks the Git
+revision, CMake source and build paths, CPU-only cache, generated revision
+markers and archive hashes. Make verifies the recorded inputs again and
+the shared-library link rejects unresolved symbols and text relocations.
+After rebuilding the engine archives, rerun configure to refresh the
+receipt. Other CPU ISA selections use separate engine and package build
+directories with flags suitable for the intended host.
+
+The installed `native-build.txt` records the source revision, effective
+CPU settings, input file hashes and the installed module hash on its last
+line. From the installed package directory, run
+`tail -n 1 native-build.txt | sha256sum -c -` to verify that module. The
+package directory can be moved and loaded through `auto_path` as above.
+
+The installed notices cover Tcl-Llama, llama.cpp/ggml/common (including
+the llamafile SGEMM and YaRN notices) and the vendored nlohmann JSON code
+(MIT). Upstream CMake builds its vendored cpp-httplib target as a
+prerequisite, but the TEA link excludes that archive. The Linux runtime
+uses the system C/C++ libraries, OpenMP when enabled, and the existing Tcl
+runtime and OpenSSL libcrypto dependency. No HTTP or server code is
+required at runtime. Use a build directory without the opt-in flag for
+the conventional profile.
+
 ## Local load check
 
 ```sh
