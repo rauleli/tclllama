@@ -71,9 +71,13 @@ At this point, switching languages would be the experimental choice.
 - **Auxiliary model utility**: `library/ollama_registry.tcl` downloads,
   lists, inspects and deletes local models from the Ollama registry.
 
-The current functional baseline has been exercised on Linux x86_64 with the
-CPU backend and two model files. GPU, macOS and Windows execution have not been
-verified in this project baseline.
+The Linux x86_64 CPU baseline has been exercised with two model files.
+Separate AVX, AVX2 and AVX-512 builds at revision `4b6af1c` demonstrated
+execution of representative instructions in the linked engine and completed
+targeted inference with a synthetic GGUF. See the
+[CPU validation results](BUILDING.md#avx-avx2-and-avx-512-validation) for the
+tested configurations, regression outcomes and scope. GPU, macOS and Windows
+execution remain outside these results.
 
 ## Prerequisites and build status
 

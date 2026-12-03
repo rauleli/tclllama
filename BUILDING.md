@@ -330,7 +330,7 @@ baseline reuses `tests/embeddings_benchmark.tcl` for individual versus native
 batch calls, including Float32 output and context/model metadata. These are
 bounded characterization runs, not cross-host performance guarantees.
 
-The laboratory procedure separates the upcoming hosts:
+Select laboratory procedures according to the available hardware:
 
 - **CPU AVX/AVX2:** inspect the actual instruction flags first, choose only a
   compatible CMake/ggml configuration (the example is valid only when AVX2 is
@@ -374,9 +374,63 @@ cases. To enable its real-model inspection case, set
 properties exercised by those cases. It is not a general JSON Schema
 validator. The current test setup does not verify GPU execution.
 
+## AVX, AVX2 and AVX-512 validation
+
+Tcl-Llama revision `4b6af1cfbb17772280474f6ada2dad2f8199eb5f` was tested
+with llama.cpp `1719dbb0ee7bdaf56de083079d3613bb670160a5` in a Linux x86_64
+AMD EPYC 9V74 virtual machine using GCC 14.2, Tcl 8.6.16 and OpenMP 4.5.
+Each profile used an independent Release build with static PIC libraries,
+`GGML_NATIVE=OFF` and `-march=x86-64 -mtune=generic`. The additional ISA flags
+were confined to 17 CPU backend objects per build. AVX-VNNI, AMX, GPU
+backends and dynamic CPU variants were disabled in all three builds.
+
+| Profile | Additional CPU features enabled | Instruction executed in the linked engine |
+| --- | --- | --- |
+| AVX | AVX | `vmulps` with YMM operands |
+| AVX2 | AVX, AVX2, FMA, F16C, BMI2 | `vpmaddubsw` with YMM operands and `vfmadd231ps` with YMM operands |
+| AVX-512 | AVX, AVX2, FMA, F16C, BMI2, AVX-512 F/CD/DQ/BW/VL | EVEX-encoded `vfmadd231ps` with ZMM operands (AVX-512F) |
+
+AVX2 and the higher features in the table were disabled for AVX. AVX-512
+was disabled for AVX2. Optional AVX-512 VBMI, VNNI and BF16 were disabled.
+The host advertised the required CPU flags and XCR0 state. Each observed
+instruction was single-stepped in a kernel of the loaded engine. The
+instruction traces cover the listed examples. Separate Tcl checks exercised
+loading, tokenization, generation, individual embeddings and batch embeddings
+with the same synthetic GGUF, and passed for all three profiles.
+
+The published validator does not accept `-profile cpu-avx` (exit 2), so
+AVX used complementary checks. For `cpu-avx2` and `cpu-avx512`, the validator
+reached the static archive hash records after checking build provenance and
+stopped at the missing reference Llama model (exit 1). The successful
+targeted inference checks were separate from those validator runs.
+
+| Recorded check | Passed | Failed | Skipped |
+| --- | ---: | ---: | ---: |
+| Native GGUF metadata suite, per profile | 9 | 0 | 1 |
+| Native offline registry suite, per profile | 19 | 0 | 1 |
+| Complementary synthetic regression, per profile | 258 | 33 | 11 |
+
+The model-free sampler, logit-bias, sampling strategies, schema adapter and
+stream buffer checks also passed. The complementary regression ran 41 suites
+per profile. The same 33 case IDs failed in 14 suites across all three
+profiles and in the baseline control rerun of those 14 suites. This records
+the observed agreement and leaves individual failure causes undetermined.
+
+**Not run in this campaign:** regression and benchmarks with the Llama,
+Qwen, MiniLM and Nomic reference weights, as well as the native-boundary,
+input-validation, fault-injection and SHA-256 suites. The offline registry
+suite ran in the native campaign and was not repeated in the complementary
+regression.
+
+The accepted scope covers the independent builds, the observed execution of
+the listed instructions and the directed synthetic inference. The short
+benchmarks describe this virtual machine and synthetic model only. They
+provide neither real-model performance figures nor comparisons across CPUs.
+
 ## Build and distribution limits
 
-- Only the Linux CPU build described above has been verified in this baseline.
+- The verified builds cover the Linux CPU baseline and the AVX, AVX2 and
+  AVX-512 configurations described above, within their documented scopes.
 - GPU options are exposed by the API, but GPU support has not been tested on
   GPU hardware.
 - `Makefile.local` and the TEA installation expect PIC-enabled llama.cpp static

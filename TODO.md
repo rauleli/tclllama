@@ -64,6 +64,18 @@ Treat this file as a sequence of questions to resolve, not as permission to impl
 - [ ] **Run memory and undefined-behavior tooling.** Use ASan/UBSan and/or Valgrind where practical; retain the exact build/runtime evidence rather than documenting memory safety from inspection alone.
 - [ ] **Add reproducible characterization records.** Record host, backend, model checksum, llama.cpp commit, tclllama commit, parameters and exact output for behavior/performance claims.
 
+### CPU profile validation
+
+- [x] **Close the AVX, AVX2 and AVX-512 profile validations at `4b6af1c`.**
+  Independent builds, representative instructions executed in the linked
+  engine, and directed inference with a synthetic GGUF met the scope in the
+  [CPU validation results](BUILDING.md#avx-avx2-and-avx-512-validation).
+- The complementary regression recorded 258 passed, 33 failed and 11
+  skipped cases per profile. The 33 failure IDs matched the baseline
+  control on the 14 affected suites. The reference-model regression was
+  not run in this campaign and was outside its acceptance criteria.
+  Benchmarks were limited to the synthetic fixture and virtual machine.
+
 ### Project documentation
 
 - [x] **Establish `DECISIONS.md` and `CHARACTERIZATION.md` before behavioral changes that require new contract decisions or measurements.** API decisions, unresolved questions and measured evidence are recorded separately.
