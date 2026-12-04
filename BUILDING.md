@@ -92,10 +92,13 @@ containing `tclConfig.sh` when Tcl is outside standard system paths.
 `--enable-static-common` composes the pinned upstream `llama-common` with
 the same llama.cpp and ggml CPU archives. The Tcl JSON Schema adapter uses
 that single provider in place of the six conventional support objects.
-The internal chat entry is linked for subsequent native work. The Tcl
-command set, legacy chat behavior and `llama::engine_info` keys are the same
-as in the conventional build. The advanced module exports `Tclllama_Init`
-and uses Tcl Stubs.
+The opt-in profile adds `llama::chat_render`, its text plan commands, and
+`llama::generate_plan`.
+Check availability with `info commands ::llama::chat_render` after loading
+the package. The conventional profile keeps the legacy command set, and both
+profiles keep the legacy chat behavior and `llama::engine_info` keys. The
+advanced module exports `Tclllama_Init` and uses Tcl Stubs.
+See the advanced text chat section of `API.md` for the contract.
 
 Create a separate CMake build from a clean Git checkout of llama.cpp at
 `1719dbb0ee7bdaf56de083079d3613bb670160a5`. This example uses GNU tools, an
@@ -148,6 +151,25 @@ uses the system C/C++ libraries, OpenMP when enabled, and the existing Tcl
 runtime and OpenSSL libcrypto dependency. No HTTP or server code is
 required at runtime. Use a build directory without the opt-in flag for
 the conventional profile.
+
+Run the profile and render regressions with
+`tclsh tests/chat_render.test "$package_dir"`. Set
+`TCLLLAMA_TEST_CHAT_PROFILE` to `static` or `conventional` to assert the
+expected build, and select local GGUF fixtures through
+`TCLLLAMA_TEST_CHAT_LLAMA`, `TCLLLAMA_TEST_CHAT_QWEN`, and
+`TCLLLAMA_TEST_CHAT_SPM`. The SPM fixture has a named `tool_use` template,
+automatic EOS, and the USER_DEFINED token `<n2_user>`.
+
+Run `tclsh tests/chat_parser.test "$package_dir"` with the same environment
+to check offline response parsing, incremental UTF-8, and command ownership.
+The fixtures supply response bytes directly and require no generation.
+
+Run `tclsh tests/generate_plan.test "$package_dir"` for disposable generation.
+Set `TCLLLAMA_TEST_DECODER_MODEL` to the local synthetic decoder and
+`TCLLLAMA_TEST_CHAT_LLAMA` and `TCLLLAMA_TEST_CHAT_QWEN` to the characterized
+GGUFs to exercise the required Llama call and Qwen schema and parallel-call
+paths with real weights. A separate TEA build configured with
+`CPPFLAGS=-DTCLLLAMA_TESTING` enables the native fault cases.
 
 ## Local load check
 

@@ -1,0 +1,482 @@
+#!/usr/bin/env tclsh
+# ========================================================================
+# generate_plan.test -- Native text plan generation and ownership
+# Project: Tcl-Llama
+# Module: Binding regression tests
+# License: MIT (repository LICENSE).
+#
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Exercise bounded execution, Tcl callbacks, error recovery and stop framing.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest suite with a status code and test summary.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest 2 and an installed Tcl-Llama package.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Reads the existing decoder and Qwen3 GGUF fixtures when selected.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    TCLLLAMA_TEST_DECODER_MODEL selects the synthetic decoder.
+#    TCLLLAMA_TEST_CHAT_LLAMA and TCLLLAMA_TEST_CHAT_QWEN select local real weights.
+#    TCLLLAMA_TEST_CHAT_PROFILE asserts static or conventional availability.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh tests/generate_plan.test ?package-directory?
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    Load one fixture per case, release commands and report test results.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Run in a dedicated interpreter. Only the testing build injects faults.
+# ========================================================================
+
+package require Tcl 8.6
+package require tcltest 2
+namespace import ::tcltest::test
+set packageDir [file normalize [expr {$argc ? [lindex $argv 0] : "build/local"}]]
+set argv {}
+set argc 0
+lappend auto_path $packageDir
+package require tclllama 0.1.0
+
+set advanced [expr {[llength [info commands ::llama::generate_plan]] == 1}]
+foreach {constraint variable} {
+    decoder TCLLLAMA_TEST_DECODER_MODEL
+    llama TCLLLAMA_TEST_CHAT_LLAMA
+    qwen TCLLLAMA_TEST_CHAT_QWEN
+} {
+    ::tcltest::testConstraint $constraint [expr {$advanced &&
+        [info exists ::env($variable)] && [file isfile $::env($variable)]}]
+}
+::tcltest::testConstraint faults [expr {[llength [info commands ::tclllama::test::fail_next]] == 1}]
+
+##########
+##########
+## Namespace: ::generatePlanTest
+## Description: Prepare fixtures and record synchronous callbacks.
+## Public API: None.
+## Internal groups: Fixture and callback helpers.
+## State: Test-local observations and control checkpoints.
+## Dependencies: Tcl 8.6 and the opt-in binding.
+## Lifecycle: Each test resets the state that it uses.
+## Restrictions: Invoke only in the Tcltest interpreter.
+namespace eval ::generatePlanTest {
+    namespace export -clear
+    variable calls
+    variable events
+}
+
+
+# ---------- Fixture and callback helpers ----------
+
+##########
+# ::generatePlanTest::fixture
+#
+# Description: Load a synthetic decoder and render a plain-text plan.
+# Syntax: ::generatePlanTest::fixture
+# Arguments: None.
+# Returns: Model and plan, owned by the caller.
+# Errors: Propagates load/render errors and releases the model if render fails.
+# Side effects: Creates the two native handles on success.
+proc ::generatePlanTest::fixture {} {
+    set model [llama::model_load $::env(TCLLLAMA_TEST_DECODER_MODEL) -options {n_gpu_layers 0}]
+    try {
+        set messages [list [dict create role user content {hello world hello world hello world}]]
+        set template {{% for message in messages %}{{ message.content }}{% endfor %}}
+        set render [llama::chat_render $model $messages -options [dict create templateSource $template]]
+        return [list $model [dict get $render plan]]
+    } on error {message options} {
+        llama::model_free $model
+        return -options $options $message
+    }
+}
+
+##########
+# ::generatePlanTest::control
+#
+# Description: Record the generation count and cancel at the requested checkpoint.
+# Syntax: ::generatePlanTest::control limit count
+# Arguments: limit - Callback ordinal at which to cancel. count - Decoded generated tokens.
+# Returns: Boolean continuation decision.
+# Errors: None expected.
+# Side effects: Appends a checkpoint count in this namespace.
+proc ::generatePlanTest::control {limit count} {
+    variable calls
+    lappend calls $count
+    return [expr {[llength $calls] < $limit}]
+}
+
+##########
+# ::generatePlanTest::event
+#
+# Description: Record an event from the native operation.
+# Syntax: ::generatePlanTest::event value
+# Arguments: value - Event dictionary.
+# Returns: Empty.
+# Errors: None expected.
+# Side effects: Appends a dictionary in this namespace.
+proc ::generatePlanTest::event {value} {
+    variable events
+    lappend events $value
+    return {}
+}
+
+##########
+# ::generatePlanTest::failCallback
+#
+# Description: Raise an application error with a custom completion payload.
+# Syntax: ::generatePlanTest::failCallback argument
+# Arguments: argument - Generation count or event, unused.
+# Returns: TCL_ERROR with the supplied application payload.
+# Errors: PLAN_TEST CALLBACK, deliberately.
+# Side effects: None.
+proc ::generatePlanTest::failCallback {argument} {
+    return -code error -errorcode {PLAN_TEST CALLBACK} -errorinfo {original callback trace} \
+        {callback rejected}
+}
+
+##########
+# ::generatePlanTest::identity
+#
+# Description: Rename a live plan and model, then attempt a nested call.
+# Syntax: ::generatePlanTest::identity plan model count
+# Arguments: plan and model - Live handles. count - Decoded generated tokens, unused.
+# Returns: False to cancel the outer operation.
+# Errors: Propagates rename failures or an unexpected nested completion.
+# Side effects: Stores the error code from the nested call and changes both command names.
+proc ::generatePlanTest::identity {plan model count} {
+    rename $plan ::generatePlanTest::renamedPlan
+    rename $model ::generatePlanTest::renamedModel
+    catch {llama::generate_plan ::generatePlanTest::renamedPlan -options {max_tokens 1}} \
+        message options
+    set ::generatePlanTest::nested [dict get $options -errorcode]
+    return 0
+}
+
+##########
+# ::generatePlanTest::remove
+#
+# Description: Delete a command while it is retained by a native operation.
+# Syntax: ::generatePlanTest::remove name count
+# Arguments: name - Command to delete. count - Decoded generated tokens, unused.
+# Returns: True to request resumption.
+# Errors: Propagates command deletion failure.
+# Side effects: Removes the public handle.
+proc ::generatePlanTest::remove {name count} {
+    rename $name {}
+    return 1
+}
+
+
+# ---------- Profile and lifecycle ----------
+
+set execution {tokenization literal n_ctx 256 n_batch 4 n_threads 1 max_tokens 12
+    sampling {temperature 0 seed 7 logit_bias {3 100}}}
+
+test generate-plan-1.1 {generation and render have the same opt-in profile} -body {
+    set profile [expr {$advanced ? "static" : "conventional"}]
+    set expected [expr {[info exists ::env(TCLLLAMA_TEST_CHAT_PROFILE)] ?
+        $::env(TCLLLAMA_TEST_CHAT_PROFILE) : $profile}]
+    list [expr {$profile eq $expected}] \
+        [expr {$advanced == [llength [info commands ::llama::chat_render]]}] \
+        [llength [info commands ::llama::generate]]
+} -result {1 1 1}
+
+test generate-plan-2.1 {require explicit flat policy and reserve the output before native work} \
+    -constraints decoder -setup {
+    lassign [::generatePlanTest::fixture] model plan
+    set saved [$plan info]
+} -body {
+    set codes {}
+    foreach options [list {} {max_tokens 1} [dict replace $execution n_ctx 2] \
+            [dict replace $execution sampling {grammar {}}] \
+            [dict replace $execution sampling {temperature -1}]] {
+        catch {llama::generate_plan $plan -options $options} message detail
+        lappend codes [lindex [dict get $detail -errorcode] end]
+    }
+    list $codes [expr {$saved eq [$plan info]}]
+} -cleanup {
+    $plan close
+    llama::model_free $model
+} -result {{INPUT UNSUPPORTED LIMIT INPUT INPUT} 1}
+
+test generate-plan-2.2 {cancel before allocation and between batches, then reuse the plan} \
+    -constraints decoder -setup {
+    lassign [::generatePlanTest::fixture] model plan
+    set ::generatePlanTest::events {}
+    set checks {}
+} -body {
+    foreach limit {1 4} {
+        set ::generatePlanTest::calls {}
+        set result [llama::generate_plan $plan -options $execution \
+            -control [list ::generatePlanTest::control $limit] -events ::generatePlanTest::event]
+        lappend checks [list [dict get $result status] [dict get $result prefill batches] \
+            [dict get $result generated_tokens] [dict exists $result message toolCandidates]]
+    }
+    set resumed [llama::generate_plan $plan -options [dict replace $execution max_tokens 1]]
+    list $checks [lmap event $::generatePlanTest::events {dict get $event event}] \
+        [expr {[dict get $resumed prefill batches] > 1}]
+} -cleanup {
+    $plan close
+    llama::model_free $model
+} -result {{{cancelled 0 0 1} {cancelled 1 0 1}} {done done} 1}
+
+test generate-plan-2.3 {retain Tcl error options from both callbacks and recover} \
+    -constraints decoder -setup {
+    lassign [::generatePlanTest::fixture] model plan
+} -body {
+    set checks {}
+    foreach switch {-control -events} {
+        catch {llama::generate_plan $plan -options [dict replace $execution max_tokens 1] \
+            $switch ::generatePlanTest::failCallback} message detail
+        lappend checks [list $message [dict get $detail -errorcode] \
+            [string match {original callback trace*} [dict get $detail -errorinfo]]]
+    }
+    set result [llama::generate_plan $plan -options [dict replace $execution max_tokens 1]]
+    list $checks [expr {[dict get $result prefill batches] > 1}]
+} -cleanup {
+    $plan close
+    llama::model_free $model
+} -result [list [lrepeat 2 [list {callback rejected} {PLAN_TEST CALLBACK} 1]] 1]
+
+test generate-plan-2.4 {renaming keeps identity and same-model nested generation is refused} \
+    -constraints decoder -setup {
+    lassign [::generatePlanTest::fixture] model plan
+} -body {
+    set report [llama::generate_plan $plan -options $execution \
+        -control [list ::generatePlanTest::identity $plan $model]]
+    set again [llama::generate_plan ::generatePlanTest::renamedPlan \
+        -options [dict replace $execution max_tokens 1]]
+    list [dict get $report status] $::generatePlanTest::nested \
+        [expr {[dict get $again prefill rows] > 0}]
+} -cleanup {
+    ::generatePlanTest::renamedPlan close
+    llama::model_free ::generatePlanTest::renamedModel
+} -result {cancelled {TCLLLAMA ADVANCED GENERATE BUSY} 1}
+
+test generate-plan-2.5 {deleting either active public handle aborts safely} -constraints decoder -body {
+    set checks {}
+    foreach which {plan model} {
+        lassign [::generatePlanTest::fixture] model plan
+        try {
+            catch {llama::generate_plan $plan -options $execution \
+                -control [list ::generatePlanTest::remove [set $which]]} message detail
+            lappend checks [dict get $detail -errorcode]
+            if {$which eq "model"} {
+                lappend checks [expr {[dict get [$plan tokenize -policy literal] policy] eq "literal"}]
+                catch {llama::generate_plan $plan -options $execution} message detail
+                lappend checks [dict get $detail -errorcode]
+            }
+        } finally {
+            if {[llength [info commands $plan]]} {
+                $plan close
+            }
+            if {[llength [info commands $model]]} {
+                llama::model_free $model
+            }
+        }
+    }
+    set checks
+} -result [list {TCLLLAMA ADVANCED GENERATE HANDLE} {TCLLLAMA ADVANCED GENERATE HANDLE} \
+    1 {TCLLLAMA ADVANCED GENERATE MODEL}]
+
+test generate-plan-2.6 {failed allocation and failed decode both release the disposable batch} \
+    -constraints {decoder faults} -setup {
+    lassign [::generatePlanTest::fixture] model plan
+} -body {
+    set checks {}
+    set blocks [dict get [::tclllama::test::batch_resources] blocks]
+    foreach point {batch_outer_arrays sequence_decode} {
+        set before [dict get [::tclllama::test::batch_resources] evaluations]
+        ::tclllama::test::fail_next $point
+        catch {llama::generate_plan $plan -options $execution} message detail
+        set after [::tclllama::test::batch_resources]
+        lappend checks [lindex [dict get $detail -errorcode] end] \
+            [expr {[dict get $after blocks] == $blocks}] \
+            [expr {[dict get $after evaluations] > $before}]
+    }
+    set result [llama::generate_plan $plan -options [dict replace $execution max_tokens 1]]
+    list $checks [dict get $result generated_tokens] [dict get $result reason]
+} -cleanup {
+    $plan close
+    llama::model_free $model
+} -result {{NATIVE 1 0 DECODE 1 1} 1 token_limit}
+
+test generate-plan-2.7 {stops span decoded pieces and resolve overlaps at the same offset} \
+    -constraints decoder -setup {
+    lassign [::generatePlanTest::fixture] model plan
+} -body {
+    set joined [llama::generate_plan $plan -options [dict merge $execution {stops {aa aaa}}]]
+    set stopped [llama::generate_plan $plan -options [dict merge $execution {stop_ids 3}]]
+    set eos [dict replace $execution sampling {temperature 0 logit_bias {2 100}}]
+    set ended [llama::generate_plan $plan -options [dict merge $eos {stop_ids 2}]]
+    list [dict get $joined status] [dict get $joined reason] \
+        [dict get $joined generated_tokens] [dict get $joined buffered_bytes] \
+        [dict get $joined parser_bytes] [dict get $joined message content] \
+        [dict get $stopped reason] [dict get $stopped sampled_stop_id] \
+        [dict get $stopped generated_tokens] [dict get $ended reason]
+} -cleanup {
+    $plan close
+    llama::model_free $model
+} -result {complete text_marker 3 3 0 {} stop_id 3 0 eog}
+
+test generate-plan-2.8 {coalesce previews, cancel after output, and keep terminal provisional} \
+    -constraints decoder -setup {
+    lassign [::generatePlanTest::fixture] model plan
+    set ::generatePlanTest::events {}
+} -body {
+    set options [dict replace $execution max_tokens 24]
+    set result [llama::generate_plan $plan -options $options \
+        -control {apply {{count} {expr {$count < 9}}}} -events ::generatePlanTest::event]
+    list [dict get $result status] [dict get $result generated_tokens] \
+        [dict exists $result message toolCandidates] [dict exists $result message toolCalls] \
+        [lmap event $::generatePlanTest::events {
+            list [dict get $event event] [dict get $event sequence] [dict get $event generated_tokens]
+        }]
+} -cleanup {
+    $plan close
+    llama::model_free $model
+} -result {cancelled 9 1 0 {{replace 1 8} {done 2 9}}}
+
+test generate-plan-2.9 {callback nonstandard completion is preserved} \
+    -constraints decoder -setup {
+    lassign [::generatePlanTest::fixture] model plan
+} -body {
+    set code [catch {
+        llama::generate_plan $plan -options $execution \
+            -control {apply {{count} {return -code 7 -level 0 custom}}}
+    } message options]
+    list $code $message [dict get $options -code] [dict get $options -level]
+} -cleanup {
+    $plan close
+    llama::model_free $model
+} -result {7 custom 7 0}
+
+test generate-plan-2.10 {terminal stop resolution preserves the token limit and provisional status} \
+    -constraints decoder -setup {
+    lassign [::generatePlanTest::fixture] model plan
+    set ::generatePlanTest::events {}
+} -body {
+    set options [dict merge $execution {max_tokens 2 stops {aa aaa}}]
+    set result [llama::generate_plan $plan -options $options -events ::generatePlanTest::event]
+    set terminal [lindex $::generatePlanTest::events 0]
+    list [dict get $result status] [dict get $result reason] \
+        [dict get $result generated_tokens] [dict get $result buffered_bytes] \
+        [dict get $result parser_bytes] [dict exists $result message toolCandidates] \
+        [llength $::generatePlanTest::events] [dict get $terminal event] [dict get $terminal reason]
+} -cleanup {
+    $plan close
+    llama::model_free $model
+} -result {truncated token_limit 2 2 0 1 1 done token_limit}
+
+test generate-plan-2.11 {nonframing native control terminates before decode} \
+    -constraints decoder -setup {
+    lassign [::generatePlanTest::fixture] model plan
+} -body {
+    set options [dict replace $execution sampling {temperature 0 logit_bias {1 100}}]
+    set result [llama::generate_plan $plan -options $options]
+    list [dict get $result status] [dict get $result reason] \
+        [dict get $result sampled_stop_id] [dict get $result generated_tokens] \
+        [dict get $result buffered_bytes]
+} -cleanup {
+    $plan close
+    llama::model_free $model
+} -result {truncated control_token 1 0 0}
+
+
+# ---------- Real-weight response grammar ----------
+
+test generate-plan-3.1 {a literal marker inside the schema string does not stop generation} \
+    -constraints qwen -setup {
+    set model [llama::model_load $::env(TCLLLAMA_TEST_CHAT_QWEN) -options {n_gpu_layers 0}]
+    set prompt {Reply with exactly the words The blue bird. No explanation.}
+    set messages [list [dict create role user content $prompt]]
+    set render [llama::chat_render $model $messages -options {
+        thinking off responseSchemaJson {{"type":"string","const":"A STOP marker"}}
+    }]
+    set plan [dict get $render plan]
+} -body {
+    set options {
+        n_ctx 1024 n_batch 64 n_ubatch 64 n_threads 3 max_tokens 48
+        sampling {temperature 0 seed 7} stops STOP
+    }
+    set result [llama::generate_plan $plan -options $options]
+    set partial [llama::generate_plan $plan -options [dict replace $options stops [list \n]]]
+    list [dict get $result status] [dict get $result reason] [dict get $result message content] \
+        [dict get $result prefill policy] [dict get $partial status] [dict get $partial reason] \
+        [dict exists $partial message toolCalls]
+} -cleanup {
+    $plan close
+    llama::model_free $model
+} -result {complete eog {"A STOP marker"} structured truncated text_marker 0}
+
+test generate-plan-3.2 {Llama required JSON call survives the incompatible framing candidate} \
+    -constraints llama -setup {
+    set model [llama::model_load $::env(TCLLLAMA_TEST_CHAT_LLAMA) -options {n_gpu_layers 0}]
+    set messages [list [dict create role user content {Call get_code now.}]]
+    set tool [dict create name get_code description {Returns a code.} \
+        parametersJson {{"type":"object","properties":{},"additionalProperties":false}}]
+    set renderOptions [dict create tools [list $tool] toolChoice required]
+    set plan [dict get [llama::chat_render $model $messages -options $renderOptions] plan]
+} -body {
+    set result [llama::generate_plan $plan -options {
+        n_ctx 1024 n_batch 64 n_ubatch 64 n_threads 3 max_tokens 96
+        tokenization flatSpecial sampling {temperature 0 seed 7}
+    }]
+    set calls [dict get $result message toolCalls]
+    list [dict get $result status] [llength $calls] [dict get [lindex $calls 0] name] \
+        [encoding convertfrom utf-8 [dict get [lindex $calls 0] argumentsJson]]
+} -cleanup {
+    $plan close
+    llama::model_free $model
+} -result {complete 1 get_code {{}}}
+
+test generate-plan-3.3 {Qwen keeps both parallel envelopes and an argument's literal closer} \
+    -constraints qwen -setup {
+    set model [llama::model_load $::env(TCLLLAMA_TEST_CHAT_QWEN) -options {n_gpu_layers 0}]
+    set schema {{"type":"object","properties":{"label":{"type":"string","const":"red </tool_call> flag"}},"required":["label"],"additionalProperties":false}}
+    set firstTool [dict create name get_code description {Returns a code for a label.} \
+        parametersJson $schema]
+    set secondTool [dict create name get_region description {Returns the region.} \
+        parametersJson {{"type":"object","properties":{},"additionalProperties":false}}]
+    set prompt {Call both tools in this turn. Call get_code with label "red </tool_call> flag", then call get_region with no arguments. Emit exactly two tool calls, one for each tool.}
+    set renderOptions [dict create tools [list $firstTool $secondTool] \
+        thinking off toolChoice required parallelTools true]
+    set messages [list [dict create role user content $prompt]]
+    set plan [dict get [llama::chat_render $model $messages -options $renderOptions] plan]
+} -body {
+    set result [llama::generate_plan $plan -options {
+        n_ctx 1024 n_batch 64 n_ubatch 64 n_threads 3 max_tokens 96
+        tokenization flatSpecial sampling {temperature 0 seed 7} stops </tool_call>
+    }]
+    set calls [dict get $result message toolCalls]
+    list [dict get $result status] [dict get $result reason] \
+        [lmap call $calls {dict get $call name}] \
+        [string match {*red </tool_call> flag*} [encoding convertfrom utf-8 \
+            [dict get [lindex $calls 0] argumentsJson]]]
+} -cleanup {
+    $plan close
+    llama::model_free $model
+} -result {complete eog {get_code get_region} 1}
+
+set failures $::tcltest::numTests(Failed)
+::tcltest::cleanupTests
+exit [expr {$failures != 0}]

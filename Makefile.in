@@ -43,9 +43,10 @@ SCHEMA_OBJS = $(addprefix $(BUILD_DIR)/native-,$(addsuffix .o,$(SCHEMA_NAMES)))
 ENGINE_ARCHIVES = $(LLAMA_ARCHIVES)
 
 ifeq ($(STATIC_COMMON),yes)
-# The upstream archives provide Schema and chat together. The link retains
-# the internal chat entry even before the binding has a consumer for it.
+# The upstream archives provide Schema and chat to the opt-in binding together.
 SCHEMA_OBJS = $(BUILD_DIR)/static_common.o
+CHAT_OBJS = $(BUILD_DIR)/chat_input.o $(BUILD_DIR)/chat_parser.o $(BUILD_DIR)/chat_render.o
+CHAT_FLAGS = -DTCLLLAMA_STATIC_COMMON
 ENGINE_ARCHIVES := $(addprefix $(LLAMA_BUILD_DIR)/common/,libllama-common.a libllama-common-base.a) \
 	$(LLAMA_ARCHIVES)
 NATIVE_EXPORTS = $(srcdir)/generic/static_common.map
@@ -56,7 +57,7 @@ NATIVE_CHECK = check-static-common
 endif
 
 OBJS = $(BUILD_DIR)/tclllama.o \
-	$(SCHEMA_OBJS) $(BUILD_DIR)/schema_adapter.o
+	$(SCHEMA_OBJS) $(BUILD_DIR)/schema_adapter.o $(CHAT_OBJS)
 
 COMMON_FLAGS = $(CPPFLAGS) $(CFLAGS) $(PKG_CFLAGS) \
 	-DUSE_TCL_STUBS -I. $(TCL_INCLUDE_SPEC) \
@@ -92,13 +93,18 @@ check-static-common:
 $(BUILD_DIR)/static_common.o: $(srcdir)/generic/static_common.cpp Makefile | check-static-common
 	$(CXX) $(COMMON_FLAGS) -std=c++17 -fvisibility=hidden -c $< -o $@
 
+$(CHAT_OBJS): $(BUILD_DIR)/%.o: $(srcdir)/generic/%.cpp \
+		$(srcdir)/generic/chat_input.h $(srcdir)/generic/chat_parser.h \
+		$(srcdir)/generic/chat_render.h Makefile
+	$(CXX) $(COMMON_FLAGS) -std=c++17 -fvisibility=hidden -c $< -o $@
+
 .PHONY: check-static-common
 endif
 
 $(BUILD_DIR)/tclllama.o: $(srcdir)/generic/tclllama.c \
 		$(srcdir)/generic/stream_buffer.h $(srcdir)/generic/sampling_guard.h \
-		$(srcdir)/generic/schema_adapter.h tclllama_version.h
-	$(CXX) $(COMMON_FLAGS) -std=c++11 -x c++ -c $< -o $@
+		$(srcdir)/generic/schema_adapter.h $(srcdir)/generic/chat_render.h tclllama_version.h
+	$(CXX) $(COMMON_FLAGS) $(CHAT_FLAGS) -std=c++11 -x c++ -c $< -o $@
 
 $(BUILD_DIR)/sha256.o: $(srcdir)/generic/sha256.c
 	$(CXX) $(CPPFLAGS) $(SHA256_CXXFLAGS) -DUSE_TCL_STUBS -fvisibility=hidden \
@@ -139,7 +145,9 @@ uninstall:
 
 clean:
 	rm -f $(OBJS) $(addprefix $(BUILD_DIR)/native-,$(addsuffix .o,$(SCHEMA_NAMES))) \
-		$(BUILD_DIR)/static_common.o $(SHLIB) $(BUILD_DIR)/sha256.o $(SHA256_SHLIB) $(SHA256_FAULTS)
+		$(BUILD_DIR)/static_common.o $(BUILD_DIR)/chat_input.o $(BUILD_DIR)/chat_parser.o \
+		$(BUILD_DIR)/chat_render.o \
+		$(SHLIB) $(BUILD_DIR)/sha256.o $(SHA256_SHLIB) $(SHA256_FAULTS)
 
 distclean: clean
 	rm -f Makefile pkgIndex.tcl tclllama_version.h native-build.txt config.status config.log config.cache

@@ -1,0 +1,552 @@
+#!/usr/bin/env tclsh
+# ========================================================================
+# chat_parser.test -- Incremental response parsing and structural integrity
+# Project: Tcl-Llama
+# Module: Binding regression tests
+# License: MIT (repository LICENSE).
+#
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Compare complete and fragmented responses, reject incomplete framing,
+#    and verify the lifetime of sessions, plans and models.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest suite with a status code and test summary.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest 2, and an installed tclllama package.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Reads local GGUFs through the same profile settings as chat_render.test.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    TCLLLAMA_TEST_CHAT_LLAMA, TCLLLAMA_TEST_CHAT_QWEN and
+#    TCLLLAMA_TEST_CHAT_SPM select the characterized fixtures.
+#    TCLLLAMA_TEST_CHAT_PROFILE asserts static or conventional availability.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh tests/chat_parser.test ?package-directory?
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    Load fixtures for each case, release native handles, then report results.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Run in a dedicated interpreter. Responses are supplied as bytes.
+# ========================================================================
+
+package require Tcl 8.6
+package require tcltest 2
+namespace import ::tcltest::test
+
+set packageDir [file normalize [expr {$argc ? [lindex $argv 0] : "build/local"}]]
+set argv {}
+set argc 0
+lappend auto_path $packageDir
+package require tclllama 0.1.0
+
+set advanced [expr {[llength [info commands ::llama::chat_render]] == 1}]
+foreach family {LLAMA QWEN SPM} {
+    set name TCLLLAMA_TEST_CHAT_$family
+    ::tcltest::testConstraint $family [expr {$advanced &&
+        [info exists ::env($name)] && [file isfile $::env($name)]}]
+}
+
+##########
+##########
+## Namespace: ::chatParserTest
+## Description: Build isolated plans and observe Tcl parser results.
+## Public API: None.
+## Internal groups: Fixture construction and result checks.
+## State: No retained handles.
+## Dependencies: Tcl 8.6 and the advanced binding.
+## Lifecycle: Helpers are loaded and used within this Tcltest process.
+## Restrictions: Fixture paths resolve through the caller's environment.
+namespace eval ::chatParserTest {
+    namespace export -clear
+}
+
+
+# ---------- Fixtures and result checks ----------
+
+##########
+# ::chatParserTest::planFor
+#
+# Description: Render one plan over a fixture model.
+# Syntax: ::chatParserTest::planFor model ?options? ?messages?
+# Arguments: model - Live fixture handle. options and messages - Tcl render inputs.
+# Returns: Plan command, owned by the caller.
+# Errors: Propagates render failures.
+# Side effects: Creates one plan retaining the model.
+proc ::chatParserTest::planFor {model {options {}} {messages {}}} {
+    if {![llength $messages]} {
+        set messages [list [dict create role user content Search]]
+    }
+    return [dict get [llama::chat_render $model $messages -options $options] plan]
+}
+
+##########
+# ::chatParserTest::parseText
+#
+# Description: Encode a test suffix and parse it in one observation.
+# Syntax: ::chatParserTest::parseText plan text
+# Arguments: plan - Live plan command. text - Tcl test fixture text.
+# Returns: Complete parse dictionary.
+# Errors: Propagates integrity and parser failures.
+# Side effects: None.
+proc ::chatParserTest::parseText {plan text} {
+    return [$plan parse [encoding convertto utf-8 $text]]
+}
+
+##########
+# ::chatParserTest::reason
+#
+# Description: Reduce an advanced failure to its reason for assertions.
+# Syntax: ::chatParserTest::reason command
+# Arguments: command - Complete command prefix from the test.
+# Returns: Structured error reason, or OK on success.
+# Errors: Propagates unexpected error domains.
+# Side effects: Invokes the supplied test command.
+proc ::chatParserTest::reason {command} {
+    if {![catch {{*}$command} message options]} {
+        return OK
+    }
+    set code [dict get $options -errorcode]
+    if {[lrange $code 0 1] ne {TCLLLAMA ADVANCED}} {
+        return -options $options $message
+    }
+    return [lindex $code end]
+}
+
+##########
+# ::chatParserTest::qwenCall
+#
+# Description: Build a Qwen response envelope with exact argument lexemes.
+# Syntax: ::chatParserTest::qwenCall arguments ?name?
+# Arguments: arguments - Raw JSON fixture text. name - ASCII tool name.
+# Returns: Complete tagged tool envelope as Tcl text.
+# Errors: None.
+# Side effects: None.
+proc ::chatParserTest::qwenCall {arguments {name lookup}} {
+    return "<tool_call>\n{\"name\":\"$name\",\"arguments\":$arguments}\n</tool_call>"
+}
+
+set modelOptions {n_gpu_layers 0}
+set pureSource {{% for m in messages %}[{{ m.role }}]{{ m.content }}{% endfor %}}
+set pureOptions [dict create templateSource $pureSource]
+set lookup [dict create name lookup description Lookup parametersJson {{"type":"object"}}]
+set mandatory [dict create tools [list $lookup] toolChoice required]
+set unicode "[encoding convertfrom utf-8 [binary decode hex f09f9982]] 東京"
+set arguments [format {{"flag":true,"nested":[null,{"text":"%s"}],"tag":"</tool_call>"}} $unicode]
+set qwenCall [::chatParserTest::qwenCall $arguments]
+
+
+# ---------- Profile, bytes and observation state ----------
+
+test chat-parser-1.1 {parser is available only through advanced plan commands} -body {
+    set profile [expr {$advanced ? "static" : "conventional"}]
+    set expected [expr {[info exists ::env(TCLLLAMA_TEST_CHAT_PROFILE)]
+        ? $::env(TCLLLAMA_TEST_CHAT_PROFILE) : $profile}]
+    list [expr {$expected eq $profile}] [llength [info commands ::llama::chat]] \
+        [llength [info commands ::llama::tokenize]] \
+        [expr {[llength [info commands ::llama::generate_plan]] == $advanced}]
+} -result {1 1 1 1}
+
+test chat-parser-2.1 {supplementary UTF-8 split on all boundaries and invalid feed rollback} \
+    -constraints SPM -setup {
+    set model [llama::model_load $::env(TCLLLAMA_TEST_CHAT_SPM) -options $modelOptions]
+    set plan [::chatParserTest::planFor $model $pureOptions]
+    set parser [$plan parser]
+} -body {
+    set oneShot [$plan parse [binary decode hex 41f09f9982]]
+    set first [$parser feed [binary decode hex 41f0]]
+    set bad [::chatParserTest::reason [list $parser feed [binary decode hex 80]]]
+    set second [$parser feed [binary decode hex 9f]]
+    set third [$parser feed [binary decode hex 99]]
+    set rejected [::chatParserTest::reason [list $parser finish complete]]
+    set fourth [$parser feed [binary decode hex 82]]
+    set terminal [$parser finish complete]
+    set state {}
+    foreach observation [list $first $second $third $fourth $terminal] {
+        lappend state [list [dict get $observation sequence] [dict get $observation pendingUtf8]]
+    }
+    list $state $bad $rejected [dict get $first message content] \
+        [expr {[dict get $oneShot message] eq [dict get $terminal message]}] \
+        [dict get $terminal event] \
+        [::chatParserTest::reason [list $parser finish truncated]] \
+        [::chatParserTest::reason [list $parser feed {}]]
+} -cleanup {
+    $parser close
+    $plan close
+    llama::model_free $model
+} -result {{{1 1} {2 2} {3 3} {4 0} {5 0}} UTF8 UTF8 A 1 done STATE STATE}
+
+test chat-parser-2.2 {invalid UTF-8, type and byte quota leave both buffer and sequence intact} \
+    -constraints SPM -setup {
+    set model [llama::model_load $::env(TCLLLAMA_TEST_CHAT_SPM) -options $modelOptions]
+    set plan [::chatParserTest::planFor $model $pureOptions]
+    set parser [$plan parser]
+} -body {
+    set codes {}
+    foreach bytes {00 ff 80 c080 e080 eda0 f08f f490 f5808080 e28241} {
+        lappend codes [::chatParserTest::reason [list $parser feed [binary decode hex $bytes]]]
+    }
+    lappend codes [::chatParserTest::reason [list $parser feed [format %s text]]]
+    set cap [binary format a* [string repeat x 65536]]
+    set accepted [$parser feed $cap]
+    lappend codes [::chatParserTest::reason [list $parser feed [binary decode hex 78]]]
+    lappend codes [::chatParserTest::reason [list $parser finish invalid]]
+    set done [$parser finish complete]
+    list $codes [dict get $accepted sequence] [dict get $done sequence] \
+        [string length [dict get $done message content]]
+} -cleanup {
+    $parser close
+    $plan close
+    llama::model_free $model
+} -result {{UTF8 UTF8 UTF8 UTF8 UTF8 UTF8 UTF8 UTF8 UTF8 UTF8 INPUT LIMIT INPUT} 1 2 65536}
+
+test chat-parser-2.3 {a cancelled stream reports pending bytes and stays provisional} \
+    -constraints SPM -setup {
+    set model [llama::model_load $::env(TCLLLAMA_TEST_CHAT_SPM) -options $modelOptions]
+    set plan [::chatParserTest::planFor $model $pureOptions]
+    set parser [$plan parser]
+} -body {
+    $parser feed [binary decode hex 41e282]
+    set done [$parser finish cancelled]
+    list [dict get $done event] [dict get $done status] [dict get $done pendingUtf8] \
+        [dict get $done message content] [dict exists $done message toolCalls] \
+        [dict exists $done message toolCandidates] \
+        [::chatParserTest::reason [list $parser finish cancelled]]
+} -cleanup {
+    $parser close
+    $plan close
+    llama::model_free $model
+} -result {done cancelled 2 A 0 1 STATE}
+
+test chat-parser-2.4 {feed quota includes empty observations and reserves one terminal event} \
+    -constraints SPM -setup {
+    set model [llama::model_load $::env(TCLLLAMA_TEST_CHAT_SPM) -options $modelOptions]
+    set plan [::chatParserTest::planFor $model $pureOptions]
+    set parser [$plan parser]
+} -body {
+    for {set index 0} {$index < 65536} {incr index} {
+        set preview [$parser feed {}]
+    }
+    set excess [::chatParserTest::reason [list $parser feed {}]]
+    set done [$parser finish complete]
+    list [dict get $preview sequence] $excess [dict get $done sequence] [dict get $done event]
+} -cleanup {
+    $parser close
+    $plan close
+    llama::model_free $model
+} -result {65536 LIMIT 65537 done}
+
+
+# ---------- Family framing and JSON integrity ----------
+
+test chat-parser-3.1 {thinking, two Qwen calls and JSON markers split at every byte} \
+    -constraints QWEN -setup {
+    set model [llama::model_load $::env(TCLLLAMA_TEST_CHAT_QWEN) -options $modelOptions]
+    set plan [::chatParserTest::planFor $model [dict merge $mandatory {parallelTools 1}]]
+    set parser [$plan parser]
+} -body {
+    set raw [encoding convertto utf-8 "<think>\n${unicode}\n</think>\nBefore$qwenCall\n$qwenCall"]
+    set hex [binary encode hex $raw]
+    set count 0
+    set sawPending 0
+    set provisional 1
+    for {set offset 0} {$offset < [string length $hex]} {incr offset 2} {
+        set chunk [binary decode hex [string range $hex $offset [expr {$offset + 1}]]]
+        set event [$parser feed $chunk]
+        incr count
+        set sawPending [expr {$sawPending || [dict get $event pendingUtf8] != 0}]
+        set provisional [expr {$provisional && [dict get $event sequence] == $count
+            && [dict get $event event] eq "replace" && [dict get $event status] eq "preview"
+            && [dict exists $event message toolCandidates] && ![dict exists $event message toolCalls]}]
+    }
+    set complete [$plan parse $raw]
+    set done [$parser finish complete]
+    set message [dict get $done message]
+    set calls [dict get $message toolCalls]
+    set first [lindex $calls 0]
+    list $sawPending $provisional [expr {[dict get $done sequence] == $count + 1}] \
+        [expr {[dict get $complete message] eq $message}] \
+        [expr {[dict get $message reasoning] eq "${unicode}\n"}] \
+        [dict get $message content] [llength $calls] [dict get $first name] \
+        [dict get [lindex $calls 1] index] [dict exists $first id] \
+        [expr {[encoding convertfrom utf-8 [dict get $first argumentsJson]] eq $arguments}]
+} -cleanup {
+    $parser close
+    $plan close
+    llama::model_free $model
+} -result {1 1 1 1 1 Before 2 lookup 1 0 1}
+
+test chat-parser-3.2 {valid Qwen arguments still need the outer closing tag} \
+    -constraints QWEN -setup {
+    set model [llama::model_load $::env(TCLLLAMA_TEST_CHAT_QWEN) -options $modelOptions]
+    set plan [::chatParserTest::planFor $model $mandatory]
+    set parser [$plan parser]
+} -body {
+    set closer {</tool_call>}
+    set splitAt [expr {[string length $qwenCall] - [string length $closer]}]
+    set prefix [string range $qwenCall 0 [expr {$splitAt - 1}]]
+    set preview [$parser feed [encoding convertto utf-8 $prefix]]
+    set before [::chatParserTest::reason [list $parser finish complete]]
+    set middle [$parser feed [encoding convertto utf-8 {</tool_}]]
+    set between [::chatParserTest::reason [list $parser finish complete]]
+    set after [$parser feed [encoding convertto utf-8 {call>}]]
+    set done [$parser finish complete]
+    list [llength [dict get $preview message toolCandidates]] $before $between \
+        [dict get $middle sequence] [dict get $after sequence] [dict get $done sequence] \
+        [llength [dict get $done message toolCalls]]
+} -cleanup {
+    $parser close
+    $plan close
+    llama::model_free $model
+} -result {1 INTEGRITY INTEGRITY 2 3 4 1}
+
+test chat-parser-3.3 {a later replacement may retract a previous tool candidate} \
+    -constraints QWEN -setup {
+    set model [llama::model_load $::env(TCLLLAMA_TEST_CHAT_QWEN) -options $modelOptions]
+    set plan [::chatParserTest::planFor $model [dict create tools [list $lookup]]]
+    set parser [$plan parser]
+} -body {
+    set first [$parser feed [encoding convertto utf-8 "${qwenCall}\n"]]
+    set second [$parser feed [encoding convertto utf-8 x]]
+    set failed [::chatParserTest::reason [list $parser finish complete]]
+    set done [$parser finish truncated]
+    list [llength [dict get $first message toolCandidates]] \
+        [llength [dict get $second message toolCandidates]] \
+        [dict get $first sequence] [dict get $second sequence] $failed \
+        [dict get $done sequence] [dict get $done status] [dict exists $done message toolCalls]
+} -cleanup {
+    $parser close
+    $plan close
+    llama::model_free $model
+} -result {1 0 1 2 INTEGRITY 3 truncated 0}
+
+test chat-parser-3.4 {Qwen rejects invalid JSON, names, cardinality and unexpected residue} \
+    -constraints QWEN -setup {
+    set model [llama::model_load $::env(TCLLLAMA_TEST_CHAT_QWEN) -options $modelOptions]
+    set plan [::chatParserTest::planFor $model $mandatory]
+} -body {
+    set rejected {}
+    set responseList [list [::chatParserTest::qwenCall {{"a":1,"\u0061":2}}] \
+        [::chatParserTest::qwenCall {{"a":wrong}}] [::chatParserTest::qwenCall {[]}] \
+        [::chatParserTest::qwenCall {{"s":"\ud800"}}] \
+        [::chatParserTest::qwenCall {{"s":"\u0000"}}] \
+        [::chatParserTest::qwenCall {{}} unknown] "ordinary text" \
+        "$qwenCall\n$qwenCall" "$qwenCall\nleftover" "$qwenCall<|im_end|>"]
+    foreach response $responseList {
+        lappend rejected [::chatParserTest::reason [list ::chatParserTest::parseText $plan $response]]
+    }
+    set blankArgs [::chatParserTest::qwenCall {{}}]
+    lappend rejected [::chatParserTest::reason [list ::chatParserTest::parseText $plan $blankArgs]]
+    set structured [::chatParserTest::reason [list $plan tokenize]]
+    list $rejected $structured [dict get [$plan tokenize -policy literal] policy] \
+        [dict get [$plan tokenize -policy flatSpecial] policy]
+} -cleanup {
+    $plan close
+    llama::model_free $model
+} -result {{JSON INTEGRITY JSON JSON JSON INTEGRITY INTEGRITY INTEGRITY INTEGRITY INTEGRITY OK} UNSUPPORTED literal flatSpecial}
+
+test chat-parser-3.5 {Qwen continuation and thinking require their own framing} \
+    -constraints QWEN -setup {
+    set model [llama::model_load $::env(TCLLLAMA_TEST_CHAT_QWEN) -options $modelOptions]
+    set messages [list [dict create role user content Think] \
+        [dict create role assistant content {} reasoning Start]]
+    set plan [::chatParserTest::planFor $model {tail continue} $messages]
+} -body {
+    set noCloser [::chatParserTest::reason [list ::chatParserTest::parseText $plan " $unicode"]]
+    set message [dict get [::chatParserTest::parseText $plan " $unicode\n</think>\n\nDone"] message]
+    set unfinished [::chatParserTest::reason [list ::chatParserTest::parseText $plan { </think}]]
+    set literal [dict get [::chatParserTest::parseText $plan { <t</think>Done}] message reasoning]
+    list $noCloser $unfinished [dict get $message content] \
+        [expr {[dict get $message reasoning] eq "Start ${unicode}\n"}] $literal
+} -cleanup {
+    $plan close
+    llama::model_free $model
+} -result {INTEGRITY INTEGRITY Done 1 {Start <t}}
+
+test chat-parser-3.6 {Llama native call requires the full object, known name and full consumption} \
+    -constraints LLAMA -setup {
+    set model [llama::model_load $::env(TCLLLAMA_TEST_CHAT_LLAMA) -options $modelOptions]
+    set plan [::chatParserTest::planFor $model [dict create tools [list $lookup]]]
+} -body {
+    set body [format {{"name":"lookup","parameters":%s}} $arguments]
+    set full [::chatParserTest::parseText $plan $body]
+    set call [lindex [dict get $full message toolCalls] 0]
+    set codes {}
+    foreach raw [list [string range $body 0 end-1] "$body$body" "${body}x" "<|python_tag|>$body" \
+        {{"name":"unknown","parameters":{}}} {{"name":"lookup","parameters":{"a":nil}}}] {
+        lappend codes [::chatParserTest::reason [list ::chatParserTest::parseText $plan $raw]]
+    }
+    list [dict get $call name] \
+        [expr {[encoding convertfrom utf-8 [dict get $call argumentsJson]] eq $arguments}] \
+        [dict get [::chatParserTest::parseText $plan Ordinary] message content] $codes
+} -cleanup {
+    $plan close
+    llama::model_free $model
+} -result {lookup 1 Ordinary {INTEGRITY INTEGRITY INTEGRITY INTEGRITY INTEGRITY INTEGRITY}}
+
+test chat-parser-3.7 {response schema framing requires a complete JSON value} \
+    -constraints QWEN -setup {
+    set model [llama::model_load $::env(TCLLLAMA_TEST_CHAT_QWEN) -options $modelOptions]
+    set plan [::chatParserTest::planFor $model {responseSchemaJson {{"type":"string","const":"OK"}}}]
+} -body {
+    set quoted {"OK"}
+    set fenced "\`\`\`json\n$quoted\n\`\`\`"
+    set broken [string range $fenced 0 end-1]
+    list [dict get [::chatParserTest::parseText $plan $quoted] message content] \
+        [dict get [::chatParserTest::parseText $plan $fenced] message content] \
+        [::chatParserTest::reason [list ::chatParserTest::parseText $plan $broken]] \
+        [::chatParserTest::reason [list ::chatParserTest::parseText $plan {"OK}]]
+} -cleanup {
+    $plan close
+    llama::model_free $model
+} -result {{"OK"} {"OK"} INTEGRITY INTEGRITY}
+
+test chat-parser-3.8 {excessive tool and JSON depth quotas preserve the open session} \
+    -constraints QWEN -setup {
+    set model [llama::model_load $::env(TCLLLAMA_TEST_CHAT_QWEN) -options $modelOptions]
+    set plan [::chatParserTest::planFor $model [dict merge $mandatory {parallelTools 1}]]
+    set parser [$plan parser]
+} -body {
+    set enough [::chatParserTest::qwenCall {{}}]
+    set beyond [encoding convertto utf-8 [string repeat "$enough\n" 65]]
+    set excess [::chatParserTest::reason [list $parser feed $beyond]]
+    set depth [format {{"x":%s0%s}} [string repeat {[} 48] [string repeat {]} 48]]
+    set tooDeep [::chatParserTest::reason \
+        [list ::chatParserTest::parseText $plan [::chatParserTest::qwenCall $depth]]]
+    set valid [$parser feed [encoding convertto utf-8 $enough]]
+    set done [$parser finish complete]
+    list $excess $tooDeep [dict get $valid sequence] [dict get $done sequence]
+} -cleanup {
+    $parser close
+    $plan close
+    llama::model_free $model
+} -result {LIMIT LIMIT 1 2}
+
+test chat-parser-3.9 {disabling tools requires no tools in the complete Qwen message} \
+    -constraints QWEN -setup {
+    set model [llama::model_load $::env(TCLLLAMA_TEST_CHAT_QWEN) -options $modelOptions]
+    set plan [::chatParserTest::planFor $model [dict create tools [list $lookup] toolChoice none]]
+} -body {
+    set text [::chatParserTest::parseText $plan Ordinary]
+    list [dict get $text message content] [dict get $text message toolCalls] \
+        [::chatParserTest::reason [list ::chatParserTest::parseText $plan $qwenCall]]
+} -cleanup {
+    $plan close
+    llama::model_free $model
+} -result {Ordinary {} INTEGRITY}
+
+
+# ---------- Ownership and isolation ----------
+
+test chat-parser-4.1 {renamed parser retains native Qwen plan after command and model deletion} \
+    -constraints QWEN -setup {
+    set model [llama::model_load $::env(TCLLLAMA_TEST_CHAT_QWEN) -options $modelOptions]
+    set plan [::chatParserTest::planFor $model $mandatory]
+    set parser [$plan parser]
+    set discarded [$plan parser]
+} -body {
+    $discarded close
+    rename $plan ::rememberedPlan
+    rename $parser ::rememberedParser
+    ::rememberedPlan close
+    set busy [catch {llama::model_free $model}]
+    rename $model {}
+    set view [::rememberedParser feed [encoding convertto utf-8 $qwenCall]]
+    set done [::rememberedParser finish complete]
+    list $busy [dict get $view sequence] [dict get $done sequence] \
+        [dict get [lindex [dict get $done message toolCalls] 0] name]
+} -cleanup {
+    foreach command [list $discarded $parser ::rememberedParser $plan ::rememberedPlan $model] {
+        if {[llength [info commands $command]]} {
+            rename $command {}
+        }
+    }
+} -result {1 1 2 lookup}
+
+test chat-parser-4.2 {sessions are isolated and interpreter teardown releases retained plans} \
+    -constraints SPM -setup {
+    set model [llama::model_load $::env(TCLLLAMA_TEST_CHAT_SPM) -options $modelOptions]
+    set plan [::chatParserTest::planFor $model $pureOptions]
+    set a [$plan parser]
+    set b [$plan parser]
+    set child [interp create]
+} -body {
+    $a feed [binary decode hex 41]
+    $b feed [binary decode hex 42]
+    set direct [$plan parse [binary decode hex 43]]
+    rename $plan {}
+    set x [$a finish complete]
+    set y [$b finish complete]
+    $child eval [list lappend auto_path $packageDir]
+    $child eval {package require tclllama 0.1.0}
+    set childModel [$child eval [list llama::model_load $::env(TCLLLAMA_TEST_CHAT_SPM) \
+        -options $modelOptions]]
+    set childPlan [dict get [$child eval [list llama::chat_render $childModel \
+        [list [dict create role user content Child]] -options $pureOptions]] plan]
+    set childParser [$child eval [list $childPlan parser]]
+    set foreign [catch {$child eval [list $a finish complete]}]
+    $child eval [list rename $childPlan {}]
+    $child eval [list $childParser feed [binary decode hex 44]]
+    interp delete $child
+    list [dict get $x message content] [dict get $y message content] \
+        [dict get $direct message content] $foreign [catch {llama::model_free $model}]
+} -cleanup {
+    if {[interp exists $child]} {
+        interp delete $child
+    }
+    $a close
+    $b close
+    llama::model_free $model
+} -result {A B C 1 1}
+
+test chat-parser-4.3 {interpreter quotas count retained plans and release both slots in order} \
+    -constraints SPM -setup {
+    set model [llama::model_load $::env(TCLLLAMA_TEST_CHAT_SPM) -options $modelOptions]
+    set sessions {}
+} -body {
+    for {set index 0} {$index < 31} {incr index} {
+        set plan [::chatParserTest::planFor $model $pureOptions]
+        lappend sessions [$plan parser]
+        $plan close
+    }
+    set plan [::chatParserTest::planFor $model $pureOptions]
+    lappend sessions [$plan parser]
+    set sessionLimit [::chatParserTest::reason [list $plan parser]]
+    $plan close
+    set planLimit [::chatParserTest::reason [list ::chatParserTest::planFor $model $pureOptions]]
+    set first [lindex $sessions 0]
+    rename $first {}
+    set sessions [lrange $sessions 1 end]
+    set recovered [::chatParserTest::planFor $model $pureOptions]
+    lappend sessions [$recovered parser]
+    $recovered close
+    list $sessionLimit $planLimit [llength $sessions]
+} -cleanup {
+    foreach session $sessions {
+        $session close
+    }
+    llama::model_free $model
+} -result {LIMIT LIMIT 32}
+
+set failed $::tcltest::numTests(Failed)
+::tcltest::cleanupTests
+exit [expr {$failed != 0}]

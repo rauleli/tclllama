@@ -1456,6 +1456,314 @@ blocked and explicit snapshot restore or clear is needed. Truncate before
 copying when appropriate. This follows from the existing capacity/pending
 contracts; it is not an assertion that copying allocates free KV capacity.
 
+## Advanced text chat plans
+
+The Linux ELF TEA profile configured with `--enable-static-common` adds
+`llama::chat_render`. Test availability after loading `tclllama` with
+`info commands ::llama::chat_render`. The command is absent in the conventional
+profile. The package version, legacy `llama::chat`, and legacy
+`llama::tokenize` keep their existing contracts.
+
+```tcl
+set model [llama::model_load model.gguf -options {n_gpu_layers 0}]
+try {
+    set messages [list [dict create role user content {Hola}]]
+    set render [llama::chat_render $model $messages -options {tail prefix}]
+    set plan [dict get $render plan]
+    try {
+        set ids [dict get [$plan tokenize -policy structured] tokenIds]
+    } finally {
+        $plan close
+    }
+} finally {
+    llama::model_free $model
+}
+```
+
+### Conversation and render options
+
+`llama::chat_render modelHandle messages ?-options dict?` requires a live,
+idle model command from `llama::model_load` in the current interpreter.
+`messages` is an ordered, nonempty list of closed dictionaries. Each message
+has a `role` and exactly one of `content` (Tcl text, possibly empty) or
+`parts` (a nonempty ordered list of `{type text text VALUE}` dictionaries).
+The selected Jinja template determines how those text parts are joined.
+Image parts require a subsequent visual profile.
+
+- A conversation may start with one `system` or `developer` message. On the
+  characterized templates, `developer` is rendered as `system`. Ordinary
+  turns use `user` and `assistant`.
+- An `assistant` can supply `reasoning` and a nonempty `toolCalls` list of
+  `{id ID name NAME argumentsJson JSON}` dictionaries. A `tool` message
+  requires textual `content` and `toolCallId`. Results immediately follow
+  the call batch in call order. Each call ID is unique across the
+  conversation and is consumed exactly once. A tool's name and ID can be
+  represented by order or framing in families that omit IDs from the prompt.
+  Names and IDs use 1–64 ASCII letters, digits, underscores or hyphens.
+
+| Option | Accepted values and default |
+| --- | --- |
+| `template` | `default` by default, or a named GGUF Jinja variant such as `tool_use`. Names use the same character set as tool names. The requested source must be present. The `tts` variant is outside this text interface. |
+| `templateSource` | Nonempty Jinja text from trusted application code. Mutually exclusive with `template`. Keep selection of this source under application control. |
+| `tail` | `prefix` adds the generation marker, `none` renders completed turns, and `continue` opens a final assistant message with content or reasoning and without calls. Default `prefix`. Verified continuation is available on the characterized Qwen3 template. |
+| `thinking` | `auto` uses the pinned renderer default. `on` and `off` require verified support from the selected template. Reasoning history that the template would discard is rejected. |
+| `tools` | List of `{name NAME description TEXT parametersJson JSON}` dictionaries. Names must be unique. Defaults to an empty list. |
+| `toolChoice` | `none\|auto\|required`. Defaults to `auto` for a nonempty catalogue, otherwise `none`. `auto` and `required` need a catalogue. `required` must produce a native grammar. `none` disables the requested generation constraint and can still render the catalogue. |
+| `parallelTools` | Tcl boolean, default false. True requires a characterized supporting family and a choice of `auto` or `required`. |
+| `responseSchemaJson` | Nonempty JSON object for a response-grammar request. Mutually exclusive with a nonempty tool catalogue. The native render must produce a grammar. |
+
+The explicit JSON fields take one complete JSON object in a Tcl string.
+Arrays and other typed JSON values can occur inside it. Duplicate decoded keys,
+a BOM, invalid JSON, NUL, and isolated surrogates are rejected. Integer values
+must fit signed 64-bit. Decimal or exponent values must round-trip to the
+same decimal value through the pinned Jinja binary64 serializer. The binding
+validates documents before forwarding their original UTF-8 bytes. The native
+renderer may change whitespace and numeric spelling when it serializes them.
+
+### Results and lifetime
+
+The render result is the same diagnostic dictionary returned by `$plan info`,
+with the additional `plan` key naming the new command. The diagnostics contain
+`prompt` (Tcl text), `byteCount` (standard UTF-8 bytes), `modality` (`text`),
+`template` (variant name or `explicit`), `tail`, `thinking`, `provenance`,
+`parts`, `capabilities` and `restrictions`. When `provenance` is `verified`,
+`parts` covers the prompt with adjacent runs `{origin input|template
+byteStart N byteEnd N text TEXT}`. Byte ranges are half-open, measured in
+standard UTF-8 even on Tcl 8.6. For `unknown` provenance, `parts` is empty.
+
+`capabilities` reports `supported`, `unsupported` or `unknown` for
+`systemRole`, `developerAsSystem`, `tools`, `toolHistory`, `parallelTools`,
+`thinking`, `continuation`, `structured` and `images`. States describe the
+selected template and, for `structured`, the concrete render and vocabulary.
+`restrictions` reports the resolved `toolChoice`, `parallelTools`, native
+`format`, `grammar`, `grammarLazy`, `grammarTriggers`, `parserAvailable`,
+`thinkingStart`, `thinkingEnds`, `stops` and `preservedTokens`.
+`grammarTriggers` is a list of dictionaries with `type` and `value`, with
+`tokenId` for a token trigger. These values describe the render. The plan
+holds the native parser snapshot independently of these diagnostics.
+
+The plan retains the specific model instance and the independent render
+snapshot. Renaming either command keeps its identity. Direct removal of the
+model command invalidates that model name and leaves existing plans usable.
+While a plan is alive, `llama::model_free` rejects freeing its model. `$plan close`
+deletes the public command and returns an empty result. Each parser session
+retains the plan and model independently. Direct command deletion and
+interpreter teardown release each command's reference. Use commands on their
+owner interpreter and thread. Result dictionaries can outlive the commands.
+Editing a result value has no effect on the plan.
+
+### Tokenization policies
+
+`$plan tokenize ?-policy structured|literal|flatSpecial?` returns
+`{tokenIds LIST spans LIST policy NAME}`. It reads the retained vocabulary
+and the rendered prompt, including its tail once.
+
+| Policy | Behavior |
+| --- | --- |
+| `structured` | Default. Requires verified provenance and a BPE or SPM vocabulary. Tokenizes each maximal same-origin run with automatic specials disabled, and parses control spellings on template runs only. Applies vocabulary BOS/EOS at the outer edges, deduplicating an already tokenized template edge. |
+| `literal` | Tokenizes the flattened prompt with automatic specials and special parsing both disabled. |
+| `flatSpecial` | Tokenizes the flattened prompt with both native flags enabled. Control spellings from input and duplicate boundary tokens are possible. |
+
+Structured spans have `origin`, `byteStart`, `byteEnd`, `tokenStart` and
+`tokenEnd`. Token intervals are half-open, also allowing zero-length spans.
+Inserted tokens use `origin automatic`, a zero-width byte range and
+`boundary bos|eos`. The flat policies return an empty `spans` list.
+
+Structured provenance is accredited for exact characterized Llama 3.2 and
+Qwen3 sources and the reference text fixtures. Structured mode accepts text
+and characterized Qwen3 continuation. Tool catalogues, tool history, and
+reasoning emitted in completed turns are rendered for supported templates
+with unverified provenance. Other trusted Jinja sources may render plain text
+with flat policies. `structured` rejects a prompt with unverified provenance.
+The native tokenizer may recognize USER_DEFINED tokens even with special
+parsing disabled. BPE merges stop at run boundaries and SPM may add a leading
+space per run. Structured mode makes no general prompt-injection or
+special-token isolation guarantee.
+
+### Response parser
+
+`$plan parse responseBytes` returns `{status complete message DICT}` and
+does not change any open session. Pass only the response suffix as a Tcl
+ByteArray containing standard UTF-8. Use `encoding convertto utf-8` for
+text or read the bytes from a binary channel. The plan supplies the retained
+generation prefix, including existing assistant text or reasoning when
+continuing a message. Exclude transport stop markers from the suffix and
+include the delimiters that belong to the response itself.
+
+| Method | Result |
+| --- | --- |
+| `$plan parser` | Opens an independent session and returns its Tcl command. |
+| `$parser feed responseBytes` | Returns `{event replace sequence N status preview pendingUtf8 N message DICT}`. Replace the entire previous view. A later view can contract or reclassify text. |
+| `$parser finish complete\|truncated\|cancelled` | Returns `{event done sequence N status STATUS pendingUtf8 N message DICT}` once. A failed `complete` leaves the session open for another feed or a different finish status. |
+| `$parser close` | Removes the session command and returns an empty result. Open sessions are discarded immediately. |
+
+Sequences start at one and include the successful terminal event. An
+incomplete UTF-8 scalar retains up to three bytes and reports their count in
+`pendingUtf8`. Malformed UTF-8, NUL, wrong input type, quota errors and
+failed final validation do not change the buffer, scalar boundary or
+sequence. An unsuccessful transport can finish with pending bytes. A
+completed session rejects further `feed` and `finish` calls with `STATE`.
+
+Messages have `role assistant`, `content` and `reasoning` as Tcl text.
+Provisional messages use `toolCandidates`, a list of entries with a
+zero-based `index`, `name` and `argumentsRaw` ByteArray. A candidate's
+position and bytes can change in the next view. Consolidated messages use
+`toolCalls`, with `index`, `name`, `argumentsJson` (the complete UTF-8 JSON
+object as a ByteArray), and a native `id` when present. Assign correlation IDs
+in the application when the model supplies none. When feeding this JSON
+into a later render's Tcl text field, use `encoding convertfrom utf-8`.
+
+Final structured output requires strict PEG success and full byte
+consumption. The exact Qwen3 source requires both outer tool tags and
+closed thinking framing. The exact Llama 3.2 source accepts a single
+native JSON call envelope with `name` and `parameters`. A final tool
+call must match the retained catalogue, choice and parallelism policy.
+JSON uses the lexical and numeric checks above, with at most 48 nested
+containers including the envelope. A response-schema plan on a
+characterized source can consolidate a complete JSON value in its PEG
+framing. Schema semantics and tool execution authorization belong to
+the caller. Explicit pure-content plans return the UTF-8 suffix as
+text. Structured consolidation on uncharacterized sources returns
+`UNSUPPORTED`. This byte interface has no token identities.
+
+```tcl
+set parser [$plan parser]
+try {
+    set view [$parser feed [encoding convertto utf-8 {Hola}]]
+    set final [$parser finish complete]
+    set text [dict get $final message content]
+} finally {
+    $parser close
+}
+```
+
+Each interpreter can hold 32 live parser commands. Each session accepts up
+to 64 KiB of response bytes, 65536 feeds and 64 observed calls. A one-shot
+parse has the same byte and call limits. Both use a fresh PEG context per
+observation.
+
+### Native text generation
+
+```tcl
+llama::generate_plan plan ?-options dict? ?-control commandPrefix? ?-events commandPrefix?
+```
+
+Available with `--enable-static-common`. Pass a live, native plan command and
+keep its model command live. Renaming either command preserves identity.
+Execution retains the immutable plan and its model on the owning Tcl thread.
+An overlapping generation or another operation that needs the same model
+returns a busy error. Deleting the plan or model during a successful callback
+aborts the call with a handle error. The byte parser and tokenizer can still
+use a retained plan after direct removal of its model command.
+
+| Key | Accepted values and default |
+| --- | --- |
+| `max_tokens` | Required. 1–65536 decoded output tokens, reserved before prefill. |
+| `n_ctx` | 1–262144 requested positions, default 4096. The prompt and reserve must fit both this bound and the effective sequence capacity. |
+| `n_batch` | 1–2048, default 512. Each prefill batch runs within native effective capacity. |
+| `n_ubatch` | 1–2048, at most `n_batch`. Omission uses the native default capped by the requested batch. |
+| `n_threads`, `n_threads_batch` | 1–256 when supplied. Defaults come from llama.cpp. When only `n_threads` is given, it applies to both kinds of work. |
+| `tokenization` | `structured` by default. Explicitly select `flatSpecial` or `literal` when appropriate. `literal` is rejected for a tool catalogue or a native grammar. |
+| `sampling` | Call-local dictionary of legacy sampling settings and ranges. `grammar`, `json_schema` and `num_predict` are reserved for the plan and explicit output budget. |
+| `stops` | Additional case-sensitive text markers. Combined with native stops, up to 32 distinct markers of 1–256 UTF-8 bytes. |
+| `stop_ids` | Up to 32 vocabulary IDs. A preserved parser token cannot be selected as an ID stop. EOG has precedence. |
+
+The operation uses a fresh causal decoder context and sampler with one
+sequence. Prefill writes contiguous positions starting at zero and requests
+logits only for the last prompt row. The active native grammar advances over
+the already rendered assistant prefix. A lazy grammar sees generated IDs
+only. The native parser gets the plan's effective prefix, the generated
+suffix and identities for wholly included native pieces. Tool policy and
+JSON structure follow the strict parser above. The application validates
+schema semantics and authorizes and invokes tool functions.
+
+The characterized Llama 3.2 plan with a required call, active grammar and
+native JSON PEG masks the vocabulary control spelled `<|python_tag|>`.
+The pinned PEG maps that spelling to ordinary content. The mask takes
+precedence over a caller's logit bias for that control. Other unpreserved
+control IDs retain their terminal behavior.
+
+The result has `message`, `status`, `reason`, `generated_tokens`,
+`buffered_bytes`, `parser_bytes` and `prefill`. When sampling hits a terminal
+ID, `sampled_stop_id` records it. `prefill` contains `rows`, `positions`,
+`batches`, effective `n_ctx`, `n_batch`, `n_ubatch`, output `reserved`
+and tokenization `policy`. Effective capacities are zero when cancellation
+precedes context allocation.
+
+`generated_tokens` counts successfully decoded output IDs, including
+preserved control IDs and any marker lookahead. EOG, an explicit stop ID and
+an unpreserved control ID terminate before decode and contribute zero bytes.
+`buffered_bytes` counts retained piece bytes before filtering, up to 64 KiB.
+`parser_bytes` includes required framing and excludes hidden lookahead,
+transport markers and pending UTF-8. Message content and reasoning are the
+parser projection, which may include previous assistant text for
+`tail continue`.
+
+Text stops choose the earliest start and the longest matching marker at
+that start, across piece boundaries. Markers inside recognized tool or schema
+JSON documents are ignored. Exact Qwen closing tags retain their framing
+for the parser. A stop at `</think>` or at a single tool call's
+`</tool_call>` can end generation. With `parallelTools` enabled,
+`</tool_call>` closes each envelope and is ignored as a stop, including
+when explicitly listed. Stops overlapping protected response framing are
+rejected. Resolving a tentative stop at finalization can hide bytes while
+retaining the established transport reason and truncation status.
+Bytearray observations use the existing strict UTF-8 validation.
+
+| `reason` | Meaning |
+| --- | --- |
+| `eog`, `stop_id`, `text_marker` | Transport finished. Strict consumption and integrity determine `complete` or `truncated`. |
+| `control_token` | An unpreserved control stopped transport. The message stays `truncated`. |
+| `token_limit`, `byte_limit` | A generation budget was exhausted. The message stays `truncated`. |
+| `cancelled` | Control returned false. The message stays `cancelled`. |
+
+`-control` receives the number of decoded output tokens, zero during prefill.
+It must return a Tcl boolean. The binding checks before preparing inference,
+at prefill batch boundaries and before each sample. Running native work
+returns before the next check. A failed Tcl callback propagates its return
+code and options. Native failures use `{TCLLLAMA ADVANCED GENERATE REASON}`
+with categories including `LIMIT`, `PREFILL`, `SAMPLING`, `DECODE`,
+`CONTROL` and the shared advanced categories.
+
+`-events` receives one dictionary per synchronous callback. `replace`
+events have `status preview`, `sequence`, `message`, `generated_tokens`
+and `pendingUtf8`. Each replaces the prior view. The binding coalesces previews
+at intervals of at least eight decoded tokens and produces at most 16 previews
+per invocation. One `done` event carries the result plus `sequence` and
+`pendingUtf8` after native resources have been released on normal completion,
+truncation or cancellation. Sequence numbers start at one. An error in a
+callback aborts the call. Views and terminal results with any status other
+than `complete` contain provisional `toolCandidates`.
+
+```tcl
+set render [llama::chat_render $model [list [dict create role user content {Say hello.}]]]
+set plan [dict get $render plan]
+try {
+    set result [llama::generate_plan $plan -options {
+        n_ctx 1024 max_tokens 64 sampling {temperature 0}
+    }]
+} finally {
+    $plan close
+}
+```
+
+The input limits are 128 KiB of serialized Tcl request, 128 messages, 64
+parts per message, 32 catalogue entries, 32 calls per assistant message,
+128 historical calls in total, 64 KiB of UTF-8 template source, and 32 KiB
+and 48 nested containers per JSON document. The binding checks a 1 MiB
+native UTF-8 diagnostic budget and up to 4096 prompt parts or diagnostic-list
+entries. Tokenization is capped at 262144 IDs per call. Each interpreter can
+hold 32 live plans, including plans retained only by parser sessions. Jinja
+runs synchronously as trusted code, with the native
+diagnostic quota checked after rendering.
+
+Argument count errors use Tcl's `{TCL WRONGARGS}`. Binding errors use
+`{TCLLLAMA ADVANCED STAGE REASON}`, with stage `RENDER`, `PLAN`, `TOKENIZE`,
+`PARSE`, `PARSER` or `GENERATE`
+and reason `INPUT`, `HANDLE`, `BUSY`, `MODEL`, `TEMPLATE`, `JSON`, `UNSUPPORTED`,
+`LIMIT`, `UTF8`, `STATE`, `INTEGRITY` or `NATIVE` as applicable. Tcl resolves
+deleted command names through its normal command lookup.
+
 ## Advanced context configuration and native model features
 
 New context-only keys are accepted by both `init ... -options` and

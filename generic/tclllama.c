@@ -100,6 +100,9 @@
 #include "stream_buffer.h"
 #include "sampling_guard.h"
 #include "schema_adapter.h"
+#ifdef TCLLLAMA_STATIC_COMMON
+#include "chat_render.h"
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -348,6 +351,10 @@ struct LlamaModelOwner {
     std::vector<llama_model_kv_override> load_overrides;
     size_t references; ///< Number of retained ownership references.
     size_t context_count; ///< Number of retained context references.
+#ifdef TCLLLAMA_STATIC_COMMON
+    size_t plan_count = 0; ///< Number of advanced render references.
+    Tcl_ThreadId thread = Tcl_GetCurrentThread(); ///< Thread associated with the interpreter.
+#endif
     bool closing; ///< Whether the model command has been invalidated.
     bool busy; ///< Whether an operation is using the shared model.
 
@@ -992,7 +999,7 @@ static int LlamaModelHandleCmd(
  *
  * @par Execution cycle
  * Tcl invokes this once at command deletion. Contexts and
- * LoRA owners can keep the native model alive independently of this command.
+ * LoRA owners and advanced chat plans can keep the model alive independently.
  */
 static void LlamaModelHandleDelete(ClientData data) {
     LlamaModelOwner *owner = (LlamaModelOwner *)data;
@@ -1036,6 +1043,69 @@ static LlamaModelOwner *GetLlamaModelOwner(
     Tcl_SetObjResult(interp, Tcl_NewStringObj("Invalid model handle", -1));
     return NULL;
 }
+
+#ifdef TCLLLAMA_STATIC_COMMON
+/**
+ * @brief Implement llama::chat_render model_handle messages ?-options dict?.
+ * @param[in] data Unused Tcl client data.
+ * @param[in,out] interp Interpreter associated with the model and new plan.
+ * @param[in] objc Three or five Tcl words.
+ * @param[in] objv Borrowed command arguments.
+ * @retval TCL_OK A render dictionary and immutable plan command.
+ * @retval TCL_ERROR Invalid arity, option, model, or failed render.
+ * @par Ownership
+ * A native reference keeps the owning model alive through the render and, on
+ * success, through plan command deletion. Tcl words are borrowed for this call.
+ * @par Execution cycle
+ * Tcl invokes the command synchronously. A busy model or a model belonging to
+ * another interpreter or thread is rejected before reservation. No Tcl scripts
+ * are evaluated by the renderer.
+ */
+static int Llama_ChatRender_Cmd(ClientData data, Tcl_Interp *interp, int objc,
+    Tcl_Obj *const objv[]) {
+    (void)data;
+    if (objc != 3 && objc != 5) {
+        Tcl_WrongNumArgs(interp, 1, objv, "model_handle messages ?-options dict?");
+        return TCL_ERROR;
+    }
+    if (objc == 5) {
+        int size = 0;
+        const char *word = Tcl_GetStringFromObj(objv[3], &size);
+        if (size != 8 || memcmp(word, "-options", 8) != 0) {
+            Tcl_SetErrorCode(interp, "TCLLLAMA", "ADVANCED", "RENDER", "INPUT", NULL);
+            Tcl_SetObjResult(interp, Tcl_NewStringObj("expected -options", -1));
+            return TCL_ERROR;
+        }
+    }
+    LlamaModelOwner *owner = GetLlamaModelOwner(interp, objv[1], true);
+    if (!owner || owner->thread != Tcl_GetCurrentThread()) {
+        Tcl_SetErrorCode(interp, "TCLLLAMA", "ADVANCED", "RENDER", "HANDLE", NULL);
+        Tcl_SetObjResult(interp, Tcl_NewStringObj("invalid or foreign model handle", -1));
+        return TCL_ERROR;
+    }
+    if (owner->busy) {
+        Tcl_SetErrorCode(interp, "TCLLLAMA", "ADVANCED", "RENDER", "BUSY", NULL);
+        Tcl_SetObjResult(interp, Tcl_NewStringObj("model is busy", -1));
+        return TCL_ERROR;
+    }
+    try {
+        ++owner->references;
+        ++owner->plan_count;
+        /** @brief Release the render or plan reservation on the owning Tcl thread. */
+        const auto release = [owner](const llama_model *) {
+            --owner->plan_count;
+            ModelOwnerRelease(owner);
+        };
+        auto model = std::shared_ptr<const llama_model>(owner->model, release);
+        return tclllama_chat_render(interp, objv[2], objc == 5 ? objv[4] : NULL,
+            std::move(model), owner);
+    } catch (...) {
+        Tcl_SetErrorCode(interp, "TCLLLAMA", "ADVANCED", "RENDER", "NATIVE", NULL);
+        Tcl_SetObjResult(interp, Tcl_NewStringObj("could not retain the model for render", -1));
+        return TCL_ERROR;
+    }
+}
+#endif
 
 /* ========================================================================
  * Module: LlamaOperation
@@ -1953,6 +2023,7 @@ static int AddSampler(struct llama_sampler *chain, struct llama_sampler *sampler
  * @brief Build a new native sampler chain from validated options.
  * @param[in] state Live context state supplying the borrowed model vocabulary.
  * @param[in] o Validated sampler settings, including Mirostat mode 0, 1, or 2.
+ * @param[in] restriction Owned plan grammar, or null to use the call's grammar.
  * @return An owned native chain on success, or null if native construction fails.
  * @throws std::exception If schema conversion, allocation or chain construction throws.
  *
@@ -1971,8 +2042,11 @@ static int AddSampler(struct llama_sampler *chain, struct llama_sampler *sampler
  *   sampling otherwise. In mode 1 or 2 add fixed temperature and the selected
  *   Mirostat implementation. Transfer the completed chain.
  */
-static struct llama_sampler *CreateSampler(const LlamaState *state, const SamplingOptions &o) {
+static struct llama_sampler *CreateSampler(const LlamaState *state, const SamplingOptions &o,
+    llama_sampler *restriction = nullptr) {
     // --- P1. Resolve grammar and allocate the chain
+    std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)> plan_grammar(
+        restriction, llama_sampler_free);
     std::string effective_grammar =
         o.json_schema.empty() ? o.grammar : ConvertJsonSchema(o.json_schema);
     struct llama_sampler_chain_params params = llama_sampler_chain_default_params();
@@ -1981,7 +2055,9 @@ static struct llama_sampler *CreateSampler(const LlamaState *state, const Sampli
     if (!sampler)
         return NULL;
     // --- P2. Attach restrictions and history penalties
-    if (!effective_grammar.empty() &&
+    if (plan_grammar) {
+        AddSampler(sampler.get(), plan_grammar.release());
+    } else if (!effective_grammar.empty() &&
         !AddSampler(sampler.get(),
             llama_sampler_init_grammar(state->vocab, effective_grammar.c_str(), "root"))) {
         return NULL;
@@ -3144,6 +3220,193 @@ static int SampleWithValidatedChain(Tcl_Interp *interp, LlamaState *state, llama
         llama_get_logits_ith(state->ctx, -1),
         out);
 }
+
+#ifdef TCLLLAMA_STATIC_COMMON
+extern "C++" {
+
+/*
+ * Function: tclllama_chat_model_busy
+ * Contract: chat_render.h, tclllama_chat_model_busy.
+ * Description: Recheck the live model identity without resolving a Tcl name.
+ */
+bool *tclllama_chat_model_busy(Tcl_Interp *interp, LlamaModelOwner *owner,
+    const llama_model *model) {
+    if (!owner || owner->interp != interp || owner->thread != Tcl_GetCurrentThread() ||
+        owner->closing || !owner->command || !model || owner->model != model) {
+        return nullptr;
+    }
+    return &owner->busy;
+}
+
+/**
+ * @brief Set the advanced execution error code and optionally a native diagnostic.
+ * @param[in,out] interp Owning Tcl interpreter.
+ * @param[in] reason Constant structured category.
+ * @param[in] message Diagnostic, or null to retain the current Tcl result.
+ * @return TCL_ERROR.
+ */
+static int plan_decode_error(Tcl_Interp *interp, const char *reason,
+    const char *message = nullptr) {
+    if (message) {
+        Tcl_SetObjResult(interp, Tcl_NewStringObj(message, -1));
+    }
+    Tcl_SetErrorCode(interp, "TCLLLAMA", "ADVANCED", "GENERATE", reason, nullptr);
+    return TCL_ERROR;
+}
+
+/*
+ * Function: tclllama_decode_plan
+ * Contract: chat_render.h, tclllama_decode_plan.
+ * Description: Reuse native batch, sampling and token decode in a disposable context.
+ * Processing flow:
+ * - P1. Validate sampling and reserve the output budget against both context bounds.
+ * - P2. Prefill sequence zero and request logits on the last prompt row only.
+ * - P3. Sample, classify, decode and observe until stopped or the budget is exhausted.
+ * Execution cycle: This function releases the sampler and context before the caller
+ * emits its terminal event. Checkpoints run on the Tcl thread, outside native calls.
+ */
+int tclllama_decode_plan(Tcl_Interp *interp, const llama_model *model,
+    const std::vector<llama_token> &prompt, const TextGenerationOptions &options,
+    std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)> grammar,
+    const std::function<const char *(llama_token)> &classify,
+    const std::function<int(int, bool &)> &checkpoint,
+    const std::function<int(llama_token)> &observe, TextGenerationProgress &progress) {
+    // --- P1. Validate options and allocate the disposable context
+    if (prompt.empty()) {
+        return plan_decode_error(interp, "INPUT", "prompt must produce at least one token");
+    }
+    const int rows = static_cast<int>(prompt.size());
+    if (rows > options.context - options.max_tokens) {
+        return plan_decode_error(interp, "LIMIT", "prompt and output exceed requested n_ctx");
+    }
+    LlamaState state{};
+    state.interp = interp;
+    state.model = const_cast<llama_model *>(model);
+    state.vocab = llama_model_get_vocab(model);
+    set_defaults(&state);
+    auto sampling = SamplingOptionsFromState(&state);
+    sampling.dry_sequence_breakers = {"\n", ":", "\"", "*"};
+    if (options.sampling &&
+        ParseSamplingDict(interp, options.sampling, llama_vocab_n_tokens(state.vocab),
+            &sampling) != TCL_OK) {
+        return plan_decode_error(interp, "INPUT");
+    }
+    if (options.excluded_control != LLAMA_TOKEN_NULL) {
+        // The plan's framing restriction takes precedence over application logit bias.
+        const llama_logit_bias exclusion{
+            options.excluded_control, -std::numeric_limits<float>::infinity()};
+        const auto bias = std::find_if(sampling.logit_bias.begin(), sampling.logit_bias.end(),
+            [&exclusion](const llama_logit_bias &entry) { return entry.token == exclusion.token; });
+        if (bias == sampling.logit_bias.end()) {
+            sampling.logit_bias.push_back(exclusion);
+        } else {
+            *bias = exclusion;
+        }
+    }
+    std::unique_ptr<llama_context, decltype(&llama_free)> context(nullptr, llama_free);
+    std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)> sampler(
+        CreateSampler(&state, sampling, grammar.release()), llama_sampler_free);
+    if (!sampler) {
+        return plan_decode_error(interp, "NATIVE", "could not create the plan sampler");
+    }
+    bool keep = true;
+    int code = checkpoint(0, keep);
+    if (code != TCL_OK || !keep) {
+        progress.reason = "cancelled";
+        return code;
+    }
+    auto params = llama_context_default_params();
+    params.n_ctx = options.context;
+    params.n_batch = options.batch;
+    params.n_ubatch = options.ubatch ? options.ubatch : std::min(params.n_ubatch, params.n_batch);
+    params.n_seq_max = 1;
+    if (options.threads) {
+        params.n_threads = options.threads;
+    }
+    if (options.batch_threads) {
+        params.n_threads_batch = options.batch_threads;
+    } else if (options.threads) {
+        params.n_threads_batch = options.threads;
+    }
+    context.reset(llama_init_from_model(state.model, params));
+    if (!context) {
+        return plan_decode_error(interp, "NATIVE", "could not create the plan context");
+    }
+    state.ctx = context.get();
+    state.sampler = sampler.get();
+    progress.context = llama_n_ctx_seq(state.ctx);
+    progress.batch = llama_n_batch(state.ctx);
+    progress.ubatch = llama_n_ubatch(state.ctx);
+    if (!llama_get_causal_attn(state.ctx) || progress.batch <= 0 || progress.ubatch <= 0) {
+        return plan_decode_error(interp, "UNSUPPORTED", "the plan requires a causal decoder");
+    }
+    if (rows > progress.context - options.max_tokens) {
+        return plan_decode_error(interp, "LIMIT", "prompt and output exceed effective context");
+    }
+
+    // --- P2. Decode the prompt without advancing the sampler or its triggers
+    {
+        TokenBatch batch;
+        if (batch.Allocate(interp, std::min(progress.batch, rows)) != TCL_OK) {
+            return plan_decode_error(interp, "NATIVE");
+        }
+        while (progress.rows < rows) {
+            code = checkpoint(0, keep);
+            if (code != TCL_OK || !keep) {
+                progress.reason = "cancelled";
+                return code;
+            }
+            batch.batch.n_tokens = 0;
+            const int end = progress.rows + std::min(progress.batch, rows - progress.rows);
+            for (int pos = progress.rows; pos < end; ++pos) {
+                fill_batch(batch.batch, prompt[pos], pos, pos == rows - 1);
+            }
+            if (EvaluateBatch(&state, batch.batch) != 0) {
+                return plan_decode_error(interp, "PREFILL", "native plan prefill failed");
+            }
+            progress.rows = end;
+            ++progress.batches;
+        }
+    }
+
+    // --- P3. Decode one generated token per safe checkpoint
+    while (progress.generated < options.max_tokens && !progress.reason) {
+        code = checkpoint(progress.generated, keep);
+        if (code != TCL_OK || !keep) {
+            progress.reason = "cancelled";
+            return code;
+        }
+        llama_token id = LLAMA_TOKEN_NULL;
+        if (SampleWithValidatedChain(interp, &state, &id) != TCL_OK) {
+            return plan_decode_error(interp, "SAMPLING");
+        }
+        progress.reason = classify(id);
+        if (progress.reason) {
+            progress.sampled_stop_id = id;
+            break;
+        }
+#ifdef TCLLLAMA_TESTING
+        if (ConsumeTestFailure(interp, "sequence_decode")) {
+            return plan_decode_error(interp, "DECODE", "injected plan token decode failure");
+        }
+#endif
+        if (DecodeToken(&state, id, rows + progress.generated, 0) != 0) {
+            return plan_decode_error(interp, "DECODE", "native plan token decode failed");
+        }
+        ++progress.generated;
+        code = observe(id);
+        if (code != TCL_OK) {
+            return code;
+        }
+    }
+    if (!progress.reason) {
+        progress.reason = "token_limit";
+    }
+    return TCL_OK;
+}
+
+} // extern "C++"
+#endif
 
 
 // ---------- Text generation and chat ----------
@@ -8801,7 +9064,8 @@ static int Llama_ContextFree_Cmd(
  * and sets the Tcl error code {TCL WRONGARGS}. Validation reports an invalid
  * or busy model handle, or rejects an owner with a nonzero context count or
  * a reference count other than one. The ownership diagnostic reports that
- * contexts or adapters still reference the model.
+ * contexts or adapters still reference the model. The advanced profile also
+ * reports {TCLLLAMA ADVANCED RENDER BUSY} if a plan retains it.
  *
  * @par Side effects
  * Requests deletion by command token and discards Tcl_DeleteCommandFromToken's
@@ -8819,6 +9083,14 @@ static int Llama_ModelFree_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_
     LlamaModelOwner *owner = GetLlamaModelOwner(interp, objv[1]);
     if (!owner)
         return TCL_ERROR;
+#ifdef TCLLLAMA_STATIC_COMMON
+    if (owner->plan_count != 0) {
+        Tcl_SetErrorCode(interp, "TCLLLAMA", "ADVANCED", "RENDER", "BUSY", NULL);
+        Tcl_SetObjResult(interp, Tcl_NewStringObj(
+            "Cannot free model while chat plans still reference it", -1));
+        return TCL_ERROR;
+    }
+#endif
     if (owner->context_count != 0 || owner->references != 1) {
         Tcl_SetObjResult(interp,
             Tcl_NewStringObj(
@@ -11673,6 +11945,10 @@ static const PackageCommand package_commands[] = {
     {"::llama::batch_prefill", Llama_Batch_Prefill_Cmd},
     {"::llama::batch_step", Llama_Batch_Step_Cmd},
     {"::llama::chat", Llama_Chat},
+#ifdef TCLLLAMA_STATIC_COMMON
+    {"::llama::chat_render", Llama_ChatRender_Cmd},
+    {"::llama::generate_plan", tclllama_generate_plan},
+#endif
     {"::llama::vocab", Llama_Vocab_Cmd},
     {"::llama::tokenize", Llama_Tokenize_Cmd},
     {"::llama::detokenize", Llama_Detokenize_Cmd},

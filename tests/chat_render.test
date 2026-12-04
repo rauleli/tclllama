@@ -1,0 +1,508 @@
+#!/usr/bin/env tclsh
+# ========================================================================
+# chat_render.test -- Advanced text chat plans and profile availability
+# Project: Tcl-Llama
+# Module: Binding regression tests
+# License: MIT (repository LICENSE).
+#
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+# \
+    Exercise plan ownership, provenance, JSON validation, and token policies.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+# \
+    Standalone Tcltest suite with a status code and test summary.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+# \
+    Tcl 8.6, Tcltest 2, and an installed tclllama package.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+# \
+    Reads only local GGUF models selected through the environment.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+# \
+    TCLLLAMA_TEST_CHAT_LLAMA, TCLLLAMA_TEST_CHAT_QWEN and TCLLLAMA_TEST_CHAT_SPM
+# \
+    select the characterized Llama 3.2, Qwen3 and synthetic SPM GGUFs.
+# \
+    TCLLLAMA_TEST_CHAT_PROFILE can assert static or conventional availability.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+# \
+    tclsh tests/chat_render.test ?package-directory?
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+# \
+    Load fixtures as needed, release Tcl and native handles, then report results.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+# \
+    Run in a dedicated interpreter. The suite changes auto_path and argv.
+# ========================================================================
+
+package require Tcl 8.6
+package require tcltest 2
+namespace import ::tcltest::test
+
+set packageDir [file normalize [expr {$argc ? [lindex $argv 0] : "build/local"}]]
+set argv {}
+set argc 0
+lappend auto_path $packageDir
+package require tclllama 0.1.0
+
+set advanced [expr {[llength [info commands ::llama::chat_render]] == 1}]
+foreach family {LLAMA QWEN SPM} {
+    set name TCLLLAMA_TEST_CHAT_$family
+    ::tcltest::testConstraint $family [expr {$advanced &&
+        [info exists ::env($name)] && [file isfile $::env($name)]}]
+}
+
+##########
+##########
+## Namespace: ::chatRenderTest
+## Description: Check UTF-8, provenance and token intervals for test results.
+## Public API: None.
+## Internal groups: Prompt and token coverage assertions.
+## State: None.
+## Dependencies: Tcl 8.6.
+## Lifecycle: Initialized when the test suite is loaded.
+## Restrictions: Operates on result dictionaries from the binding under test.
+namespace eval ::chatRenderTest {
+    namespace export -clear
+}
+
+
+# ---------- Prompt and token coverage ----------
+
+##########
+# ::chatRenderTest::coversPrompt
+#
+# Description: Check UTF-8 byte coverage and exact reconstruction from render parts.
+# Syntax: ::chatRenderTest::coversPrompt render
+# Arguments: render - Result dictionary containing the prompt and ranges.
+# Returns: Boolean indicating contiguous UTF-8 coverage and correct ranges.
+# Errors: Propagates Tcl errors for missing dictionary fields.
+# Side effects: None.
+proc ::chatRenderTest::coversPrompt {render} {
+    set offset 0
+    set whole {}
+    foreach part [dict get $render parts] {
+        set text [dict get $part text]
+        set size [string length [encoding convertto utf-8 $text]]
+        if {$offset != [dict get $part byteStart] ||
+            $offset + $size != [dict get $part byteEnd]} {
+            return 0
+        }
+        incr offset $size
+        append whole $text
+    }
+    return [expr {$whole eq [dict get $render prompt] &&
+        $offset == [dict get $render byteCount]}]
+}
+
+##########
+# ::chatRenderTest::coversTokens
+#
+# Description: Verify token coverage and correspondence with the render byte ranges.
+# Syntax: ::chatRenderTest::coversTokens render result
+# Arguments: render - Render dictionary. result - Structured tokenization dictionary.
+# Returns: Boolean indicating contiguous token intervals and matching nonautomatic ranges.
+# Errors: Propagates Tcl errors for missing dictionary fields.
+# Side effects: None.
+proc ::chatRenderTest::coversTokens {render result} {
+    set offset 0
+    set partIndex 0
+    set parts [dict get $render parts]
+    foreach span [dict get $result spans] {
+        if {[dict get $span tokenStart] != $offset || [dict get $span tokenEnd] < $offset} {
+            return 0
+        }
+        set offset [dict get $span tokenEnd]
+        if {[dict get $span origin] eq "automatic"} {
+            if {[dict get $span byteStart] != [dict get $span byteEnd] ||
+                [dict get $span tokenEnd] - [dict get $span tokenStart] != 1 ||
+                [dict get $span boundary] ni {bos eos}} {
+                return 0
+            }
+        } else {
+            set part [lindex $parts $partIndex]
+            incr partIndex
+            foreach field {origin byteStart byteEnd} {
+                if {[dict get $span $field] ne [dict get $part $field]} {
+                    return 0
+                }
+            }
+        }
+    }
+    return [expr {$offset == [llength [dict get $result tokenIds]] &&
+        $partIndex == [llength $parts]}]
+}
+
+##########
+# ::chatRenderTest::tokenCount
+#
+# Description: Count one token ID in a list of IDs.
+# Syntax: ::chatRenderTest::tokenCount tokens token
+# Arguments: tokens - Token ID list. token - Exact integer ID to match.
+# Returns: Number of occurrences of token.
+# Errors: Propagates Tcl errors for a malformed list.
+# Side effects: None.
+proc ::chatRenderTest::tokenCount {tokens token} {
+    return [llength [lsearch -all -exact $tokens $token]]
+}
+
+set clover [encoding convertfrom utf-8 [binary decode hex f09f8d80]]
+set user [dict create role user content "Mañana $clover <|im_end|> <|eot_id|> 東京"]
+set plain {{% for m in messages %}<|im_start|>{{m.role}}
+{{m.content}}<|im_end|>{% endfor %}{% if add_generation_prompt %}assistant{% endif %}}
+set simple {{% for m in messages %}[{{m.role}}]{{ m.content|upper }}{% endfor %}}
+set modelOptions {n_gpu_layers 0}
+
+test chat-render-1.1 {only the profile with common/chat registers advanced rendering} -body {
+    set expected [expr {[info exists ::env(TCLLLAMA_TEST_CHAT_PROFILE)]
+        ? $::env(TCLLLAMA_TEST_CHAT_PROFILE)
+        : ($advanced ? "static" : "conventional")}]
+    list $expected [expr {$advanced ? "static" : "conventional"}] \
+        [llength [info commands ::llama::chat]] [llength [info commands ::llama::tokenize]]
+} -match regexp -result {^(static static|conventional conventional) 1 1$}
+
+test chat-render-2.1 {Llama template, UTF-8 ranges, controls and automatic BOS} \
+    -constraints LLAMA -setup {
+    set model [llama::model_load $::env(TCLLLAMA_TEST_CHAT_LLAMA) -options $modelOptions]
+} -body {
+    set render [llama::chat_render $model [list $user]]
+    set plan [dict get $render plan]
+    set tokens [$plan tokenize]
+    set flat [$plan tokenize -policy flatSpecial]
+    set literal [$plan tokenize -policy literal]
+    set marker 128009
+    set ids [dict get $tokens tokenIds]
+    set first [lindex [dict get $tokens spans] 0]
+    list [::chatRenderTest::coversPrompt $render] [::chatRenderTest::coversTokens $render $tokens] \
+        [dict get $render provenance] [dict get $first boundary] \
+        [expr {[::chatRenderTest::tokenCount $ids $marker] + 1 ==
+            [::chatRenderTest::tokenCount [dict get $flat tokenIds] $marker]}] \
+        [::chatRenderTest::tokenCount [dict get $literal tokenIds] $marker] [dict get $flat spans] \
+        [dict get $literal spans] [expr {[string first $clover [dict get $render prompt]] >= 0}]
+} -cleanup {
+    $plan close
+    llama::model_free $model
+} -result {1 1 verified bos 1 0 {} {} 1}
+
+test chat-render-2.2 {Qwen original template, thinking and the proven reasoning continuation} \
+    -constraints QWEN -setup {
+    set model [llama::model_load $::env(TCLLLAMA_TEST_CHAT_QWEN) -options $modelOptions]
+    set plans {}
+} -body {
+    set reasoning "Razonamiento $clover <|im_end|>"
+    foreach options {{thinking on} {thinking off} {tail continue}} {
+        set messages [list $user]
+        if {[dict exists $options tail]} {
+            lappend messages [dict create role assistant content {} reasoning $reasoning]
+        }
+        set render [llama::chat_render $model $messages -options $options]
+        lappend plans [dict get $render plan]
+        lappend prompts [dict get $render prompt]
+    }
+    set plan [lindex $plans end]
+    set tok [$plan tokenize]
+    set last [lindex [dict get $render parts] end]
+    list [expr {[lindex $prompts 0] ne [lindex $prompts 1]}] \
+        [expr {[dict get $last text] eq $reasoning}] [dict get $last origin] \
+        [dict get $render capabilities thinking] [::chatRenderTest::coversPrompt $render] \
+        [::chatRenderTest::coversTokens $render $tok]
+} -cleanup {
+    foreach plan $plans {
+        $plan close
+    }
+    unset -nocomplain prompts
+    llama::model_free $model
+} -result {1 1 input supported 1 1}
+
+test chat-render-2.3 {Qwen continuation attributes text after a reasoning prefix exactly once} \
+    -constraints QWEN -setup {
+    set model [llama::model_load $::env(TCLLLAMA_TEST_CHAT_QWEN) -options $modelOptions]
+} -body {
+    set render [llama::chat_render $model [list $user \
+        [dict create role assistant content {Reply <|im_end|>} reasoning Reason]] \
+        -options {tail continue}]
+    set plan [dict get $render plan]
+    set inputs {}
+    foreach part [dict get $render parts] {
+        if {[dict get $part origin] eq "input"} {
+            lappend inputs [dict get $part text]
+        }
+    }
+    list [lrange $inputs end-1 end] [::chatRenderTest::coversTokens $render [$plan tokenize]] \
+        [expr {[string first {Reply <|im_end|>} [dict get $render prompt]] ==
+            [string last {Reply <|im_end|>} [dict get $render prompt]]}]
+} -cleanup {
+    $plan close
+    llama::model_free $model
+} -result {{Reason {Reply <|im_end|>}} 1 1}
+
+test chat-render-2.4 {failure to accredit a Jinja transform leaves only flat tokenization} \
+    -constraints SPM -setup {
+    set model [llama::model_load $::env(TCLLLAMA_TEST_CHAT_SPM) -options $modelOptions]
+} -body {
+    set render [llama::chat_render $model [list [dict create role user content hola]] \
+        -options [dict create templateSource $simple]]
+    set plan [dict get $render plan]
+    catch {$plan tokenize} message options
+    list [dict get $render prompt] [dict get $render provenance] \
+        [dict get $render parts] [dict get $options -errorcode] \
+        [dict get [$plan tokenize -policy literal] policy]
+} -cleanup {
+    $plan close
+    llama::model_free $model
+} -result {{[user]HOLA} unknown {} {TCLLLAMA ADVANCED TOKENIZE UNSUPPORTED} literal}
+
+test chat-render-2.5 {GGUF variant selection and SPM EOS and USER_DEFINED on an input run} \
+    -constraints SPM -setup {
+    set model [llama::model_load $::env(TCLLLAMA_TEST_CHAT_SPM) -options $modelOptions]
+} -body {
+    set messages [list [dict create role user parts [list \
+        [dict create type text text {ab}] [dict create type text text { <n2_user> café}]]]]
+    set render [llama::chat_render $model $messages -options {template tool_use tail none}]
+    set plan [dict get $render plan]
+    set tokens [$plan tokenize]
+    set flat [$plan tokenize -policy flatSpecial]
+    set literal [$plan tokenize -policy literal]
+    set marker 22
+    list [dict get $render template] [::chatRenderTest::coversPrompt $render] \
+        [::chatRenderTest::coversTokens $render $tokens] \
+        [dict get [lindex [dict get $tokens spans] end] boundary] \
+        [expr {[dict get $tokens tokenIds] ne [dict get $flat tokenIds]}] \
+        [::chatRenderTest::tokenCount [dict get $tokens tokenIds] $marker] \
+        [::chatRenderTest::tokenCount [dict get $literal tokenIds] $marker]
+} -cleanup {
+    $plan close
+    llama::model_free $model
+} -result {tool_use 1 1 eos 1 1 1}
+
+test chat-render-2.6 {structured mode deduplicates explicit BOS and EOS at both edges} \
+    -constraints SPM -setup {
+    set model [llama::model_load $::env(TCLLLAMA_TEST_CHAT_SPM) -options $modelOptions]
+} -body {
+    set render [llama::chat_render $model [list [dict create role user content {<s> ab </s>}]] \
+        -options {template edges tail none}]
+    set plan [dict get $render plan]
+    set result [$plan tokenize]
+    set tokens [dict get $result tokenIds]
+    set flat [dict get [$plan tokenize -policy flatSpecial] tokenIds]
+    list [::chatRenderTest::tokenCount $tokens 1] [::chatRenderTest::tokenCount $tokens 2] \
+        [::chatRenderTest::tokenCount $flat 1] \
+        [::chatRenderTest::tokenCount $flat 2] [dict get [lindex [dict get $result spans] 0] origin] \
+        [dict get [lindex [dict get $result spans] end] origin] \
+        [::chatRenderTest::coversTokens $render $result]
+} -cleanup {
+    $plan close
+    llama::model_free $model
+} -result {1 1 3 3 template template 1}
+
+test chat-render-3.1 {correlated Qwen tool history and typed schema stay in the prompt} \
+    -constraints QWEN -setup {
+    set model [llama::model_load $::env(TCLLLAMA_TEST_CHAT_QWEN) -options $modelOptions]
+} -body {
+    set params {{"type":"object","properties":{"example":{"default":
+        [9223372036854775807,0.25,true,null,"0",[],{},"\ud83c\udf40"]}}}}
+    set tool [dict create name lookup description {Offline tool} parametersJson $params]
+    set call [dict create id call_1 name lookup argumentsJson {{"text":"\ud83c\udf40"}}]
+    set messages [list $user \
+        [dict create role assistant content {} toolCalls [list $call]] \
+        [dict create role tool toolCallId call_1 content {{"ok":true}}]]
+    set render [llama::chat_render $model $messages \
+        -options [dict create tools [list $tool] toolChoice required]]
+    set plan [dict get $render plan]
+    set prompt [dict get $render prompt]
+    catch {$plan tokenize} message options
+    list [dict get $render capabilities toolHistory] [dict get $render restrictions grammarLazy] \
+        [expr {[dict get $render restrictions grammar] ne {}}] \
+        [expr {[string first {9223372036854775807, 0.25, true, null, "0", [], {}} $prompt] >= 0}] \
+        [expr {[regexp -all -- $clover $prompt] == 3}] \
+        [expr {[string first {{"ok":true}} $prompt] >= 0}] \
+        [dict get $options -errorcode]
+} -cleanup {
+    $plan close
+    llama::model_free $model
+} -result {supported 0 1 1 1 1 {TCLLLAMA ADVANCED TOKENIZE UNSUPPORTED}}
+
+test chat-render-3.2 {strict JSON rejects ambiguity and loss before render} \
+    -constraints QWEN -setup {
+    set model [llama::model_load $::env(TCLLLAMA_TEST_CHAT_QWEN) -options $modelOptions]
+} -body {
+    set issues {}
+    foreach json {{{"a":1,"\u0061":2}} {{"n":9223372036854775808}} \
+        {{"n":-9223372036854775809}} {{"n":0.1234567890123456789}} \
+        {{"n":1e-999}} {{"s":"\ud800"}} {{"s":"\u0000"}} {{"x":0}x} {[]}} {
+        set tool [dict create name f description {} parametersJson $json]
+        catch {llama::chat_render $model [list $user] \
+            -options [dict create tools [list $tool]]} message options
+        lappend issues [lindex [dict get $options -errorcode] end]
+    }
+    set deep [format {{"s":%s0%s}} [string repeat "\[" 48] [string repeat "\]" 48]]
+    catch {llama::chat_render $model [list $user] \
+        -options [dict create responseSchemaJson $deep]} message options
+    lappend issues [lindex [dict get $options -errorcode] end]
+} -cleanup {
+    llama::model_free $model
+} -result {JSON JSON JSON JSON JSON JSON JSON JSON JSON LIMIT}
+
+test chat-render-3.3 {closed forms, invalid history and quotas leave no dependent plans} \
+    -constraints SPM -setup {
+    set model [llama::model_load $::env(TCLLLAMA_TEST_CHAT_SPM) -options $modelOptions]
+} -body {
+    set issues {}
+    set orphan [dict create role tool toolCallId missing content result]
+    set call [dict create id call_1 name lookup argumentsJson {{}}]
+    set pending [dict create role assistant content {} toolCalls [list $call]]
+    foreach input [list [list {role user content x content y}] [list $orphan] \
+        [list $pending] [list [dict create role user \
+            parts [list [dict create type image image fake]]]] \
+        [list [dict create role user content [format %c 0xd800]]] \
+        [list [dict create role user content "a\u0000b"]] [lrepeat 129 $user]] {
+        catch {llama::chat_render $model $input} message options
+        lappend issues [lindex [dict get $options -errorcode] end]
+    }
+    foreach opts [list {unknown true} {template missing} {thinking on} \
+        {tail continue} [dict create templateSource [string repeat a 65537]] \
+        [dict create tools [lrepeat 33 [dict create name f description {} parametersJson {{}}]]]] {
+        catch {llama::chat_render $model [list $user] -options $opts} message options
+        lappend issues [lindex [dict get $options -errorcode] end]
+    }
+    set big {{% for m in messages %}{% for i in range(20) %}{{ m.content }}{% endfor %}{% endfor %}}
+    catch {llama::chat_render $model [list [dict create role user \
+        content [string repeat x 65536]]] -options [dict create templateSource $big]} message options
+    lappend issues [lindex [dict get $options -errorcode] end]
+} -cleanup {
+    llama::model_free $model
+} -result [list INPUT INPUT INPUT UNSUPPORTED INPUT INPUT LIMIT \
+    INPUT TEMPLATE UNSUPPORTED INPUT LIMIT LIMIT LIMIT]
+
+test chat-render-3.4 {Qwen parallel tool history enforces order and unique IDs} \
+    -constraints QWEN -setup {
+    set model [llama::model_load $::env(TCLLLAMA_TEST_CHAT_QWEN) -options $modelOptions]
+} -body {
+    set tool [dict create name lookup description Offline parametersJson {{"type":"object"}}]
+    set first [dict create id a name lookup argumentsJson {{"x":1}}]
+    set second [dict create id b name lookup argumentsJson {{"x":2}}]
+    set calls [dict create role assistant content {} toolCalls [list $first $second]]
+    set a [dict create role tool toolCallId a content result-A]
+    set b [dict create role tool toolCallId b content result-B]
+    set opts [dict create tools [list $tool] parallelTools true]
+    set ordered [llama::chat_render $model [list $user $calls $a $b] -options $opts]
+    set plan [dict get $ordered plan]
+    set issues {}
+    dict set second id a
+    set duplicate [dict replace $calls toolCalls [list $first $second]]
+    foreach invalid [list [list $user $calls $b $a] [list $user $duplicate $a $b]] {
+        catch {llama::chat_render $model $invalid -options $opts} message options
+        lappend issues [dict get $options -errorcode]
+    }
+    set prompt [dict get $ordered prompt]
+    list [dict get $ordered capabilities parallelTools] \
+        [dict get $ordered restrictions parallelTools] \
+        [expr {[string first result-A $prompt] < [string first result-B $prompt]}] $issues
+} -cleanup {
+    $plan close
+    llama::model_free $model
+} -result {supported 1 1 {{TCLLLAMA ADVANCED RENDER INPUT} {TCLLLAMA ADVANCED RENDER INPUT}}}
+
+test chat-render-3.5 {response schema produces a restriction without executing generation} \
+    -constraints QWEN -setup {
+    set model [llama::model_load $::env(TCLLLAMA_TEST_CHAT_QWEN) -options $modelOptions]
+} -body {
+    set request [dict create responseSchemaJson {{"type":"string","const":"OK"}}]
+    set render [llama::chat_render $model [list $user] -options $request]
+    set plan [dict get $render plan]
+    dict set request tools [list [dict create name f description {} parametersJson {{}}]]
+    catch {llama::chat_render $model [list $user] -options $request} message options
+    list [expr {[string first OK [dict get $render restrictions grammar]] >= 0}] \
+        [dict get $render restrictions grammarLazy] [dict get $options -errorcode]
+} -cleanup {
+    $plan close
+    llama::model_free $model
+} -result {1 0 {TCLLLAMA ADVANCED RENDER INPUT}}
+
+test chat-render-4.1 {rename preserves ownership and diagnostics survive command deletion} \
+    -constraints SPM -setup {
+    set model [llama::model_load $::env(TCLLLAMA_TEST_CHAT_SPM) -options $modelOptions]
+} -body {
+    set render [llama::chat_render $model [list $user] -options [dict create templateSource $plain]]
+    set plan [dict get $render plan]
+    rename $model ::renamedModel
+    rename $plan ::renamedPlan
+    catch {llama::model_free ::renamedModel} message options
+    set code [dict get $options -errorcode]
+    catch {llama::chat_render ::renamedPlan [list $user]} message options
+    set wrong [dict get $options -errorcode]
+    set snapshot [::renamedPlan info]
+    set ids [dict get [::renamedPlan tokenize] tokenIds]
+    dict set snapshot prompt changed
+    rename ::renamedModel {}
+    set equal [expr {$ids eq [dict get [::renamedPlan tokenize] tokenIds]}]
+    ::renamedPlan close
+    list $code $wrong $equal [llength [info commands ::renamedPlan]] [::chatRenderTest::coversPrompt $render]
+} -result {{TCLLLAMA ADVANCED RENDER BUSY} {TCLLLAMA ADVANCED RENDER HANDLE} 1 0 1}
+
+test chat-render-4.2 {live plan quota is per interpreter and reusable after deletion} \
+    -constraints SPM -setup {
+    set model [llama::model_load $::env(TCLLLAMA_TEST_CHAT_SPM) -options $modelOptions]
+    set messages [list $user]
+    set plans {}
+} -body {
+    set options [dict create templateSource $plain]
+    for {set i 0} {$i < 32} {incr i} {
+        lappend plans [dict get [llama::chat_render $model $messages -options $options] plan]
+    }
+    catch {llama::chat_render $model $messages -options $options} message failure
+    rename [lindex $plans end] {}
+    set plans [lrange $plans 0 end-1]
+    lappend plans [dict get [llama::chat_render $model $messages -options $options] plan]
+    list [dict get $failure -errorcode] [llength $plans]
+} -cleanup {
+    foreach plan $plans {
+        $plan close
+    }
+    llama::model_free $model
+} -result {{TCLLLAMA ADVANCED RENDER LIMIT} 32}
+
+test chat-render-4.3 {foreign model names and child interpreter teardown} -constraints SPM -setup {
+    set model [llama::model_load $::env(TCLLLAMA_TEST_CHAT_SPM) -options $modelOptions]
+    set child [interp create]
+    $child eval [list lappend auto_path $packageDir]
+    $child eval {package require tclllama}
+} -body {
+    set messages [list $user]
+    catch {$child eval [list llama::chat_render $model $messages]} message options
+    set code [dict get $options -errorcode]
+    set childModel [$child eval [list llama::model_load $::env(TCLLLAMA_TEST_CHAT_SPM)]]
+    $child eval [list llama::chat_render $childModel $messages \
+        -options [dict create templateSource $plain]]
+    interp delete $child
+    list $code [llength [info commands $model]]
+} -cleanup {
+    llama::model_free $model
+} -result {{TCLLLAMA ADVANCED RENDER HANDLE} 1}
+
+set failed $::tcltest::numTests(Failed)
+::tcltest::cleanupTests
+exit [expr {$failed != 0}]
