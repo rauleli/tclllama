@@ -1,0 +1,324 @@
+#!/usr/bin/env tclsh
+# ========================================================================
+# vision_generate.test
+# Project: Tcl-Llama
+# Module: Disposable visual generation regressions
+# License: MIT (repository LICENSE).
+# Description: Check visual generation validation, callbacks and recovery.
+# Public API: Standalone Tcltest suite and exit status.
+# Dependencies: Tcl 8.6, Tcltest 2, sha256sum and the installed binding.
+# Files: Reads only the authorized local SmolVLM GGUF pair when configured.
+# Configuration: TCLLLAMA_TEST_VISION_PAIR points to the verified fixture.
+# Usage: tclsh tests/vision_generate.test packageDirectory ?Tcltest options?
+# Lifecycle: Releases each model, projector and plan after the suite.
+# Restrictions: CPU SmolVLM. Full native fault coverage requires TCLLLAMA_TESTING.
+# ========================================================================
+
+package require Tcl 8.6
+package require tcltest 2
+namespace import ::tcltest::test
+
+##########
+##########
+## Namespace: ::visionGenerateTest
+## Description: Drive native callbacks and record their copied diagnostics.
+## Public API: None.
+## Internal groups: Image fixtures, callback checkpoints and Tcl error checks.
+## State: checks, events and reentry record the current call.
+## Dependencies: Tcl and the tested package.
+## Lifecycle: State is reset by each test.
+## Restrictions: No callbacks access another interpreter.
+namespace eval ::visionGenerateTest {
+    variable checks 0
+    variable events {}
+    variable reentry {}
+}
+
+##########
+# ::visionGenerateTest::plan
+#
+# Description: Render the reference question about a synthetic red image.
+# Syntax: ::visionGenerateTest::plan model
+# Arguments: model - Owner of the visual plan.
+# Returns: Plan command retaining the bitmap after its image command closes.
+# Errors: Propagates media or renderer errors.
+# Side effects: Creates and closes an image command.
+proc ::visionGenerateTest::plan {model} {
+    set rgb [binary decode hex [string repeat ff0000 [expr {128 * 128}]]]
+    set image [llama::image_create rgb24 128 128 $rgb]
+    try {
+        set parts [list [dict create type image image $image] \
+            [dict create type text text {What is the main color in this image? Answer in one word.}]]
+        return [dict get [llama::chat_render $model [list [dict create role user parts $parts]]] plan]
+    } finally {
+        $image close
+    }
+}
+
+##########
+# ::visionGenerateTest::reason
+#
+# Description: Return the structured error category of a command.
+# Syntax: ::visionGenerateTest::reason command
+# Arguments: command - Tcl command words.
+# Returns: The final errorcode element or OK.
+# Errors: None expected from the test helper.
+# Side effects: Evaluates the given command in the caller.
+proc ::visionGenerateTest::reason {command} {
+    if {[catch {uplevel 1 $command} result options]} {
+        return [lindex [dict get $options -errorcode] end]
+    }
+    return OK
+}
+
+##########
+# ::visionGenerateTest::poll
+#
+# Description: Reject a selected callback ordinal or generation step.
+# Syntax: ::visionGenerateTest::poll ordinal until decoded
+# Arguments: ordinal - Cancel on that callback, zero to disable.
+#    until - Cancel after this many generated tokens, zero to disable.
+#    decoded - Current generated token count.
+# Returns: Boolean permitting continuation.
+# Errors: None expected.
+# Side effects: Counts invocations.
+proc ::visionGenerateTest::poll {ordinal until decoded} {
+    variable checks
+    incr checks
+    return [expr {($ordinal == 0 || $checks < $ordinal) && ($until == 0 || $decoded < $until)}]
+}
+
+##########
+# ::visionGenerateTest::event
+#
+# Description: Collect event names and provisional or terminal status.
+# Syntax: ::visionGenerateTest::event value
+# Arguments: value - Generation event dictionary.
+# Returns: Empty string.
+# Errors: Unexpected event without required fields.
+# Side effects: Appends to the suite event log.
+proc ::visionGenerateTest::event {value} {
+    variable events
+    lappend events [list [dict get $value event] [dict get $value status]]
+    return {}
+}
+
+##########
+# ::visionGenerateTest::renameThese
+#
+# Description: Rename the active commands, attempt reentry and cancel.
+# Syntax: ::visionGenerateTest::renameThese model plan projector decoded
+# Arguments: model, plan, projector - Live generation commands. decoded - Token count.
+# Returns: False to cancel.
+# Errors: Propagates command rename failures.
+# Side effects: Renames commands and records reentry diagnostics.
+proc ::visionGenerateTest::renameThese {model plan projector decoded} {
+    variable reentry
+    rename $model ::vgModel
+    rename $plan ::vgPlan
+    rename $projector ::vgProjector
+    set reentry [list [reason {llama::generate_plan ::vgPlan -projector ::vgProjector \
+        -options {max_tokens 1}}] [reason {::vgPlan prepare ::vgProjector}]]
+    return 0
+}
+
+##########
+# ::visionGenerateTest::deleteOne
+#
+# Description: Remove an active public command and permit continuation.
+# Syntax: ::visionGenerateTest::deleteOne handle ignored
+# Arguments: handle - Command to delete. ignored - Event or token counter.
+# Returns: True. The binding detects handle invalidation.
+# Errors: Tcl rename errors propagate.
+# Side effects: Deletes the supplied command.
+proc ::visionGenerateTest::deleteOne {handle ignored} {
+    rename $handle {}
+    return 1
+}
+
+##########
+# ::visionGenerateTest::failControl
+#
+# Description: Return a structured Tcl callback error.
+# Syntax: ::visionGenerateTest::failControl decoded
+# Arguments: decoded - Token counter, unused.
+# Returns: No normal result.
+# Errors: VISION TEST CALLBACK, with a custom error trace.
+# Side effects: None.
+proc ::visionGenerateTest::failControl {decoded} {
+    return -code error -errorcode {VISION TEST CALLBACK} -errorinfo {visual control origin} \
+        {visual callback rejected}
+}
+
+set packageDir [file normalize [lindex $argv 0]]
+::tcltest::configure {*}[lrange $argv 1 end]
+set argv {}
+set argc 0
+lappend auto_path $packageDir
+package require -exact tclllama 0.1.0
+
+set model {}
+set projector {}
+set plan {}
+if {[info exists ::env(TCLLLAMA_TEST_VISION_PAIR)] &&
+        [llength [info commands ::llama::image_create]]} {
+    set pair $::env(TCLLLAMA_TEST_VISION_PAIR)
+    set modelPath [file join $pair SmolVLM-256M-Instruct-Q8_0.gguf]
+    set projectorPath [file join $pair mmproj-SmolVLM-256M-Instruct-Q8_0.gguf]
+    foreach path [list $modelPath $projectorPath] expected {
+        2a31195d3769c0b0fd0a4906201666108834848db768af11de1d2cef7cd35e65
+        7e943f7c53f0382a6fc41b6ee0c2def63ba4fded9ab8ed039cc9e2ab905e0edd
+    } {
+        if {[lindex [exec sha256sum -- $path] 0] ne $expected} {
+            error "Unexpected SHA-256 for [file tail $path]"
+        }
+    }
+    set model [llama::model_load $modelPath]
+    set projector [llama::projector_open $model $projectorPath]
+    set plan [::visionGenerateTest::plan $model]
+}
+::tcltest::testConstraint visual [expr {$plan ne {}}]
+::tcltest::testConstraint faults [expr {$plan ne {} &&
+    [llength [info commands ::tclllama::test::fail_next]]}]
+set execution {n_ctx 2048 n_batch 128 n_ubatch 128 n_threads 2 max_tokens 12 sampling {temperature 0 seed 7}}
+
+test vision-generate-1.1 {visual and textual option contracts and requested context budget} \
+    -constraints visual -setup {
+    set textPlan [dict get [llama::chat_render $model {{role user content hello}}] plan]
+} -body {
+    list [::visionGenerateTest::reason [list llama::generate_plan $plan -options $execution]] \
+        [::visionGenerateTest::reason [list llama::generate_plan $textPlan -projector $projector]] \
+        [::visionGenerateTest::reason [list llama::generate_plan $plan -projector missing]] \
+        [::visionGenerateTest::reason [list llama::generate_plan $plan -projector $projector \
+            -options [dict replace $execution n_ctx 128]]] \
+        [::visionGenerateTest::reason [list llama::generate_plan $plan -projector $projector \
+            -options [dict replace $execution tokenization flatSpecial]]]
+} -cleanup {
+    $textPlan close
+} -result {MODALITY MODALITY HANDLE LIMIT MODALITY}
+
+test vision-generate-1.2 {reject another model's projector and a closed projector} \
+    -constraints visual -setup {
+    set otherModel [llama::model_load $modelPath]
+    set other [llama::projector_open $otherModel $projectorPath]
+} -body {
+    set mismatch [::visionGenerateTest::reason [list llama::generate_plan $plan \
+        -projector $other -options $execution]]
+    $other close
+    set closed [::visionGenerateTest::reason [list llama::generate_plan $plan \
+        -projector $other -options $execution]]
+    list $mismatch $closed
+} -cleanup {
+    if {[llength [info commands $other]]} {
+        $other close
+    }
+    llama::model_free $otherModel
+} -result {OWNER HANDLE}
+
+test vision-generate-2.1 {cancel initially or after text prefill with one terminal event} \
+    -constraints visual -body {
+    set all {}
+    foreach ordinal {1 4} {
+        set ::visionGenerateTest::checks 0
+        set ::visionGenerateTest::events {}
+        set result [llama::generate_plan $plan -projector $projector -options $execution \
+            -control [list ::visionGenerateTest::poll $ordinal 0] \
+            -events ::visionGenerateTest::event]
+        lappend all [list [dict get $result status] [dict get $result prefill rows] \
+            [dict get $result diagnostics imageSlots] $::visionGenerateTest::events]
+    }
+    set all
+} -result {{cancelled 0 {} {{done cancelled}}} {cancelled 5 {} {{done cancelled}}}}
+
+test vision-generate-2.2 {rename plan, model and projector and block reentry} \
+    -constraints visual -body {
+    set result [llama::generate_plan $plan -projector $projector -options $execution \
+        -control [list ::visionGenerateTest::renameThese $model $plan $projector]]
+    list [dict get $result status] $::visionGenerateTest::reentry \
+        [dict get [::vgPlan prepare ::vgProjector] imageRows]
+} -cleanup {
+    foreach {renamed original} [list ::vgModel $model ::vgPlan $plan ::vgProjector $projector] {
+        if {[llength [info commands $renamed]]} {
+            rename $renamed $original
+        }
+    }
+} -result {cancelled {BUSY BUSY} 128}
+
+test vision-generate-2.3 {delete plan or projector during control, preserve Tcl error options} \
+    -constraints visual -setup {
+    set second [llama::projector_open $model $projectorPath]
+    set spare [::visionGenerateTest::plan $model]
+} -body {
+    set deletedProjector [::visionGenerateTest::reason [list llama::generate_plan $plan \
+        -projector $second -options $execution -control [list ::visionGenerateTest::deleteOne $second]]]
+    set deletedPlan [::visionGenerateTest::reason [list llama::generate_plan $spare \
+        -projector $projector -options $execution -control [list ::visionGenerateTest::deleteOne $spare]]]
+    catch {llama::generate_plan $plan -projector $projector -options $execution \
+        -control ::visionGenerateTest::failControl} message options
+    list $deletedProjector $deletedPlan $message [dict get $options -errorcode] \
+        [string match {visual control origin*} [dict get $options -errorinfo]]
+} -cleanup {
+    foreach command [list $second $spare] {
+        if {[llength [info commands $command]]} {
+            $command close
+        }
+    }
+} -result {HANDLE HANDLE {visual callback rejected} {VISION TEST CALLBACK} 1}
+
+test vision-generate-2.4 {cancel then delete projector during terminal event} \
+    -constraints visual -setup {
+    set second [llama::projector_open $model $projectorPath]
+    set ::visionGenerateTest::checks 0
+} -body {
+    ::visionGenerateTest::reason [list llama::generate_plan $plan -projector $second \
+        -options $execution -control [list ::visionGenerateTest::poll 1 0] \
+        -events [list ::visionGenerateTest::deleteOne $second]]
+} -cleanup {
+    if {[llength [info commands $second]]} {
+        $second close
+    }
+} -result HANDLE
+
+test vision-generate-3.1 {faults before and after KV mutation and after encode permit successful reuse} \
+    -constraints faults -body {
+    set recovered {}
+    foreach point {vision_before_prefill vision_after_prefill vision_after_encode} {
+        ::tclllama::test::fail_next $point
+        lappend recovered [::visionGenerateTest::reason [list llama::generate_plan $plan \
+            -projector $projector -options $execution]]
+    }
+    set result [llama::generate_plan $plan -projector $projector -options $execution]
+    list $recovered [dict get $result status] [dict get $result reason] \
+        [string trim [dict get $result message content]] \
+        [dict get $result prefill positions] [dict get $result diagnostics imageSlots]
+} -result {{PREFILL PREFILL ENCODE} complete eog Red 156 {0 0}}
+
+test vision-generate-4.1 {cancel after native projection and before its embeddings enter KV} \
+    -constraints visual -body {
+    set ::visionGenerateTest::checks 0
+    set ::visionGenerateTest::events {}
+    set result [llama::generate_plan $plan -projector $projector -options $execution \
+        -control [list ::visionGenerateTest::poll 5 0] -events ::visionGenerateTest::event]
+    list [dict get $result status] [dict get $result prefill rows] \
+        [dict get $result diagnostics imageSlots] $::visionGenerateTest::events
+} -result {cancelled 5 {} {{done cancelled}}}
+
+test vision-generate-4.2 {cancel after a generated token with provisional visible output} \
+    -constraints visual -body {
+    set ::visionGenerateTest::checks 0
+    set ::visionGenerateTest::events {}
+    set result [llama::generate_plan $plan -projector $projector -options $execution \
+        -control [list ::visionGenerateTest::poll 0 1] -events ::visionGenerateTest::event]
+    list [dict get $result status] [dict get $result generated_tokens] \
+        [dict get $result prefill positions] [string trim [dict get $result message content]] \
+        $::visionGenerateTest::events
+} -result {cancelled 1 156 Red {{done cancelled}}}
+
+if {$plan ne {}} {
+    $plan close
+    $projector close
+    llama::model_free $model
+}
+set failures $::tcltest::numTests(Failed)
+::tcltest::cleanupTests
+exit [expr {$failures != 0}]

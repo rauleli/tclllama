@@ -35,6 +35,15 @@ AC_ARG_ENABLE([static-common],
     [STATIC_COMMON=no])
 AS_CASE([$STATIC_COMMON], [yes|no], [],
     [AC_MSG_ERROR([--enable-static-common accepts only yes or no])])
+AC_ARG_ENABLE([static-mtmd],
+    [AS_HELP_STRING([--enable-static-mtmd],
+        [link pinned MTMD into the --enable-static-common CPU profile])],
+    [STATIC_MTMD="$enableval"],
+    [STATIC_MTMD=no])
+AS_CASE([$STATIC_MTMD], [yes|no], [],
+    [AC_MSG_ERROR([--enable-static-mtmd accepts only yes or no])])
+AS_IF([test "$STATIC_MTMD" = yes && test "$STATIC_COMMON" != yes],
+    [AC_MSG_ERROR([--enable-static-mtmd requires --enable-static-common])])
 AS_IF([test "$STATIC_COMMON" = yes], [
     dnl Make and the conventional archive list use absolute paths without whitespace.
     llama_path=$(cd "$llama_path" && pwd -P) ||
@@ -43,7 +52,7 @@ AS_IF([test "$STATIC_COMMON" = yes], [
         AC_MSG_ERROR([cannot resolve the llama.cpp CMake build tree])
     AC_MSG_CHECKING([the pinned static PIC common build])
     "$SHELL" "$srcdir/scripts/static_common_manifest.sh" \
-        "$llama_path" "$llama_build_path" "$CXX" >conftest.static-common ||
+        "$llama_path" "$llama_build_path" "$CXX" "$STATIC_MTMD" >conftest.static-common ||
         AC_MSG_ERROR([invalid llama.cpp build for --enable-static-common; see BUILDING.md])
     AC_MSG_RESULT([verified])
 ])
@@ -80,6 +89,7 @@ AC_SUBST([LLAMA_DIR])
 AC_SUBST([LLAMA_ARCHIVES])
 AC_SUBST([llama_build_path])
 AC_SUBST([STATIC_COMMON])
+AC_SUBST([STATIC_MTMD])
 AC_SUBST([TCL_INCLUDE_SPEC])
 AC_SUBST([TCL_SHLIB_SUFFIX])
 AC_SUBST([TCL_LIB_SPEC])

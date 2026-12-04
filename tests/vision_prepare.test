@@ -1,0 +1,347 @@
+#!/usr/bin/env tclsh
+# ========================================================================
+# vision_prepare.test
+# Project: Tcl-Llama
+# Module: Multimodal render and preparation regression tests
+# License: MIT (repository LICENSE).
+# Description: Check exact SmolVLM render, visual slots, chunks and teardown.
+# Public API: Standalone Tcltest suite and exit status.
+# Dependencies: Tcl 8.6, Tcltest 2, the installed binding and sha256sum.
+# Files: Reads only the verified local SmolVLM pair when configured.
+# Configuration: TCLLLAMA_TEST_VISION_PROFILE expects conventional, static
+#    or mtmd. TCLLLAMA_TEST_VISION_PAIR points to the authorized GGUF pair.
+# Usage: tclsh tests/vision_prepare.test packageDirectory ?Tcltest options?
+# Lifecycle: Release model, projector and media commands after the suite.
+# Restrictions: Test preprocessing only. No visual inference is executed.
+# ========================================================================
+
+package require Tcl 8.6
+package require tcltest 2
+namespace import ::tcltest::test
+
+##########
+##########
+## Namespace: ::visionPrepareTest
+## Description: Construct typed input and inspect copied results.
+## Public API: None.
+## Internal groups: Image fixtures, message construction, and error capture.
+## State: None.
+## Dependencies: Tcl and the tested binding.
+## Lifecycle: Loaded with the suite.
+## Restrictions: Use synthetic RGB24 bitmaps.
+namespace eval ::visionPrepareTest {}
+
+##########
+# ::visionPrepareTest::image
+#
+# Description: Make a test RGB24 image with a constant synthetic color.
+# Syntax: ::visionPrepareTest::image ?side?
+# Arguments: side - Square dimension in pixels, default 128.
+# Returns: A live image command owned by the caller.
+# Errors: Propagates image validation or quota errors.
+# Side effects: Allocates an image handle in the caller's interpreter.
+proc ::visionPrepareTest::image {{side 128}} {
+    set pixels [binary format x[expr {3 * $side * $side}]]
+    return [llama::image_create rgb24 $side $side $pixels]
+}
+
+##########
+# ::visionPrepareTest::imagePart
+#
+# Description: Construct an image appearance in a message.
+# Syntax: ::visionPrepareTest::imagePart handle
+# Arguments: handle - Image command name.
+# Returns: The image part dictionary.
+# Errors: None expected.
+# Side effects: None.
+proc ::visionPrepareTest::imagePart {handle} {
+    return [dict create type image image $handle]
+}
+
+##########
+# ::visionPrepareTest::messages
+#
+# Description: Wrap ordered parts in a single user message.
+# Syntax: ::visionPrepareTest::messages args
+# Arguments: args - Ordered part dictionaries.
+# Returns: A one-message list for chat_render.
+# Errors: None expected.
+# Side effects: None.
+proc ::visionPrepareTest::messages {args} {
+    return [list [dict create role user parts $args]]
+}
+
+##########
+# ::visionPrepareTest::reason
+#
+# Description: Extract a failure category from an attempted command.
+# Syntax: ::visionPrepareTest::reason command
+# Arguments: command - Tcl command list evaluated in the caller.
+# Returns: The final errorcode element, or OK.
+# Errors: Any unexpected plan publication is closed.
+# Side effects: Executes the supplied command.
+proc ::visionPrepareTest::reason {command} {
+    if {[catch {uplevel 1 $command} result options]} {
+        return [lindex [dict get $options -errorcode] end]
+    }
+    if {[dict exists $result plan]} {
+        [dict get $result plan] close
+    }
+    return OK
+}
+
+##########
+# ::visionPrepareTest::whileBusy
+#
+# Description: Attempt visual preparation before cancelling textual generation.
+# Syntax: ::visionPrepareTest::whileBusy plan projector decoded
+# Arguments: plan, projector - Live commands using the current model.
+#    decoded - Number of generated tokens, unused at the first checkpoint.
+# Returns: False to cancel before prefill.
+# Errors: Reports preparation status through the test variable.
+# Side effects: Records the rejection category.
+proc ::visionPrepareTest::whileBusy {plan projector decoded} {
+    set ::visionPrepareTest::busyResult [reason [list $plan prepare $projector]]
+    return 0
+}
+
+set packageDir [file normalize [lindex $argv 0]]
+::tcltest::configure {*}[lrange $argv 1 end]
+set argv {}
+set argc 0
+lappend auto_path $packageDir
+package require -exact tclllama 0.1.0
+
+set native [expr {[llength [info commands ::llama::image_create]] == 1}]
+set advanced [expr {[llength [info commands ::llama::chat_render]] == 1}]
+set pair {}
+set model {}
+set projector {}
+if {[info exists ::env(TCLLLAMA_TEST_VISION_PAIR)]} {
+    set pair $::env(TCLLLAMA_TEST_VISION_PAIR)
+    set modelPath [file join $pair SmolVLM-256M-Instruct-Q8_0.gguf]
+    set projectorPath [file join $pair mmproj-SmolVLM-256M-Instruct-Q8_0.gguf]
+    foreach path [list $modelPath $projectorPath] expected {
+        2a31195d3769c0b0fd0a4906201666108834848db768af11de1d2cef7cd35e65
+        7e943f7c53f0382a6fc41b6ee0c2def63ba4fded9ab8ed039cc9e2ab905e0edd
+    } {
+        if {[lindex [exec sha256sum -- $path] 0] ne $expected} {
+            error "Unexpected SHA-256 for [file tail $path]"
+        }
+    }
+    if {$advanced} {
+        set model [llama::model_load $modelPath]
+        if {$native} {
+            set projector [llama::projector_open $model $projectorPath]
+        }
+    }
+}
+::tcltest::testConstraint vision [expr {$projector ne {}}]
+::tcltest::testConstraint textOnly [expr {$model ne {} && !$native}]
+set question {What is the main color in this image? Answer in one word.}
+
+test vision-prepare-1.1 {command exposure matches TEA profile} -body {
+    if {![info exists ::env(TCLLLAMA_TEST_VISION_PROFILE)]} {
+        set expected [expr {$native ? "mtmd" : $advanced ? "static" : "conventional"}]
+    } else {
+        set expected $::env(TCLLLAMA_TEST_VISION_PROFILE)
+    }
+    list [expr {$native == ($expected eq "mtmd")}] \
+        [expr {$advanced == ($expected ne "conventional")}]
+} -result {1 1}
+
+test vision-prepare-1.2 {advanced textual profile declines image parts} -constraints textOnly -body {
+    set messages [::visionPrepareTest::messages [::visionPrepareTest::imagePart missing]]
+    ::visionPrepareTest::reason [list llama::chat_render $model $messages]
+} -result UNSUPPORTED
+
+test vision-prepare-2.1 {original GGUF template and known one-image preparation} -constraints vision -setup {
+    set image [::visionPrepareTest::image]
+    set messages [::visionPrepareTest::messages [::visionPrepareTest::imagePart $image] \
+        [dict create type text text $question]]
+    set render [llama::chat_render $model $messages]
+    set plan [dict get $render plan]
+} -body {
+    set prepared [$plan prepare $projector]
+    set slices [lmap part [dict get $render parts] {
+        list [dict get $part origin] [dict get $part text]
+    }]
+    set images [lmap chunk [dict get $prepared chunks] {
+        if {[dict get $chunk type] eq "text"} {continue}
+        list [dict get $chunk slot] [dict get $chunk rows] [dict get $chunk positionStart]
+    }]
+    list [dict get $render modality] [dict get $render provenance] \
+        [dict get $render prompt] $slices $images \
+        [dict get $prepared rows] [dict get $prepared positions] \
+        [dict get $prepared textTokens] [dict get $prepared imageRows] \
+        [dict get $prepared addSpecial]
+} -cleanup {
+    $plan close
+    $image close
+} -result [list image verified "<|im_start|>User:<image>$question<end_of_utterance>\nAssistant:" \
+    [list [list template {<|im_start|>User:}] [list image <image>] \
+        [list input $question] [list template "<end_of_utterance>\nAssistant:"]] \
+    {{0 64 5} {0 64 72}} 156 156 28 128 1]
+
+test vision-prepare-2.2 {four ordered appearances retain slots even for reused bitmaps and literal markers} -constraints vision -setup {
+    set first [::visionPrepareTest::image]
+    set second [::visionPrepareTest::image 1024]
+    set literal {X<image><__media__><|im_start|>Y}
+    set inputs [::visionPrepareTest::messages [dict create type text text $literal] \
+        [::visionPrepareTest::imagePart $second] [::visionPrepareTest::imagePart $first] \
+        [dict create type text text Z] [::visionPrepareTest::imagePart $second] \
+        [::visionPrepareTest::imagePart $first]]
+    set render [llama::chat_render $model $inputs -options {tail none}]
+    set plan [dict get $render plan]
+} -body {
+    set slots [lmap part [dict get $render parts] {
+        if {[dict get $part origin] ne "image"} {continue}
+        dict get $part slot
+    }]
+    set chunks [dict get [$plan prepare $projector] chunks]
+    set owners [lmap chunk $chunks {
+        if {[dict get $chunk type] eq "text"} {continue}
+        dict get $chunk slot
+    }]
+    list [string equal [dict get $render prompt] \
+        "<|im_start|>User: ${literal}<image><image>Z<image><image><end_of_utterance>\n"] $slots $owners
+} -cleanup {
+    $plan close
+    $second close
+    $first close
+} -result {1 {0 1 2 3} {0 0 0 0 0 1 1 2 2 2 2 2 3 3}}
+
+test vision-prepare-2.3 {reject invalid shapes, roles, closed images and unsupported sources} -constraints vision -setup {
+    set image [::visionPrepareTest::image]
+    set closed [::visionPrepareTest::image]
+    $closed close
+} -body {
+    set report {}
+    set visual [::visionPrepareTest::imagePart $image]
+    foreach tests [list \
+            [::visionPrepareTest::messages {type audio image foo}] \
+            [::visionPrepareTest::messages {type image}] \
+            [::visionPrepareTest::messages {type text text a image b}] \
+            [::visionPrepareTest::messages [dict merge $visual {text z}]] \
+            [::visionPrepareTest::messages [::visionPrepareTest::imagePart $closed]] \
+            [list [dict create role assistant parts [list $visual]]] \
+            [::visionPrepareTest::messages {*}[lrepeat 5 $visual]]] {
+        lappend report [::visionPrepareTest::reason [list llama::chat_render $model $tests]]
+    }
+    set visualMessage [::visionPrepareTest::messages $visual]
+    lappend report [::visionPrepareTest::reason [list llama::chat_render $model $visualMessage \
+        -options [dict create templateSource [llama::model_template $model]]]]
+    set report
+} -cleanup {
+    $image close
+} -result {INPUT INPUT INPUT INPUT HANDLE UNSUPPORTED LIMIT UNSUPPORTED}
+
+test vision-prepare-3.1 {reject textual plans, fake projectors and a second owner of the same model} -constraints vision -setup {
+    set image [::visionPrepareTest::image]
+    set plan [dict get [llama::chat_render $model \
+        [::visionPrepareTest::messages [::visionPrepareTest::imagePart $image]]] plan]
+    set text [dict get [llama::chat_render $model {{role user content hi}}] plan]
+    set otherModel [llama::model_load $modelPath]
+    set other [llama::projector_open $otherModel $projectorPath]
+} -body {
+    list [::visionPrepareTest::reason [list $text prepare $projector]] \
+        [::visionPrepareTest::reason [list $plan prepare missing]] \
+        [::visionPrepareTest::reason [list $plan prepare $other]] \
+        [::visionPrepareTest::reason [list $plan tokenize]] \
+        [::visionPrepareTest::reason [list llama::generate_plan $plan]] \
+        [dict get [$plan prepare $projector] imageRows]
+} -cleanup {
+    $other close
+    llama::model_free $otherModel
+    $text close
+    $plan close
+    $image close
+} -result {MODALITY HANDLE OWNER MODALITY MODALITY 128}
+
+test vision-prepare-3.2 {reject predicted tile excess and native row excess; reuse the projector} -constraints vision -setup {
+    set image [::visionPrepareTest::image]
+    set big [::visionPrepareTest::image 1024]
+    set img [::visionPrepareTest::imagePart $image]
+    set large [::visionPrepareTest::imagePart $big]
+    set good [dict get [llama::chat_render $model [::visionPrepareTest::messages $img]] plan]
+    set badTiles [dict get [llama::chat_render $model \
+        [::visionPrepareTest::messages {*}[lrepeat 4 $large]]] plan]
+    set badRows [dict get [llama::chat_render $model [::visionPrepareTest::messages $img \
+        [dict create type text text [string repeat { hello} 3000]]]] plan]
+} -body {
+    list [::visionPrepareTest::reason [list $badTiles prepare $projector]] \
+        [::visionPrepareTest::reason [list $badRows prepare $projector]] \
+        [dict get [$good prepare $projector] imageRows] \
+        [::visionPrepareTest::reason [list $badRows prepare $projector]] \
+        [dict get [$good prepare $projector] imageRows]
+} -cleanup {
+    $badRows close
+    $badTiles close
+    $good close
+    $big close
+    $image close
+} -result {LIMIT LIMIT 128 LIMIT 128}
+
+test vision-prepare-4.1 {renamed plan/projector survive public image and model deletion in the owner} -constraints vision -setup {
+    set child [interp create]
+    interp eval $child [list lappend auto_path $packageDir]
+    interp eval $child {package require -exact tclllama 0.1.0}
+    set localModel [interp eval $child [list llama::model_load $modelPath]]
+    set localProjector [interp eval $child [list llama::projector_open $localModel $projectorPath]]
+    set localImage [interp eval $child {llama::image_create rgb24 128 128 [binary format x49152]}]
+    set localRender [interp eval $child [list llama::chat_render $localModel \
+        [::visionPrepareTest::messages [::visionPrepareTest::imagePart $localImage]]]]
+    set localPlan [dict get $localRender plan]
+} -body {
+    set foreign [interp eval $child [list catch [list $localPlan prepare $projector]]]
+    interp eval $child [list $localImage close]
+    interp eval $child [list rename $localModel {}]
+    interp eval $child [list rename $localPlan ::renamedPlan]
+    interp eval $child [list rename $localProjector ::renamedProjector]
+    set copied [interp eval $child {::renamedPlan prepare ::renamedProjector}]
+    interp eval $child {rename ::renamedProjector {}}
+    set again [interp eval $child {catch {::renamedPlan prepare ::renamedProjector}}]
+    interp delete $child
+    list $foreign [dict get $copied imageRows] $again [interp exists $child]
+} -cleanup {
+    if {[interp exists $child]} {
+        interp delete $child
+    }
+} -result {1 128 1 0}
+
+test vision-prepare-4.2 {prepare preserves a live decoder state and rejects a busy owner} -constraints vision -setup {
+    set image [::visionPrepareTest::image]
+    set vision [dict get [llama::chat_render $model \
+        [::visionPrepareTest::messages [::visionPrepareTest::imagePart $image]]] plan]
+    set text [dict get [llama::chat_render $model {{role user content hi}}] plan]
+    set context {}
+    set context [llama::context_create $model 512 -options {n_threads 2 n_batch 32}]
+} -body {
+    set before [llama::state_get $context]
+    set ready [$vision prepare $projector]
+    set after [llama::state_get $context]
+    set cancelled [llama::generate_plan $text \
+        -options {tokenization flatSpecial n_ctx 256 max_tokens 1} \
+        -control [list ::visionPrepareTest::whileBusy $vision $projector]]
+    set again [$vision prepare $projector]
+    list [expr {[string length $before] > 0 && $before eq $after}] \
+        [dict get $cancelled status] $::visionPrepareTest::busyResult \
+        [expr {$ready eq $again}]
+} -cleanup {
+    if {$context ne {}} {
+        llama::context_free $context
+    }
+    $text close
+    $vision close
+    $image close
+} -result {1 cancelled BUSY 1}
+
+if {$projector ne {}} {
+    $projector close
+}
+if {$model ne {}} {
+    llama::model_free $model
+}
+set failures $::tcltest::numTests(Failed)
+::tcltest::cleanupTests
+exit [expr {$failures != 0}]

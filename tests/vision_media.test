@@ -1,0 +1,364 @@
+#!/usr/bin/env tclsh
+# ========================================================================
+# vision_media.test
+# Project: Tcl-Llama
+# Module: Native vision media regression tests
+# License: MIT (repository LICENSE).
+# Description: Exercise CPU media handles, budgets, identity and teardown.
+# Public API: Standalone Tcltest suite and exit status.
+# Dependencies: Tcl 8.6, Tcltest 2 and the installed binding.
+#    Thread is optional for the cross-thread regression.
+# Files: Reads the selected package and optionally the authorized SmolVLM pair.
+# Configuration: TCLLLAMA_TEST_VISION_PROFILE selects conventional, static or
+#    mtmd. TCLLLAMA_TEST_VISION_PAIR names the directory containing the pair.
+# Usage: tclsh tests/vision_media.test packageDirectory
+# Lifecycle: Uses isolated interpreters and releases handles after each test.
+# Restrictions: Run in a dedicated process. Real weights are opened only
+#    after checking SHA-256 with the local sha256sum utility.
+# ========================================================================
+
+package require Tcl 8.6
+package require tcltest 2
+namespace import ::tcltest::test
+
+##########
+##########
+## Namespace: ::visionTest
+## Description: Construct small image fixtures and inspect vision outcomes.
+## Public API: None.
+## Internal groups: Binary fixtures and error assertions.
+## State: None.
+## Dependencies: Tcl core binary and zlib commands.
+## Lifecycle: Helpers are loaded with the test suite.
+## Restrictions: Synthetic images only.
+namespace eval ::visionTest {}
+
+##########
+# ::visionTest::chunk
+#
+# Description: Frame a PNG chunk including its calculated CRC.
+# Syntax: ::visionTest::chunk type data
+# Arguments: type - Four ASCII bytes. data - Binary payload.
+# Returns: The chunk's binary representation.
+# Errors: Tcl binary and zlib errors propagate.
+# Side effects: None.
+proc ::visionTest::chunk {type data} {
+    set body [binary format a4a* $type $data]
+    return [binary format Ia*I [string length $data] $body [zlib crc32 $body]]
+}
+
+##########
+# ::visionTest::png
+#
+# Description: Construct a PNG with a specified RGB8 header and IDAT payload.
+# Syntax: ::visionTest::png width height compressed
+# Arguments: width, height - PNG dimensions. compressed - IDAT bytes.
+# Returns: PNG ByteArray.
+# Errors: Tcl binary and zlib errors propagate.
+# Side effects: None.
+proc ::visionTest::png {width height compressed} {
+    set signature [binary decode hex 89504e470d0a1a0a]
+    set header [binary format IIccccc $width $height 8 2 0 0 0]
+    return [binary format a*a*a*a* $signature [chunk IHDR $header] \
+        [chunk IDAT $compressed] [chunk IEND {}]]
+}
+
+##########
+# ::visionTest::reason
+#
+# Description: Capture the structured result of a command expected to fail.
+# Syntax: ::visionTest::reason command
+# Arguments: command - Single Tcl command list evaluated in the caller.
+# Returns: Error code or OK. Unexpectedly published media is closed.
+# Errors: Cleanup errors propagate.
+# Side effects: Evaluates the command and closes any media it creates.
+proc ::visionTest::reason {command} {
+    if {[catch {uplevel 1 $command} result options]} {
+        return [dict get $options -errorcode]
+    }
+    $result close
+    return OK
+}
+
+##########
+# ::visionTest::tryBusy
+#
+# Description: Attempt projector opening while the text operation owns the model.
+# Syntax: ::visionTest::tryBusy model path decoded
+# Arguments: model - Live model handle. path - Authorized projector. decoded - Token count.
+# Returns: False to cancel before prefill.
+# Errors: Any unexpected projector publication is closed by reason.
+# Side effects: Stores the projector diagnostic in the caller's suite namespace.
+proc ::visionTest::tryBusy {model path decoded} {
+    set ::visionTest::busyResult [reason [list llama::projector_open $model $path]]
+    return 0
+}
+
+set packageDir [file normalize [lindex $argv 0]]
+::tcltest::configure {*}[lrange $argv 1 end]
+set argv {}
+set argc 0
+lappend auto_path $packageDir
+package require -exact tclllama 0.1.0
+set available [expr {[llength [info commands ::llama::image_create]] == 1}]
+::tcltest::testConstraint mtmd $available
+set threadAvailable [expr {$available && ![catch {package require Thread}]}]
+::tcltest::testConstraint thread $threadAvailable
+set realPair 0
+if {$available && [info exists ::env(TCLLLAMA_TEST_VISION_PAIR)]} {
+    set modelFile [file join $::env(TCLLLAMA_TEST_VISION_PAIR) SmolVLM-256M-Instruct-Q8_0.gguf]
+    set projectorFile [file join $::env(TCLLLAMA_TEST_VISION_PAIR) mmproj-SmolVLM-256M-Instruct-Q8_0.gguf]
+    foreach path [list $modelFile $projectorFile] expected {
+        2a31195d3769c0b0fd0a4906201666108834848db768af11de1d2cef7cd35e65
+        7e943f7c53f0382a6fc41b6ee0c2def63ba4fded9ab8ed039cc9e2ab905e0edd
+    } {
+        if {[lindex [exec sha256sum -- $path] 0] ne $expected} {
+            error "Unexpected SHA-256 for [file tail $path]"
+        }
+    }
+    set realPair 1
+}
+::tcltest::testConstraint realPair $realPair
+set rgb [binary decode hex ffff000000ff]
+set png [::visionTest::png 2 1 [zlib compress [binary decode hex 00ffff000000ff]]]
+set jpeg [binary decode base64 {
+    /9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAIBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAAAP/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AP//Z
+}]
+
+test vision-media-1.1 {both commands follow the selected TEA profile} -body {
+    set expected $available
+    if {[info exists ::env(TCLLLAMA_TEST_VISION_PROFILE)]} {
+        set expected [expr {$::env(TCLLLAMA_TEST_VISION_PROFILE) eq "mtmd"}]
+    }
+    expr {$expected == $available &&
+        [llength [info commands ::llama::projector_open]] == $expected}
+} -result 1
+
+test vision-media-2.1 {RGB24 input and the returned bytes are independent copies} -constraints mtmd -setup {
+    set source [binary format a* $rgb]
+    set image [llama::image_create rgb24 2 1 $source]
+} -body {
+    append source z
+    set copy [$image rgb]
+    append copy z
+    list [$image info] [binary encode hex [$image rgb]]
+} -cleanup {
+    $image close
+} -result {{width 2 height 1 format rgb24 byteCount 6} ffff000000ff}
+
+test vision-media-2.2 {valid PNG and JPEG decode to RGB24} -constraints mtmd -setup {
+    set first [llama::image_create encoded $png]
+    set second [llama::image_create encoded $jpeg]
+} -body {
+    list [binary encode hex [$first rgb]] [binary encode hex [$second rgb]] \
+        [dict get [$second info] format]
+} -cleanup {
+    $first close
+    $second close
+} -result {ffff000000ff 808080808080 rgb24}
+
+test vision-media-2.3 {type, framing, length, dimensions and encoded budget} -constraints mtmd -body {
+    set result {}
+    foreach command [list \
+            [list llama::image_create rgb24 2 1 abcdef] \
+            [list llama::image_create rgb24 2 2 $rgb] \
+            [list llama::image_create rgb24 0 1 $rgb] \
+            [list llama::image_create rgb24 2049 1 $rgb] \
+            [list llama::image_create rgb24 2048 513 $rgb] \
+            [list llama::image_create rgb24 18446744073709551617 1 $rgb] \
+            [list llama::image_create encoded [binary decode hex 474946383961]] \
+            [list llama::image_create encoded [binary format a20 $png]] \
+            [list llama::image_create encoded [binary format a120 $jpeg]] \
+            [list llama::image_create encoded [::visionTest::png 2049 1 [binary format H* 00]]] \
+            [list llama::image_create encoded [binary format x4194305]]] {
+        lappend result [lindex [::visionTest::reason $command] end]
+    }
+    set result
+} -result {INPUT INPUT LIMIT LIMIT LIMIT INPUT FORMAT FORMAT FORMAT LIMIT LIMIT}
+
+test vision-media-2.4 {decoder budget and retained quota recover after failed decoding} -constraints mtmd -setup {
+    set images {}
+    set full [binary format x3145728]
+    set broken [::visionTest::png 1024 1024 [binary decode hex 000102]]
+    set inflated [::visionTest::png 1024 1024 [zlib compress [string repeat \x00 25165824]]]
+} -body {
+    set errors {}
+    for {set i 0} {$i < 12} {incr i} {
+        lappend errors [lindex [::visionTest::reason [list llama::image_create encoded $broken]] end]
+    }
+    set temporary [lindex [::visionTest::reason [list llama::image_create encoded $inflated]] end]
+    for {set i 0} {$i < 10} {incr i} {
+        lappend images [llama::image_create rgb24 1024 1024 $full]
+    }
+    set retained [lindex [::visionTest::reason [list llama::image_create rgb24 1024 1024 $full]] end]
+    rename [lindex $images 0] {}
+    set images [lrange $images 1 end]
+    lappend images [llama::image_create rgb24 1024 1024 $full]
+    list [lsort -unique $errors] $temporary $retained [llength $images]
+} -cleanup {
+    foreach image $images {
+        $image close
+    }
+    unset full broken inflated
+} -result {FORMAT LIMIT LIMIT 10}
+
+test vision-media-2.5 {rename preserves token identity; close removes only that command} -constraints mtmd -setup {
+    set image [llama::image_create rgb24 2 1 $rgb]
+} -body {
+    rename $image ::renamedImage
+    set width [dict get [::renamedImage info] width]
+    set closed [::renamedImage close]
+    list $width $closed [info commands $image] [info commands ::renamedImage]
+} -cleanup {
+    if {[llength [info commands ::renamedImage]]} {
+        rename ::renamedImage {}
+    }
+} -result {2 {} {} {}}
+
+test vision-media-3.1 {interpreter-local handles and teardown with live images} -constraints mtmd -setup {
+    set child [interp create]
+    interp eval $child [list lappend auto_path $packageDir]
+    interp eval $child {package require -exact tclllama 0.1.0}
+    set parentImage [llama::image_create rgb24 2 1 $rgb]
+    set childImage [interp eval $child [list llama::image_create rgb24 2 1 $rgb]]
+} -body {
+    list [catch {interp eval $child [list $parentImage info]}] \
+        [catch {$childImage info}] [dict get [interp eval $child [list $childImage info]] width]
+} -cleanup {
+    interp delete $child
+    $parentImage close
+} -result {1 1 2}
+
+test vision-media-3.2 {separate Tcl thread cannot resolve a foreign handle} -constraints thread -setup {
+    set worker [thread::create -joinable]
+    thread::send $worker [list lappend auto_path $packageDir]
+    thread::send $worker {package require -exact tclllama 0.1.0}
+    set parentImage [llama::image_create rgb24 2 1 $rgb]
+} -body {
+    set remote [thread::send $worker {
+        llama::image_create rgb24 2 1 [binary decode hex ffff000000ff]
+    }]
+    list [thread::send $worker [list catch [list $parentImage info]]] \
+        [catch {$remote info}] [dict get [thread::send $worker [list $remote info]] width]
+} -cleanup {
+    thread::release $worker
+    thread::join $worker
+    $parentImage close
+} -result {1 1 2}
+
+test vision-media-4.1 {projector rejects invalid options and foreign model commands} -constraints mtmd -body {
+    set result {}
+    foreach option {{threads 0} {threads 9} {gpu true} {threads banana}} {
+        lappend result [lindex [::visionTest::reason \
+            [list llama::projector_open fake [info script] -options $option]] end]
+    }
+    lappend result [lindex [::visionTest::reason \
+        [list llama::projector_open fake [info script]]] end]
+    lappend result [lindex [::visionTest::reason \
+        [list llama::projector_open fake "bad\x00path"]] end]
+    set result
+} -result {INPUT INPUT INPUT INPUT HANDLE PATH}
+
+test vision-media-4.2 {open SmolVLM, release failed reservations, enforce slots and retain model} -constraints realPair -setup {
+    set model [llama::model_load $modelFile]
+    set owners {}
+} -body {
+    set errors {}
+    foreach path [list $modelFile [file join [file dirname $modelFile] absent.gguf] [info script]] {
+        lappend errors [lindex [::visionTest::reason \
+            [list llama::projector_open $model $path]] end]
+    }
+    set first [llama::projector_open $model $projectorFile]
+    lappend owners $first
+    set second [llama::projector_open $model $projectorFile -options {threads 1}]
+    lappend owners $second
+    set limited [lindex [::visionTest::reason [list llama::projector_open $model $projectorFile]] end]
+    rename $second {}
+    set owners [lrange $owners 0 0]
+    lappend owners [llama::projector_open $model $projectorFile -options {}]
+    rename $first ::renamedProjector
+    lset owners 0 ::renamedProjector
+    catch {llama::model_free $model} diagnostic options
+    set blocked [dict get $options -errorcode]
+    rename $model {}
+    set model {}
+    set info [::renamedProjector info]
+    list $errors $limited $blocked [dict get $info backend] [dict get $info threads] \
+        [dict get $info vision] [dict get $info opened] [dict get $info structuralCompatible] \
+        [dict get $info embeddingWidth] [dict get $info projectorType] [dict get $info pairing]
+} -cleanup {
+    foreach owner $owners {
+        $owner close
+    }
+    if {$model ne {}} {
+        llama::model_free $model
+    }
+} -result {{PROJECTOR PATH PROJECTOR} LIMIT {TCLLLAMA VISION BUSY} cpu 2 1 1 1 576 idefics3 unverified}
+
+test vision-media-4.3 {destroy an interpreter while it owns the real model and projector} -constraints realPair -setup {
+    set child [interp create]
+    interp eval $child [list lappend auto_path $packageDir]
+    interp eval $child {package require -exact tclllama 0.1.0}
+    set model [interp eval $child [list llama::model_load $modelFile]]
+    set projector [interp eval $child [list llama::projector_open $model $projectorFile]]
+} -body {
+    set restricted [::visionTest::reason [list llama::projector_open $model $projectorFile]]
+    set info [interp eval $child [list $projector info]]
+    interp delete $child
+    list $restricted [dict get $info vision] [interp exists $child]
+} -cleanup {
+    if {[interp exists $child]} {
+        interp delete $child
+    }
+} -result {{TCLLLAMA VISION HANDLE} 1 0}
+
+test vision-media-4.4 {truncated GGUF tensor data releases the slot; explicit close releases the model} -constraints realPair -setup {
+    set model [llama::model_load $modelFile]
+    set projector {}
+    set source [open $projectorFile rb]
+    set dest [file tempfile truncated]
+    fconfigure $dest -translation binary
+    try {
+        puts -nonewline $dest [read $source 262144]
+    } finally {
+        close $source
+        close $dest
+    }
+} -body {
+    set code [catch {llama::projector_open $model $truncated} message options]
+    set projector [llama::projector_open $model $projectorFile]
+    set closed [$projector close]
+    set projector {}
+    llama::model_free $model
+    set model {}
+    list $code [dict get $options -errorcode] $message $closed
+} -cleanup {
+    file delete -- $truncated
+    if {$projector ne {}} {
+        $projector close
+    }
+    if {$model ne {}} {
+        llama::model_free $model
+    }
+} -result {1 {TCLLLAMA VISION PROJECTOR} {Projector GGUF tensor data is incomplete} {}}
+
+test vision-media-4.5 {projector opening honors model exclusivity and recovers after release} -constraints realPair -setup {
+    set model [llama::model_load $modelFile]
+    set plan [dict get [llama::chat_render $model {{role user content hello}}] plan]
+    set projector {}
+} -body {
+    set result [llama::generate_plan $plan -options {tokenization flatSpecial n_ctx 256 max_tokens 1} \
+        -control [list ::visionTest::tryBusy $model $projectorFile]]
+    set projector [llama::projector_open $model $projectorFile]
+    list [dict get $result status] $::visionTest::busyResult [dict get [$projector info] opened]
+} -cleanup {
+    if {$projector ne {}} {
+        $projector close
+    }
+    $plan close
+    llama::model_free $model
+} -result {cancelled {TCLLLAMA VISION BUSY} 1}
+
+set failures $::tcltest::numTests(Failed)
+::tcltest::cleanupTests
+exit [expr {$failures != 0}]

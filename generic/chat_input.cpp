@@ -13,6 +13,10 @@
  */
 #include "chat_input.h"
 
+#ifdef TCLLLAMA_STATIC_MTMD
+#include "vision_media.h"
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -444,12 +448,19 @@ static std::string identifier(Tcl_Obj *value) {
 }
 
 /**
- * @brief Read a message's text or its ordered typed text parts.
+ * @brief Read a message's text or its ordered typed parts.
+ * @param[in,out] interp Interpreter used for image identity.
  * @param[in] fields Validated message dictionary.
+ * @param[in,out] request Request retaining images in occurrence order.
  * @param[out] message Native message receiving exactly one content representation.
- * @throws Error Missing or conflicting content, unknown part fields, or image parts.
+ * @throws Error Invalid fields, unsupported image role/profile, or invalid image.
  */
-static void read_content(const Fields &fields, common_chat_msg &message) {
+static void read_content(Tcl_Interp *interp, const Fields &fields, Request &request,
+    common_chat_msg &message) {
+#ifndef TCLLLAMA_STATIC_MTMD
+    (void)interp;
+    (void)request;
+#endif
     const auto content = fields.find("content");
     const auto parts = fields.find("parts");
     if ((content == fields.end()) == (parts == fields.end())) {
@@ -466,7 +477,26 @@ static void read_content(const Fields &fields, common_chat_msg &message) {
     for (auto *value : list) {
         const auto part = read_fields(value, {"type", "text", "image"});
         if (choice(required(part, "type"), {"text", "image"}) == "image") {
+#ifdef TCLLLAMA_STATIC_MTMD
+            if (part.count("text")) {
+                throw Error("INPUT", "image parts accept only type and image");
+            }
+            if (message.role != "user") {
+                throw Error("UNSUPPORTED", "only user messages may contain images");
+            }
+            if (request.images.size() >= vision_image_limit) {
+                throw Error("LIMIT", "a visual plan permits four image appearances");
+            }
+            auto image = tclllama_vision_image(interp, required(part, "image"));
+            if (!image) {
+                throw Error("HANDLE", "expected a live local image command");
+            }
+            request.images.push_back(std::move(image));
+            message.content_parts.push_back({"image", {}, {}});
+            continue;
+#else
             throw Error("UNSUPPORTED", "image parts require a visual render profile");
+#endif
         }
         if (part.count("image")) {
             throw Error("INPUT", "text parts accept only type and text");
@@ -563,6 +593,7 @@ static void read_options(Tcl_Obj *options, Request &request) {
 
 /**
  * @brief Validate roles, content, and tool correlation through the ordered history.
+ * @param[in,out] interp Interpreter used to resolve image commands.
  * @param[in] messages Tcl message list.
  * @param[in,out] request Request receiving validated messages and history flags.
  * @throws Error An incompatible role, field, quota, or correlation sequence.
@@ -572,7 +603,7 @@ static void read_options(Tcl_Obj *options, Request &request) {
  * - P2. Associate an assistant call batch or consume an ordered tool result.
  * - P3. Reject an incomplete batch and enforce the aggregate call count.
  */
-static void read_messages(Tcl_Obj *messages, Request &request) {
+static void read_messages(Tcl_Interp *interp, Tcl_Obj *messages, Request &request) {
     const auto list = read_list(messages, message_limit);
     if (list.empty()) {
         throw Error("INPUT", "messages must be nonempty");
@@ -595,7 +626,7 @@ static void read_messages(Tcl_Obj *messages, Request &request) {
             request.has_instruction = true;
             request.has_developer = message.role == "developer";
         }
-        read_content(fields, message);
+        read_content(interp, fields, request, message);
         if ((message.role != "assistant" && (fields.count("reasoning") || fields.count("toolCalls")))
             || (message.role != "tool" && fields.count("toolCallId"))) {
             throw Error("INPUT", "chat message fields do not match its role");
@@ -659,7 +690,7 @@ static void read_messages(Tcl_Obj *messages, Request &request) {
  * - P1. Bound the serialized Tcl input before interpreting lists.
  * - P2. Copy the structured values and select the tail behavior.
  */
-Request read_request(Tcl_Obj *messages, Tcl_Obj *options) {
+Request read_request(Tcl_Interp *interp, Tcl_Obj *messages, Tcl_Obj *options) {
     // --- P1. Bound serialized Tcl input before expanding lists
     int message_bytes = 0;
     int option_bytes = 0;
@@ -674,7 +705,7 @@ Request read_request(Tcl_Obj *messages, Tcl_Obj *options) {
     // --- P2. Validate the native input and continuation mode
     Request request;
     read_options(options, request);
-    read_messages(messages, request);
+    read_messages(interp, messages, request);
     auto &input = request.inputs;
     input.add_generation_prompt = request.tail == "prefix";
     input.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;

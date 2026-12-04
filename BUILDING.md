@@ -171,6 +171,45 @@ GGUFs to exercise the required Llama call and Qwen schema and parallel-call
 paths with real weights. A separate TEA build configured with
 `CPPFLAGS=-DTCLLLAMA_TESTING` enables the native fault cases.
 
+### Optional static MTMD composition
+
+Add `--enable-static-mtmd` alongside `--enable-static-common` to link the
+pinned MTMD library into the advanced CPU package. Use a separate engine
+build with the flags above, set `-DLLAMA_BUILD_MTMD=ON -DMTMD_VIDEO=OFF`,
+and build the `llama-common` and `mtmd` CMake targets. This configuration
+uses the Unix Makefiles generator and GNU static archives.
+
+Configure and Make verify that all eight archives match the target objects
+in that CMake build. The installed receipt identifies the
+`static-common-mtmd` profile and records the MTMD settings and archive digests.
+The package installs the pinned stb_image, miniaudio, SHA-256, and
+rotate-bits notices alongside the other advanced-profile notices. Tcl Stubs and the loader-only export
+map apply to this module. Install and relocate it like the advanced text
+package. It adds `llama::image_create` for RGB24, PNG and JPEG and
+`llama::projector_open` for trusted CPU projector GGUFs. See the native
+images and projectors section of `API.md` for ownership, format limits,
+and the distinction between structural checks and semantic pairing.
+
+Run `tclsh tests/vision_media.test "$package_dir"` after installation.
+Set `TCLLLAMA_TEST_VISION_PROFILE` to `conventional`, `static`, or `mtmd`
+to assert command availability. In the MTMD profile,
+`TCLLLAMA_TEST_VISION_PAIR` enables the load and release tests for the
+local SHA-256-pinned SmolVLM-256M-Instruct Q8_0 model and projector.
+The optional Thread package enables the cross-thread test.
+
+Run `tclsh tests/vision_prepare.test "$package_dir"` with the same
+profile and fixture variables to verify render and preparation using the
+original SmolVLM template. The suite checks typed ranges and visual chunks
+without running visual inference.
+
+Use `tclsh examples/vision.tcl model.gguf projector.gguf image.png` with
+the installed advanced MTMD package and trusted local files. Run
+`tclsh tests/vision_generate.test "$package_dir"` with
+`TCLLLAMA_TEST_VISION_PAIR` to exercise visual generation and cooperative
+cancellation. The full suite runs multiple CPU projections. Build with
+`CPPFLAGS=-DTCLLLAMA_TESTING` to enable fault injection around visual
+prefill and projection.
+
 ## Local load check
 
 ```sh

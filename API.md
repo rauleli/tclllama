@@ -1488,7 +1488,8 @@ idle model command from `llama::model_load` in the current interpreter.
 has a `role` and exactly one of `content` (Tcl text, possibly empty) or
 `parts` (a nonempty ordered list of `{type text text VALUE}` dictionaries).
 The selected Jinja template determines how those text parts are joined.
-Image parts require a subsequent visual profile.
+See [multimodal render and preparation](#multimodal-render-and-preparation)
+for the MTMD profile and image parts.
 
 - A conversation may start with one `system` or `developer` message. On the
   characterized templates, `developer` is rendered as `system`. Ordinary
@@ -1524,7 +1525,7 @@ renderer may change whitespace and numeric spelling when it serializes them.
 
 The render result is the same diagnostic dictionary returned by `$plan info`,
 with the additional `plan` key naming the new command. The diagnostics contain
-`prompt` (Tcl text), `byteCount` (standard UTF-8 bytes), `modality` (`text`),
+`prompt` (Tcl text), `byteCount` (standard UTF-8 bytes), `modality`,
 `template` (variant name or `explicit`), `tail`, `thinking`, `provenance`,
 `parts`, `capabilities` and `restrictions`. When `provenance` is `verified`,
 `parts` covers the prompt with adjacent runs `{origin input|template
@@ -1642,10 +1643,10 @@ to 64 KiB of response bytes, 65536 feeds and 64 observed calls. A one-shot
 parse has the same byte and call limits. Both use a fresh PEG context per
 observation.
 
-### Native text generation
+### Native plan generation
 
 ```tcl
-llama::generate_plan plan ?-options dict? ?-control commandPrefix? ?-events commandPrefix?
+llama::generate_plan plan ?-projector projector? ?-options dict? ?-control commandPrefix? ?-events commandPrefix?
 ```
 
 Available with `--enable-static-common`. Pass a live, native plan command and
@@ -1663,7 +1664,8 @@ use a retained plan after direct removal of its model command.
 | `n_batch` | 1–2048, default 512. Each prefill batch runs within native effective capacity. |
 | `n_ubatch` | 1–2048, at most `n_batch`. Omission uses the native default capped by the requested batch. |
 | `n_threads`, `n_threads_batch` | 1–256 when supplied. Defaults come from llama.cpp. When only `n_threads` is given, it applies to both kinds of work. |
-| `tokenization` | `structured` by default. Explicitly select `flatSpecial` or `literal` when appropriate. `literal` is rejected for a tool catalogue or a native grammar. |
+| `tokenization` | Text plans use `structured` by default. Explicitly select `flatSpecial` or `literal` when appropriate. `literal` is rejected for a tool catalogue or a native grammar. Visual plans always use typed MTMD preparation and reject this option. |
+| `diagnostics` | Tcl boolean. Enables a copied `diagnostics` dictionary on text plans. Visual plans always include these diagnostics. |
 | `sampling` | Call-local dictionary of legacy sampling settings and ranges. `grammar`, `json_schema` and `num_predict` are reserved for the plan and explicit output budget. |
 | `stops` | Additional case-sensitive text markers. Combined with native stops, up to 32 distinct markers of 1–256 UTF-8 bytes. |
 | `stop_ids` | Up to 32 vocabulary IDs. A preserved parser token cannot be selected as an ID stop. EOG has precedence. |
@@ -1763,6 +1765,181 @@ Argument count errors use Tcl's `{TCL WRONGARGS}`. Binding errors use
 and reason `INPUT`, `HANDLE`, `BUSY`, `MODEL`, `TEMPLATE`, `JSON`, `UNSUPPORTED`,
 `LIMIT`, `UTF8`, `STATE`, `INTEGRITY` or `NATIVE` as applicable. Tcl resolves
 deleted command names through its normal command lookup.
+
+## Native images and CPU projectors
+
+These commands are available in the advanced TEA profile built with
+`--enable-static-common --enable-static-mtmd`. Use
+`info commands ::llama::image_create` to check availability.
+
+### Images
+
+```tcl
+llama::image_create rgb24 width height bytes
+llama::image_create encoded bytes
+
+$image info
+$image rgb
+$image close
+```
+
+Use a Tcl ByteArray, such as the result of `read` on a binary channel or
+`binary decode hex`. RGB24 is tightly packed row-major RGB with exactly
+`3 * width * height` bytes. Encoded inputs accept PNG and JPEG and must end
+at the format's IEND or EOI marker. The binding checks the signature and
+header before decoding, then verifies the decoded dimensions. The decoder
+produces RGB24 without an alpha channel. Color management and EXIF
+orientation are outside this contract.
+
+The input limit is 4 MiB per encoded image. Each axis may contain up to
+2048 pixels, with at most 1,048,576 pixels per image. Native image buffers
+share a 32 MiB retained RGB budget per interpreter. The PNG/JPEG decoder
+has a separate 32 MiB transient heap budget per decode, including its
+decoded output and overlapping reallocation blocks. Tcl input and result
+objects, retained bitmap storage and projector allocations are outside the
+decoder heap budget.
+
+The image owns its own RGB copy. `info` returns a dictionary with
+`width`, `height`, `format rgb24`, and `byteCount`. `rgb` returns an
+independent ByteArray. `close` deletes the command and returns an empty
+result.
+
+### Projectors
+
+```tcl
+llama::projector_open modelHandle path ?-options dict?
+
+$projector info
+$projector close
+```
+
+Supply a live local model command and a trusted local regular GGUF file.
+Keep the file stable throughout the call. The closed options dictionary
+accepts `threads` from 1 to 8, with a default of 2. The projector uses CPU
+and the binding allows up to two live projectors per interpreter. This
+count limits live handles. The trusted GGUF determines native tensor and
+working memory usage.
+
+Opening checks the visual GGUF declaration and the extent of its tensor
+data, then asks MTMD to load it against the retained decoder and check
+the projection width. `info` returns `backend`, `threads`, `vision`,
+`opened`, `structuralCompatible`, `embeddingWidth`, `mrope`, and
+`nonCausal`. It also returns copied `modelName`, `modelSource`,
+`projectorName`, `projectorSource`, and `projectorType` metadata where
+available. Missing strings are empty. A successful open reports
+`pairing unverified`. The caller establishes the semantic identity of
+the two files using trusted provenance such as a verified manifest.
+
+Image and projector commands belong to the creating interpreter and
+thread. Renaming preserves their identity. Deleting the command or its
+interpreter releases its resources. A projector retains its model owner
+even if the model command is removed using `rename $model {}`.
+`llama::model_free` reports `TCLLLAMA VISION BUSY` while a projector
+retains the model. Opening a projector also rejects a model currently
+busy in another binding operation. Explicit projector `close` returns an
+empty result and releases the native projector before its model reference.
+
+Image and projector validation errors start with `TCLLLAMA VISION`.
+Common categories are `INPUT`, `FORMAT`, `LIMIT`, `HANDLE`, `PATH`,
+`BUSY`, `PROJECTOR`, and `NATIVE`.
+
+## Multimodal render and preparation
+
+The advanced MTMD profile extends `llama::chat_render` with ordered text
+and image appearances. A visual conversation uses the original SmolVLM
+Jinja template from the model GGUF. It accepts user and assistant messages,
+with image parts in user messages, and `tail prefix` or `tail none`.
+Visual rendering has no tools, schema, thinking, reasoning history or
+continuation. Up to four image appearances may reference distinct images
+or reuse an image command. Every image must resolve in the caller's
+interpreter and thread at render time.
+
+```tcl
+set parts [list \
+    [dict create type image image $image] \
+    [dict create type text text {What is the main color in this image?}]]
+set render [llama::chat_render $model [list [dict create role user parts $parts]]]
+set plan [dict get $render plan]
+try {
+    set prepared [$plan prepare $projector]
+} finally {
+    $plan close
+}
+```
+
+A visual render reports `modality image` and `imageCount`. The original
+Jinja output is checked against the expected ranges of the accredited
+template. Each image range in `parts` has `origin image` and a zero-based
+`slot`. The displayed `<image>` occupies bytes in the rendered prompt.
+Only ranges with an image slot become visual inputs. Literal spellings
+such as `<image>` and `<__media__>` in user text remain text.
+
+The plan retains each image's native bitmap and the specific model owner.
+Closing or renaming an image after render leaves the plan usable. The
+projector must be a live local command for the very same model instance.
+Renaming a plan, model or projector preserves its identity. Explicit Tcl
+deletion of the model command can leave existing plans and projectors
+usable through their retained references. Deleting the projector leaves
+the plan ready for a new projector with the same owner.
+
+`$plan prepare $projector` admits the characterized CPU Idefics3
+projector layout with 512-pixel tiles, ordinary positions, and causal
+attention. It tokenizes template and input runs with separate
+`parse_special` policies, passes images by slot to MTMD and applies
+automatic vocabulary BOS/EOS once. Visual plan methods are `info`,
+`prepare` and `close`. Pass the plan to `llama::generate_plan` to run it.
+
+Preparation returns copied `chunks`, `chunkCount`, `rows`, `positions`,
+`textTokens`, `imageRows`, `tiles`, `imageCount`, `addSpecial`, `addBos`
+and `addEos`. Chunk entries have `type`, `rowStart`, `rows`,
+`positionStart` and `positions`, plus `tokenIds` for text or `slot` for
+images. Text chunks can include MTMD's own framing tokens. Visual rows
+are eventual prefill inputs, with 64 per crop or overview for the admitted
+layout. `tiles` counts the crops and overviews. Offsets start at zero for
+a future empty prefill. This operation creates no decoder, advances no KV
+state and computes no projected embeddings or logits.
+
+Each preparation is limited to 16 visual crops and overviews, 64 chunks,
+1,024 image rows, 2,048 total rows and 2,048 positions. The tiling budget
+is checked before preprocessing. An interpreter may have one preparation
+in progress, with exclusive use of the projector's model owner during
+the operation. Errors use `TCLLLAMA ADVANCED PREPARE`, followed by the
+failure category. A failed call releases its temporary native data.
+
+### Disposable visual generation
+
+`llama::generate_plan $plan -projector $projector -options $options`
+requires the advanced MTMD profile for a visual plan. Supply the projector
+for the same model owner. Text-only plans reject `-projector`. The plan,
+its model command and the projector command must remain live throughout
+generation. Rename preserves their identity. Deletion in a successful
+callback aborts with a handle error and defers native cleanup until safe.
+
+Generation owns and reuses a single set of native chunks and creates a
+fresh context and sampler. It checks the requested and effective position
+budgets before mutating KV and reserves space for `max_tokens`. The visual
+path requires a causal Idefics3 layout with ordinary positions and a final
+text chunk. It evaluates text chunks and projects image chunks in order.
+It immediately consumes the projected embeddings and verifies that the
+final text row provides valid logits before sampling. The initial visual
+scope is the original SmolVLM template with the characterized CPU layout.
+Visual render rejects thinking, tools, schema and reasoning history.
+
+The existing `-control` callback polls before preparation, between native
+chunks, after visual encode and before sampling. A successful false reply
+returns a cancelled result. Native encode and decode finish before the next
+checkpoint. Existing event rules and Tcl return options apply.
+
+`diagnostics` copies `generatedIds` (successfully decoded output IDs),
+`logitsSha256` (native final prefill float bytes, empty before a full
+prefill), and `prepare_us`, `encode_us`, `prefill_us`, `generation_us`,
+`release_us`. Visual prefill time excludes encode. Release time measures
+the disposable native context, sampler and chunks. A cancelled operation
+reports `cancelObserved_us` from invocation start to the false callback
+reply, and `cancelToResult_us` from that reply to result construction.
+Visual diagnostics additionally include the copied `prepared` metadata
+when available and `imageSlots` in the order of successfully decoded
+visual chunks. Terminal sample IDs remain in `sampled_stop_id`.
 
 ## Advanced context configuration and native model features
 

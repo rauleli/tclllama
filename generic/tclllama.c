@@ -85,6 +85,7 @@
 #include <vector>
 #include <string>
 #include <chrono>
+#include <openssl/sha.h>
 #include <atomic>
 #include <limits>
 #include <cmath>
@@ -100,6 +101,9 @@
 #include "stream_buffer.h"
 #include "sampling_guard.h"
 #include "schema_adapter.h"
+#ifdef TCLLLAMA_STATIC_MTMD
+#include "vision_media.h"
+#endif
 #ifdef TCLLLAMA_STATIC_COMMON
 #include "chat_render.h"
 #endif
@@ -354,6 +358,9 @@ struct LlamaModelOwner {
 #ifdef TCLLLAMA_STATIC_COMMON
     size_t plan_count = 0; ///< Number of advanced render references.
     Tcl_ThreadId thread = Tcl_GetCurrentThread(); ///< Thread associated with the interpreter.
+#endif
+#ifdef TCLLLAMA_STATIC_MTMD
+    size_t projector_count = 0; ///< Number of projectors retaining this model.
 #endif
     bool closing; ///< Whether the model command has been invalidated.
     bool busy; ///< Whether an operation is using the shared model.
@@ -772,6 +779,11 @@ static int Llama_Test_FailNext_Cmd(
         "fork_after_kv_copy",
         "fork_native_exception",
         "sequence_decode",
+#ifdef TCLLLAMA_STATIC_MTMD
+        "vision_before_prefill",
+        "vision_after_prefill",
+        "vision_after_encode",
+#endif
         "batch_step_decode",
         "snapshot_state_restore",
         "snapshot_before_swap",
@@ -999,7 +1011,7 @@ static int LlamaModelHandleCmd(
  *
  * @par Execution cycle
  * Tcl invokes this once at command deletion. Contexts and
- * LoRA owners and advanced chat plans can keep the model alive independently.
+ * LoRA owners, advanced chat plans, and vision projectors can keep the model alive independently.
  */
 static void LlamaModelHandleDelete(ClientData data) {
     LlamaModelOwner *owner = (LlamaModelOwner *)data;
@@ -1043,6 +1055,44 @@ static LlamaModelOwner *GetLlamaModelOwner(
     Tcl_SetObjResult(interp, Tcl_NewStringObj("Invalid model handle", -1));
     return NULL;
 }
+
+#ifdef TCLLLAMA_STATIC_MTMD
+extern "C++" {
+
+/*
+ * Function: tclllama_vision_model
+ * Contract: vision_media.h, tclllama_vision_model.
+ * Description: Keep native model storage and its owner live in one reference.
+ */
+VisionModel tclllama_vision_model(Tcl_Interp *interp, Tcl_Obj *name) {
+    auto *owner = GetLlamaModelOwner(interp, name, true);
+    if (!owner || owner->thread != Tcl_GetCurrentThread() || !owner->model) {
+        return {};
+    }
+    ++owner->references;
+    ++owner->projector_count;
+    VisionModel result;
+    result.model = std::shared_ptr<const llama_model>(owner->model,
+        [owner](const llama_model *) {
+            --owner->projector_count;
+            ModelOwnerRelease(owner);
+        });
+    result.identity = owner;
+    result.busy = &owner->busy;
+    return result;
+}
+
+/*
+ * Function: tclllama_vision_handle_id
+ * Contract: vision_media.h, tclllama_vision_handle_id.
+ * Description: Use the same monotonic identity space as native model handles.
+ */
+bool tclllama_vision_handle_id(unsigned long long &id) {
+    return ReserveHandleId(next_handle_id, id);
+}
+
+}
+#endif
 
 #ifdef TCLLLAMA_STATIC_COMMON
 /**
@@ -3254,6 +3304,75 @@ static int plan_decode_error(Tcl_Interp *interp, const char *reason,
     return TCL_ERROR;
 }
 
+#ifdef TCLLLAMA_STATIC_MTMD
+/*
+ * Function: tclllama_vision_fault
+ * Contract: vision_media.h, tclllama_vision_fault.
+ * Description: Use native binding fault selectors only in test builds.
+ */
+bool tclllama_vision_fault(Tcl_Interp *interp, const char *point) {
+#ifdef TCLLLAMA_TESTING
+    return ConsumeTestFailure(interp, point);
+#else
+    (void)interp;
+    (void)point;
+    return false;
+#endif
+}
+#endif
+
+/** @brief Add elapsed monotonic microseconds to a phase counter on scope exit. */
+struct PlanTimer {
+    int64_t &elapsed;
+    int64_t start = ggml_time_us();
+
+    /**
+     * @brief Record a phase's start.
+     * @param[in,out] counter Destination counter, which outlives the timer.
+     */
+    explicit PlanTimer(int64_t &counter) : elapsed(counter) {}
+
+    /** @brief Accumulate elapsed time, including on error or cancellation. */
+    ~PlanTimer() { elapsed += ggml_time_us() - start; }
+};
+
+/**
+ * @brief Verify and fingerprint the final prefill logits before sampling.
+ * @param[in,out] interp Interpreter receiving a native error, when applicable.
+ * @param[in] ctx Decoder whose final row requested logits.
+ * @param[in] vocab Live vocabulary, determining the row length.
+ * @param[out] digest Lowercase SHA-256 over native float bytes on success.
+ * @retval TCL_OK A valid logits row was fingerprinted.
+ * @retval TCL_ERROR Final logits are unavailable or invalid.
+ */
+static int plan_logits(Tcl_Interp *interp, llama_context *ctx, const llama_vocab *vocab,
+    std::string &digest) {
+    const float *logits = llama_get_logits_ith(ctx, -1);
+    const auto count = llama_vocab_n_tokens(vocab);
+    if (!logits || count <= 0) {
+        return plan_decode_error(interp, "LOGITS", "final prefill logits are unavailable");
+    }
+    bool finite = false;
+    for (int i = 0; i < count; ++i) {
+        if (std::isnan(logits[i]) || logits[i] == std::numeric_limits<float>::infinity()) {
+            return plan_decode_error(interp, "LOGITS", "final prefill logits contain invalid values");
+        }
+        finite = finite || std::isfinite(logits[i]);
+    }
+    unsigned char hash[SHA256_DIGEST_LENGTH];
+    if (!finite || !SHA256(reinterpret_cast<const unsigned char *>(logits),
+            static_cast<size_t>(count) * sizeof(float), hash)) {
+        return plan_decode_error(interp, "LOGITS", "final prefill logits cannot be fingerprinted");
+    }
+    constexpr char hex[] = "0123456789abcdef";
+    digest.reserve(2 * sizeof(hash));
+    for (const auto byte : hash) {
+        digest += hex[byte >> 4];
+        digest += hex[byte & 15];
+    }
+    return TCL_OK;
+}
+
 /*
  * Function: tclllama_decode_plan
  * Contract: chat_render.h, tclllama_decode_plan.
@@ -3266,16 +3385,17 @@ static int plan_decode_error(Tcl_Interp *interp, const char *reason,
  * emits its terminal event. Checkpoints run on the Tcl thread, outside native calls.
  */
 int tclllama_decode_plan(Tcl_Interp *interp, const llama_model *model,
-    const std::vector<llama_token> &prompt, const TextGenerationOptions &options,
+    const std::vector<llama_token> &prompt, int visual_rows,
+    const std::function<int(llama_context *)> &prefill, const TextGenerationOptions &options,
     std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)> grammar,
     const std::function<const char *(llama_token)> &classify,
     const std::function<int(int, bool &)> &checkpoint,
     const std::function<int(llama_token)> &observe, TextGenerationProgress &progress) {
     // --- P1. Validate options and allocate the disposable context
-    if (prompt.empty()) {
+    const int rows = prefill ? visual_rows : static_cast<int>(prompt.size());
+    if (rows <= 0) {
         return plan_decode_error(interp, "INPUT", "prompt must produce at least one token");
     }
-    const int rows = static_cast<int>(prompt.size());
     if (rows > options.context - options.max_tokens) {
         return plan_decode_error(interp, "LIMIT", "prompt and output exceed requested n_ctx");
     }
@@ -3303,9 +3423,19 @@ int tclllama_decode_plan(Tcl_Interp *interp, const llama_model *model,
             *bias = exclusion;
         }
     }
-    std::unique_ptr<llama_context, decltype(&llama_free)> context(nullptr, llama_free);
-    std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)> sampler(
-        CreateSampler(&state, sampling, grammar.release()), llama_sampler_free);
+    /** @brief Release the disposable decoder and account for teardown. */
+    const auto release_context = [&](llama_context *owned) {
+        PlanTimer timer(progress.release_us);
+        llama_free(owned);
+    };
+    /** @brief Release the disposable sampler before its decoder. */
+    const auto release_sampler = [&](llama_sampler *owned) {
+        PlanTimer timer(progress.release_us);
+        llama_sampler_free(owned);
+    };
+    std::unique_ptr<llama_context, decltype(release_context)> context(nullptr, release_context);
+    std::unique_ptr<llama_sampler, decltype(release_sampler)> sampler(
+        CreateSampler(&state, sampling, grammar.release()), release_sampler);
     if (!sampler) {
         return plan_decode_error(interp, "NATIVE", "could not create the plan sampler");
     }
@@ -3345,7 +3475,13 @@ int tclllama_decode_plan(Tcl_Interp *interp, const llama_model *model,
     }
 
     // --- P2. Decode the prompt without advancing the sampler or its triggers
-    {
+    if (prefill) {
+        code = prefill(state.ctx);
+        if (code != TCL_OK || progress.reason) {
+            return code;
+        }
+    } else {
+        PlanTimer timer(progress.prefill_us);
         TokenBatch batch;
         if (batch.Allocate(interp, std::min(progress.batch, rows)) != TCL_OK) {
             return plan_decode_error(interp, "NATIVE");
@@ -3365,11 +3501,20 @@ int tclllama_decode_plan(Tcl_Interp *interp, const llama_model *model,
                 return plan_decode_error(interp, "PREFILL", "native plan prefill failed");
             }
             progress.rows = end;
+            progress.positions = end;
             ++progress.batches;
         }
     }
 
+    if (options.diagnostics) {
+        code = plan_logits(interp, state.ctx, state.vocab, progress.logits_sha256);
+        if (code != TCL_OK) {
+            return code;
+        }
+    }
+
     // --- P3. Decode one generated token per safe checkpoint
+    PlanTimer generation(progress.generation_us);
     while (progress.generated < options.max_tokens && !progress.reason) {
         code = checkpoint(progress.generated, keep);
         if (code != TCL_OK || !keep) {
@@ -3394,6 +3539,9 @@ int tclllama_decode_plan(Tcl_Interp *interp, const llama_model *model,
             return plan_decode_error(interp, "DECODE", "native plan token decode failed");
         }
         ++progress.generated;
+        if (options.diagnostics) {
+            progress.generated_ids.push_back(id);
+        }
         code = observe(id);
         if (code != TCL_OK) {
             return code;
@@ -9066,6 +9214,7 @@ static int Llama_ContextFree_Cmd(
  * a reference count other than one. The ownership diagnostic reports that
  * contexts or adapters still reference the model. The advanced profile also
  * reports {TCLLLAMA ADVANCED RENDER BUSY} if a plan retains it.
+ * The MTMD profile reports {TCLLLAMA VISION BUSY} if a projector holds it.
  *
  * @par Side effects
  * Requests deletion by command token and discards Tcl_DeleteCommandFromToken's
@@ -9088,6 +9237,14 @@ static int Llama_ModelFree_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_
         Tcl_SetErrorCode(interp, "TCLLLAMA", "ADVANCED", "RENDER", "BUSY", NULL);
         Tcl_SetObjResult(interp, Tcl_NewStringObj(
             "Cannot free model while chat plans still reference it", -1));
+        return TCL_ERROR;
+    }
+#endif
+#ifdef TCLLLAMA_STATIC_MTMD
+    if (owner->projector_count != 0) {
+        Tcl_SetErrorCode(interp, "TCLLLAMA", "VISION", "BUSY", nullptr);
+        Tcl_SetObjResult(interp, Tcl_NewStringObj(
+            "Cannot free model while vision projectors still reference it", -1));
         return TCL_ERROR;
     }
 #endif
@@ -11948,6 +12105,10 @@ static const PackageCommand package_commands[] = {
 #ifdef TCLLLAMA_STATIC_COMMON
     {"::llama::chat_render", Llama_ChatRender_Cmd},
     {"::llama::generate_plan", tclllama_generate_plan},
+#endif
+#ifdef TCLLLAMA_STATIC_MTMD
+    {"::llama::image_create", tclllama_image_create},
+    {"::llama::projector_open", tclllama_projector_open},
 #endif
     {"::llama::vocab", Llama_Vocab_Cmd},
     {"::llama::tokenize", Llama_Tokenize_Cmd},

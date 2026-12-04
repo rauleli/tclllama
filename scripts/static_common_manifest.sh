@@ -1,6 +1,6 @@
 #!/bin/sh
 # Validate an existing pinned CMake build and print its native link inputs.
-# Usage: sh static_common_manifest.sh source-directory build-directory c++-compiler
+# Usage: sh static_common_manifest.sh source-directory build-directory c++-compiler [yes|no]
 # The receipt uses relative names and records the actual archives and cache.
 # This script reads Git status, CMake build metadata and archives without rebuilding.
 
@@ -12,11 +12,20 @@ fail() {
     exit 1
 }
 
-test "$#" -eq 3 || fail "expected source directory, build directory and C++ compiler"
+test "$#" -ge 3 && test "$#" -le 4 ||
+    fail "expected source directory, build directory, C++ compiler and optional MTMD flag"
 test "$(uname -s)" = Linux || fail "requires a Linux ELF toolchain"
 engine_source=$1
 engine_build=$2
 compiler=$3
+static_mtmd=${4:-no}
+profile=static-common
+mtmd_cache=OFF
+case "$static_mtmd" in
+    yes) profile=static-common-mtmd; mtmd_cache=ON ;;
+    no) ;;
+    *) fail "MTMD flag must be yes or no" ;;
+esac
 pin=1719dbb0ee7bdaf56de083079d3613bb670160a5
 cache=$engine_build/CMakeCache.txt
 
@@ -58,12 +67,18 @@ require_value LLAMA_BUILD_COMMON ON
 require_value GGML_CPU ON
 require_value GGML_AVAILABLE_BACKENDS ggml-cpu
 
-for option in LLAMA_BUILD_SERVER LLAMA_BUILD_APP LLAMA_BUILD_UI LLAMA_BUILD_MTMD \
+for option in LLAMA_BUILD_SERVER LLAMA_BUILD_APP LLAMA_BUILD_UI \
     LLAMA_BUILD_TOOLS LLAMA_BUILD_EXAMPLES LLAMA_BUILD_TESTS LLAMA_OPENSSL \
     LLAMA_SUBPROCESS LLAMA_LLGUIDANCE LLAMA_CONNECT LLAMA_USE_SYSTEM_GGML \
     GGML_BACKEND_DL GGML_CPU_ALL_VARIANTS GGML_CPU_HBM GGML_CPU_KLEIDIAI; do
     require_value "$option" OFF
 done
+
+require_value LLAMA_BUILD_MTMD "$mtmd_cache"
+if test "$static_mtmd" = yes; then
+    require_value MTMD_VIDEO OFF
+    require_value CMAKE_GENERATOR "Unix Makefiles"
+fi
 
 compiler_path=$(command -v "$compiler") || fail "could not find C++ compiler: $compiler"
 cmake_compiler=$(cache_value CMAKE_CXX_COMPILER)
@@ -78,10 +93,74 @@ grep -Fq "LLAMA_COMMIT = \"$short_pin\"" common/build-info.cpp &&
     grep -Eq "^#define GGML_COMMIT +\"$short_pin\"$" ggml/src/ggml-version.h ||
     fail "the generated common, llama and ggml build identities must match the source revision"
 
-printf 'profile=static-common\nllama.cpp=%s\ncxx=%s\n' \
-    "$pin" "$("$compiler_path" -dumpfullversion -dumpversion)"
-awk '/^(GGML_(NATIVE|SSE42|AVX[^:]*|BMI2|F16C|FMA|AMX[^:]*|OPENMP)|CMAKE_BUILD_TYPE|CMAKE_(C|CXX)_FLAGS)(:|_)/' \
-    CMakeCache.txt
-sha256sum -- CMakeCache.txt \
-    common/libllama-common.a common/libllama-common-base.a src/libllama.a \
+# Compare each GNU archive with its CMake target objects in link order.
+# Read an object roster from link.txt without running the generated recipe.
+verify_archive() (
+    archive_path="$engine_build/$1"
+    cd "$engine_build/${1%/*}"
+    archive=${1##*/}
+    target=${archive#lib}
+    target=${target%.a}
+    flags="CMakeFiles/$target.dir/flags.make"
+    awk '/^(C|CXX|ASM)_FLAGS =/ {
+        count++;
+        if ($0 !~ /(^|[[:space:]])-fPIC([[:space:]]|$)/) invalid = 1;
+    } END { exit !(count && !invalid) }' "$flags" ||
+        fail "missing PIC flags for $archive"
+    roster=$(sed -n '1{ s/"//g; p; }' "CMakeFiles/$target.dir/link.txt")
+    set -f
+    set -- $roster
+    test "$#" -gt 3 && test "$2" = qc && test "$3" = "$archive" ||
+        fail "unsupported archive recipe for $archive"
+    shift 3
+    for object do
+        case "$object" in
+            "CMakeFiles/$target.dir/"*.o) ;;
+            *) fail "unexpected object for $archive: $object" ;;
+        esac
+        printf '%s\n' "${object##*/}"
+    done > "$scratch/expected"
+    "$cmake_ar" t "$archive" > "$scratch/actual" &&
+        cmp -s "$scratch/expected" "$scratch/actual" ||
+        fail "$archive does not match its CMake member list"
+
+    # Archive member names can repeat when target objects are in different
+    # directories. Extract the corresponding occurrence of each name.
+    printf '%s\n' "$@" | awk -F/ '{ print ++seen[$NF], $0 }' |
+        while read -r occurrence object; do
+            member=${object##*/}
+            (cd "$scratch" && "$cmake_ar" xN "$occurrence" \
+                "$archive_path" "$member") &&
+                cmp -s "$scratch/$member" "$object" ||
+                fail "$archive member $member ($occurrence) does not match its CMake object"
+            rm -f -- "$scratch/$member"
+        done
+)
+
+set -- common/libllama-common.a common/libllama-common-base.a src/libllama.a \
     ggml/src/libggml.a ggml/src/libggml-base.a ggml/src/libggml-cpu.a
+if test "$static_mtmd" = yes; then
+    set -- "$@" tools/mtmd/libmtmd.a vendor/hash/libvendor-hash.a
+    cmake_ar=$(cache_value CMAKE_AR)
+    test -x "$cmake_ar" || fail "missing CMake archiver"
+    scratch=$(mktemp -d) || fail "cannot create temporary archive directory"
+    trap 'rm -rf -- "$scratch"' EXIT
+    trap 'exit 1' HUP INT TERM
+    for archive do
+        verify_archive "$archive"
+    done
+fi
+
+printf 'profile=%s\nllama.cpp=%s\ncxx=%s\n' \
+    "$profile" "$pin" "$("$compiler_path" -dumpfullversion -dumpversion)"
+awk '/^(GGML_(NATIVE|SSE42|AVX[^:]*|BMI2|F16C|FMA|AMX[^:]*|OPENMP)|CMAKE_BUILD_TYPE|CMAKE_(C|CXX)_FLAGS|LLAMA_BUILD_MTMD|MTMD_VIDEO)(:|_)/' \
+    CMakeCache.txt
+if test "$static_mtmd" = yes; then
+    for archive do
+        target=${archive##*/lib}
+        target=${target%.a}
+        target_dir="${archive%/*}/CMakeFiles/$target.dir"
+        sha256sum -- "$target_dir/flags.make" "$target_dir/link.txt"
+    done
+fi
+sha256sum -- CMakeCache.txt "$@"

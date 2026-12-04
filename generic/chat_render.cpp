@@ -1,7 +1,7 @@
 /**
  * ========================================================================
  * @file chat_render.cpp
- * @brief Render textual chat and publish immutable model-owned Tcl plans.
+ * @brief Render chat and publish immutable model-owned Tcl plans.
  * Project: Tcl-Llama
  * Module: Advanced text chat
  * License: MIT (repository LICENSE).
@@ -36,7 +36,7 @@
  * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
  * @par Restrictions:
  * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
- *     Synchronous, text only, on the model's interpreter thread.
+ *     Synchronous, on the model's interpreter thread. Visual plans require MTMD.
  *
  * ========================================================================
  */
@@ -59,6 +59,11 @@
 #include "chat_input.h"
 #include "chat_parser.h"
 #include "sampling.h"
+
+#ifdef TCLLLAMA_STATIC_MTMD
+#include "jinja/parser.h"
+#include "vision_media.h"
+#endif
 
 /* ========================================================================
  * Namespace: tclllama_chat
@@ -84,6 +89,7 @@ struct Run {
     bool input;
     size_t start;
     size_t end;
+    int slot = -1; ///< Image occurrence, or -1 for text.
 };
 
 /* ========================================================================
@@ -148,6 +154,9 @@ struct Plan {
         std::vector<std::string> preserved; ///< Spellings resolvable as parser-visible IDs.
         std::vector<std::string> stops; ///< Native transport markers.
     } restrictions;
+#ifdef TCLLLAMA_STATIC_MTMD
+    std::vector<std::shared_ptr<const mtmd_bitmap>> images{}; ///< Retained in occurrence order.
+#endif
 
     /** @brief Release the plan quota only when the last owner drops the plan. */
     ~Plan() {
@@ -359,7 +368,7 @@ static void run(std::vector<Run> &runs, bool input, size_t start, size_t end) {
     if (start == end) {
         return;
     }
-    if (!runs.empty() && runs.back().input == input && runs.back().end == start) {
+    if (!runs.empty() && runs.back().slot == -1 && runs.back().input == input && runs.back().end == start) {
         runs.back().end = end;
     } else {
         runs.push_back({input, start, end});
@@ -461,6 +470,134 @@ static void collect_prompt(const Request &request, const common_chat_params &nat
 }
 
 
+
+#ifdef TCLLLAMA_STATIC_MTMD
+/**
+ * @brief Run the original SmolVLM Jinja program over typed messages.
+ * @param[in] source Exact accredited GGUF template.
+ * @param[in] messages JSON messages with typed arrays, already normalized for this source.
+ * @param[in] prefix True to append the assistant generation prefix.
+ * @return Original rendered UTF-8 bytes.
+ * @throws Error If the pinned Jinja provider cannot render.
+ */
+static std::string render_smolvlm(const std::string &source, const common_json &messages,
+    bool prefix) {
+    try {
+        jinja::lexer lexer;
+        auto parsed = lexer.tokenize(source);
+        const auto program = jinja::parse_from_tokens(parsed);
+        jinja::context ctx(parsed.source);
+        jinja::global_from_json(ctx,
+            common_json{{"messages", messages}, {"add_generation_prompt", prefix}}, true);
+        jinja::runtime runtime(ctx);
+        return jinja::render_string_parts(jinja::runtime::gather_string_parts(runtime.execute(program)));
+    } catch (const std::exception &error) {
+        throw Error("TEMPLATE", error.what());
+    }
+}
+
+/**
+ * @brief Validate visual provenance and associate exact template output with image slots.
+ * @param[in,out] plan Unpublished plan receiving the verified prompt and shared bitmaps.
+ * @param[in,out] request Validated conversation whose images transfer to the plan.
+ * @param[in] source Effective GGUF template source.
+ * @throws Error Unaccredited template, unsupported options, or disagreement with Jinja.
+ * @par Processing flow
+ * - P1. Admit only the original SmolVLM template and supported conversation features.
+ * - P2. Build typed Jinja input and the expected prompt ranges independently.
+ * - P3. Execute the original template and compare output, then retain the images.
+ */
+static void collect_visual_prompt(Plan &plan, Request &request, const std::string &source) {
+    // --- P1. Verify the original template and supported invocation
+    constexpr std::string_view original =
+        "<|im_start|>{% for message in messages %}{{message['role'] | capitalize}}"
+        "{% if message['content'][0]['type'] == 'image' %}{{':'}}{% else %}{{': '}}{% endif %}"
+        "{% for line in message['content'] %}{% if line['type'] == 'text' %}{{line['text']}}"
+        "{% elif line['type'] == 'image' %}{{ '<image>' }}{% endif %}{% endfor %}<end_of_utterance>\n"
+        "{% endfor %}{% if add_generation_prompt %}{{ 'Assistant:' }}{% endif %}";
+    if (source != original || request.variant != "default") {
+        throw Error("UNSUPPORTED", "visual rendering requires the accredited original SmolVLM GGUF template");
+    }
+    const auto &input = request.inputs;
+    if (request.has_instruction || request.has_history || request.has_reasoning ||
+            request.tail == "continue" || request.thinking == "on" || !input.tools.empty() ||
+            !input.json_schema.empty()) {
+        throw Error("UNSUPPORTED", "visual rendering admits user and assistant messages without tools, reasoning, schema or continuation");
+    }
+
+    // --- P2. Build a sidecar from the audited template, not by searching its output
+    /** @brief Append bytes and record their verified template or input origin. */
+    const auto text = [&](std::string_view bytes, bool from_input) {
+        const auto start = plan.prompt.size();
+        plan.prompt.append(bytes);
+        run(plan.runs, from_input, start, plan.prompt.size());
+    };
+    auto messages = common_json::array();
+    size_t slot = 0;
+    text("<|im_start|>", false);
+    for (const auto &message : input.messages) {
+        auto content = common_json::array();
+        if (message.content_parts.empty()) {
+            content.push_back({{"type", "text"}, {"text", message.content}});
+        } else {
+            for (const auto &part : message.content_parts) {
+                if (part.type == "image") {
+                    content.push_back({{"type", "image"}});
+                } else {
+                    content.push_back({{"type", "text"}, {"text", part.text}});
+                }
+            }
+        }
+        text(message.role == "user" ? "User" : "Assistant", false);
+        text(content[0]["type"] == "image" ? ":" : ": ", false);
+        for (const auto &part : content) {
+            if (part["type"] == "image") {
+                const size_t start = plan.prompt.size();
+                plan.prompt += "<image>";
+                plan.runs.push_back({false, start, plan.prompt.size(), static_cast<int>(slot++)});
+            } else {
+                text(part["text"].get<std::string>(), true);
+            }
+        }
+        text("<end_of_utterance>\n", false);
+        messages.push_back({{"role", message.role}, {"content", std::move(content)}});
+    }
+    if (input.add_generation_prompt) {
+        text("Assistant:", false);
+    }
+
+    // --- P3. Check the original render and publish its verified ranges
+    if (plan.prompt.size() > diagnostic_limit || plan.runs.size() > run_limit) {
+        throw Error("LIMIT", "visual render exceeds the prompt diagnostic budget");
+    }
+    if (slot != request.images.size() ||
+            render_smolvlm(source, messages, input.add_generation_prompt) != plan.prompt) {
+        throw Error("INTEGRITY", "SmolVLM rendered bytes differ from their verified typed ranges");
+    }
+    plan.images = std::move(request.images);
+}
+
+/**
+ * @brief Assemble borrowed descriptors from the immutable prompt and retained images.
+ * @param[in] plan Live plan with verified visual ranges.
+ * @return Descriptors valid for the lifetime of the plan.
+ */
+static std::vector<VisionPart> visual_parts(const Plan &plan) {
+    std::vector<VisionPart> parts;
+    parts.reserve(plan.runs.size());
+    for (const auto &range : plan.runs) {
+        if (range.slot >= 0) {
+            parts.push_back({nullptr, 0, false, plan.images.at(range.slot).get()});
+        } else {
+            parts.push_back({plan.prompt.data() + range.start, range.end - range.start,
+                !range.input, nullptr});
+        }
+    }
+    return parts;
+}
+#endif
+
+
 // ---------- Diagnostic values ----------
 
 /**
@@ -506,7 +643,15 @@ static void describe(Plan &plan, const Request &request, TemplateFamily family, 
     auto *info = plan.info.value;
     put(info, "prompt", new_text(plan.prompt));
     put_index(info, "byteCount", plan.prompt.size());
-    put(info, "modality", Tcl_NewStringObj("text", -1));
+#ifdef TCLLLAMA_STATIC_MTMD
+    const bool visual = !plan.images.empty();
+    if (visual) {
+        put_index(info, "imageCount", plan.images.size());
+    }
+#else
+    constexpr bool visual = false;
+#endif
+    put(info, "modality", Tcl_NewStringObj(visual ? "image" : "text", -1));
     put(info, "template", new_text(request.variant));
     put(info, "tail", new_text(request.tail));
     put(info, "thinking", new_text(request.thinking));
@@ -514,7 +659,11 @@ static void describe(Plan &plan, const Request &request, TemplateFamily family, 
     const TclValue parts(Tcl_NewListObj(0, nullptr));
     for (const auto &part : plan.runs) {
         const TclValue dict(Tcl_NewDictObj());
-        put(dict.value, "origin", Tcl_NewStringObj(part.input ? "input" : "template", -1));
+        put(dict.value, "origin", Tcl_NewStringObj(
+            part.slot >= 0 ? "image" : part.input ? "input" : "template", -1));
+        if (part.slot >= 0) {
+            put_index(dict.value, "slot", part.slot);
+        }
         put_index(dict.value, "byteStart", part.start);
         put_index(dict.value, "byteEnd", part.end);
         put(dict.value, "text", new_text(std::string_view(plan.prompt).substr(
@@ -524,7 +673,7 @@ static void describe(Plan &plan, const Request &request, TemplateFamily family, 
     put(info, "parts", parts.value);
 
     // --- P2. Report availability and bounded render restrictions
-    const bool known = family != TemplateFamily::unknown;
+    const bool known = visual || family != TemplateFamily::unknown;
     const bool tool_family = family == TemplateFamily::llama_3 || family == TemplateFamily::qwen_3;
     const bool qwen = family == TemplateFamily::qwen_3;
     const TclValue capabilities(Tcl_NewDictObj());
@@ -543,7 +692,7 @@ static void describe(Plan &plan, const Request &request, TemplateFamily family, 
     put(capabilities.value, "continuation", Tcl_NewStringObj(status(qwen, known), -1));
     put(capabilities.value, "structured", Tcl_NewStringObj(
         status(plan.structured, known), -1));
-    put(capabilities.value, "images", Tcl_NewStringObj("unsupported", -1));
+    put(capabilities.value, "images", Tcl_NewStringObj(visual ? "supported" : "unsupported", -1));
     put(info, "capabilities", capabilities.value);
 
     const TclValue restrictions(Tcl_NewDictObj());
@@ -1051,7 +1200,7 @@ static int publish_parser(Tcl_Interp *interp, const std::shared_ptr<const Plan> 
 }
 
 /**
- * @brief Dispatch $plan info, tokenize, parse responseBytes, parser and close.
+ * @brief Dispatch textual plan methods and MTMD profile visual prepare.
  * @param[in] data Tcl command record containing the plan reference.
  * @param[in,out] interp Owning interpreter and result destination.
  * @param[in] objc Number of borrowed Tcl words.
@@ -1097,6 +1246,22 @@ static int plan_cmd(ClientData data, Tcl_Interp *interp, int objc, Tcl_Obj *cons
             Tcl_ResetResult(interp);
             return TCL_OK;
         }
+#ifdef TCLLLAMA_STATIC_MTMD
+        if (command == "prepare") {
+            stage = "PREPARE";
+            if (objc != 3) {
+                Tcl_WrongNumArgs(interp, 2, objv, "projector");
+                return TCL_ERROR;
+            }
+            if (plan.images.empty()) {
+                throw Error("MODALITY", "prepare requires a visual plan");
+            }
+            return tclllama_vision_prepare(interp, objv[2], plan.owner.identity, visual_parts(plan));
+        }
+        if (!plan.images.empty()) {
+            throw Error("MODALITY", "visual plans support info, prepare and close");
+        }
+#endif
         if (command == "tokenize") {
             stage = "TOKENIZE";
             if (objc != 2 && objc != 4) {
@@ -1166,6 +1331,7 @@ static int publish(Tcl_Interp *interp, const std::shared_ptr<Plan> &plan) {
 struct GenerateOptions {
     TextGenerationOptions native;
     std::string policy = "structured";
+    bool policy_explicit = false;
     std::vector<std::string> stops;
     std::vector<llama_token> stop_ids;
 };
@@ -1196,6 +1362,13 @@ static GenerateOptions generation_options(Tcl_Interp *interp, Tcl_Obj *dict,
         }
         if (key == "tokenization") {
             options.policy = read_text(value, 32);
+            options.policy_explicit = true;
+        } else if (key == "diagnostics") {
+            int enabled = 0;
+            if (Tcl_GetBooleanFromObj(interp, value, &enabled) != TCL_OK) {
+                throw Error("INPUT", "diagnostics must be a Tcl boolean");
+            }
+            options.native.diagnostics = enabled != 0;
         } else if (key == "sampling") {
             int count = 0;
             Tcl_Obj **pairs = nullptr;
@@ -1677,7 +1850,7 @@ static int generation_callback(Tcl_Interp *interp, const Plan &plan, Tcl_Obj *pr
 /*
  * Function: tclllama_chat_render
  * Contract: chat_render.h, tclllama_chat_render.
- * Description: Use one selected source to render a text-only immutable plan.
+ * Description: Use a selected source to render an immutable text or visual plan.
  * Processing flow:
  * - P1. Validate quota, Tcl values and the selected template.
  * - P2. Render with common/chat and check that the requested restrictions survived.
@@ -1692,13 +1865,26 @@ int tclllama_chat_render(Tcl_Interp *interp, Tcl_Obj *messages, Tcl_Obj *options
         if (registry->live >= plan_limit) {
             throw Error("LIMIT", "the interpreter already owns 32 live chat plans");
         }
-        auto request = read_request(messages, options);
+        auto request = read_request(interp, messages, options);
         const auto *vocab = llama_model_get_vocab(model.get());
         if (!vocab || llama_vocab_type(vocab) == LLAMA_VOCAB_TYPE_NONE ||
             llama_vocab_n_tokens(vocab) <= 0) {
             throw Error("MODEL", "the selected model has no usable text vocabulary");
         }
         const auto source = select_source(model.get(), request);
+#ifdef TCLLLAMA_STATIC_MTMD
+        if (!request.images.empty()) {
+            common_chat_params native;
+            ParserPolicy parser{TemplateFamily::unknown, common_chat_parser_params(native), {},
+                COMMON_CHAT_TOOL_CHOICE_NONE, false, false, true};
+            std::shared_ptr<Plan> plan(new Plan{{std::move(model), owner, std::move(registry), interp,
+                Tcl_GetCurrentThread(), false}, {}, {}, false, TclValue(Tcl_NewDictObj()),
+                std::move(parser), {}});
+            collect_visual_prompt(*plan, request, source);
+            describe(*plan, request, TemplateFamily::unknown, true, common_json::object(), native);
+            return publish(interp, plan);
+        }
+#endif
         const auto family = family_for(source);
         common_chat_templates_ptr templates;
         try {
@@ -1777,7 +1963,7 @@ int tclllama_generate_plan(ClientData data, Tcl_Interp *interp, int objc,
     using namespace tclllama_chat;
     (void)data;
     if (objc < 2 || objc % 2 != 0) {
-        Tcl_WrongNumArgs(interp, 1, objv, "plan ?-options dict? ?-control prefix? ?-events prefix?");
+        Tcl_WrongNumArgs(interp, 1, objv, "plan ?-projector handle? ?-options dict? ?-control prefix? ?-events prefix?");
         return TCL_ERROR;
     }
     try {
@@ -1795,6 +1981,12 @@ int tclllama_generate_plan(ClientData data, Tcl_Interp *interp, int objc,
             plan.owner.thread != Tcl_GetCurrentThread()) {
             throw Error("HANDLE", "chat plan belongs to another command, interpreter or thread");
         }
+#ifdef TCLLLAMA_STATIC_MTMD
+        const bool visual = !plan.images.empty();
+        std::shared_ptr<VisionExecution> vision;
+#else
+        constexpr bool visual = false;
+#endif
         const auto *model = plan.owner.model.get();
         auto *busy = tclllama_chat_model_busy(interp, plan.owner.identity, model);
         if (!busy) {
@@ -1808,6 +2000,9 @@ int tclllama_generate_plan(ClientData data, Tcl_Interp *interp, int objc,
         const std::unique_ptr<bool, decltype(release)> operation(busy, release);
         *busy = true;
 
+        const int64_t started = ggml_time_us();
+        int64_t cancelled_at = 0;
+        Tcl_Obj *projector = nullptr;
         Tcl_Obj *dict = nullptr;
         Tcl_Obj *control = nullptr;
         Tcl_Obj *events = nullptr;
@@ -1816,6 +2011,8 @@ int tclllama_generate_plan(ClientData data, Tcl_Interp *interp, int objc,
             Tcl_Obj **target = nullptr;
             if (key == "-options") {
                 target = &dict;
+            } else if (key == "-projector") {
+                target = &projector;
             } else if (key == "-control" || key == "-events") {
                 int count = 0;
                 if (Tcl_ListObjLength(interp, objv[i + 1], &count) != TCL_OK || !count) {
@@ -1830,6 +2027,18 @@ int tclllama_generate_plan(ClientData data, Tcl_Interp *interp, int objc,
             }
             *target = objv[i + 1];
         }
+        if (visual != (projector != nullptr)) {
+            throw Error("MODALITY", visual ? "visual plans require -projector" :
+                "textual plans do not accept -projector");
+        }
+#ifdef TCLLLAMA_STATIC_MTMD
+        if (visual) {
+            vision = tclllama_vision_acquire(interp, projector, plan.owner.identity);
+            if (!vision) {
+                return TCL_ERROR;
+            }
+        }
+#endif
         const auto *vocab = llama_model_get_vocab(model);
         auto options = generation_options(interp, dict, vocab);
         const TclValue sampling(options.native.sampling ? options.native.sampling : Tcl_NewObj());
@@ -1837,6 +2046,13 @@ int tclllama_generate_plan(ClientData data, Tcl_Interp *interp, int objc,
         if (options.policy != "structured" && options.policy != "literal" &&
             options.policy != "flatSpecial") {
             throw Error("INPUT", "unknown chat tokenization policy");
+        }
+        if (visual) {
+            if (options.policy_explicit) {
+                throw Error("MODALITY", "visual plans use their typed MTMD tokenization policy");
+            }
+            options.policy = "mtmd";
+            options.native.diagnostics = true;
         }
         if (options.policy == "structured" && !plan.structured) {
             throw Error("UNSUPPORTED", "choose an explicit flat tokenization policy for this plan");
@@ -1856,6 +2072,17 @@ int tclllama_generate_plan(ClientData data, Tcl_Interp *interp, int objc,
         size_t sequence = 0;
         size_t last_view = 0;
         const int view_interval = std::max(8, (options.native.max_tokens + 15) / 16);
+        std::unique_ptr<TclValue> prepared;
+        /** @brief Invoke a Tcl callback and verify all public operation handles before resuming. */
+        const auto callback = [&](Tcl_Obj *prefix, Tcl_Obj *argument) {
+            const int code = generation_callback(interp, plan, prefix, argument);
+#ifdef TCLLLAMA_STATIC_MTMD
+            if (code == TCL_OK && !tclllama_vision_alive(vision.get())) {
+                return fail(interp, "GENERATE", "HANDLE", "projector deleted in generation callback");
+            }
+#endif
+            return code;
+        };
         // Pass the decoded output count to Tcl and preserve the callback completion code.
         // A successful false reply clears keep. A malformed Boolean is a control error.
         const auto poll = [&](int generated, bool &keep) {
@@ -1864,7 +2091,7 @@ int tclllama_generate_plan(ClientData data, Tcl_Interp *interp, int objc,
                 return TCL_OK;
             }
             const TclValue count(Tcl_NewIntObj(generated));
-            const int code = generation_callback(interp, plan, control, count.value);
+            const int code = callback(control, count.value);
             if (code != TCL_OK) {
                 return code;
             }
@@ -1873,6 +2100,9 @@ int tclllama_generate_plan(ClientData data, Tcl_Interp *interp, int objc,
                 return fail(interp, "GENERATE", "CONTROL", "control must return a Tcl boolean");
             }
             keep = decision != 0;
+            if (!keep) {
+                cancelled_at = ggml_time_us();
+            }
             return TCL_OK;
         };
         bool keep = true;
@@ -1883,7 +2113,28 @@ int tclllama_generate_plan(ClientData data, Tcl_Interp *interp, int objc,
         if (!keep) {
             progress.reason = "cancelled";
         } else {
-            const auto ids = plan_token_ids(plan, options.policy, nullptr);
+            std::vector<llama_token> ids;
+            int visual_rows = 0;
+            std::function<int(llama_context *)> native_prefill;
+#ifdef TCLLLAMA_STATIC_MTMD
+            if (vision) {
+                const auto before_prepare = ggml_time_us();
+                const int code = tclllama_vision_build(interp, *vision, visual_parts(plan));
+                progress.prepare_us = ggml_time_us() - before_prepare;
+                if (code != TCL_OK) {
+                    return code;
+                }
+                visual_rows = tclllama_vision_rows(*vision);
+                prepared.reset(new TclValue(tclllama_vision_diagnostics(*vision)));
+                /** @brief Use the same prepared native chunks to fill the disposable decoder. */
+                native_prefill = [&](llama_context *context) {
+                    return tclllama_vision_prefill(interp, *vision, context, poll, progress);
+                };
+            } else
+#endif
+            {
+                ids = plan_token_ids(plan, options.policy, nullptr);
+            }
             common_params_sampling resolved;
             common_sampling_add_preserved_tokens(resolved, vocab, plan.restrictions.preserved);
             for (const auto id : options.stop_ids) {
@@ -1927,15 +2178,22 @@ int tclllama_generate_plan(ClientData data, Tcl_Interp *interp, int objc,
                 put_index(event.value, "pendingUtf8", response.pending_utf8());
                 put_message(event.value, response.project(false), false);
                 last_view = response.visible();
-                return generation_callback(interp, plan, events, event.value);
+                return callback(events, event.value);
             };
-            const int code = tclllama_decode_plan(interp, model, ids, options.native,
+            const int code = tclllama_decode_plan(interp, model, ids, visual_rows, native_prefill, options.native,
                 std::move(grammar), classify, poll, observe, progress);
             if (code != TCL_OK) {
                 return code;
             }
         }
 
+#ifdef TCLLLAMA_STATIC_MTMD
+        if (vision) {
+            const auto release_start = ggml_time_us();
+            tclllama_vision_release_chunks(*vision);
+            progress.release_us += ggml_time_us() - release_start;
+        }
+#endif
         // --- P3. Finalize the parser after disposable native resources were released
         // EOF resolves hidden marker prefixes without changing how generation ended.
         response.scan(true);
@@ -1960,7 +2218,7 @@ int tclllama_generate_plan(ClientData data, Tcl_Interp *interp, int objc,
         const TclValue result(Tcl_NewDictObj());
         const TclValue prefill(Tcl_NewDictObj());
         put_index(prefill.value, "rows", progress.rows);
-        put_index(prefill.value, "positions", progress.rows);
+        put_index(prefill.value, "positions", progress.positions);
         put_index(prefill.value, "batches", progress.batches);
         put_index(prefill.value, "n_ctx", progress.context);
         put_index(prefill.value, "n_batch", progress.batch);
@@ -1978,12 +2236,41 @@ int tclllama_generate_plan(ClientData data, Tcl_Interp *interp, int objc,
         put_index(result.value, "buffered_bytes", response.buffered());
         put_index(result.value, "parser_bytes", response.visible());
         put_message(result.value, message, complete);
+        if (options.native.diagnostics) {
+            const TclValue metrics(Tcl_NewDictObj());
+            put_index(metrics.value, "prepare_us", progress.prepare_us);
+            put_index(metrics.value, "encode_us", progress.encode_us);
+            put_index(metrics.value, "prefill_us", progress.prefill_us);
+            put_index(metrics.value, "generation_us", progress.generation_us);
+            put_index(metrics.value, "release_us", progress.release_us);
+            if (cancelled_at) {
+                put_index(metrics.value, "cancelObserved_us", cancelled_at - started);
+                put_index(metrics.value, "cancelToResult_us", ggml_time_us() - cancelled_at);
+            }
+            put(metrics.value, "logitsSha256", new_text(progress.logits_sha256));
+            const TclValue generated(Tcl_NewListObj(0, nullptr));
+            for (const auto id : progress.generated_ids) {
+                append(generated.value, Tcl_NewIntObj(id));
+            }
+            put(metrics.value, "generatedIds", generated.value);
+            if (visual) {
+                const TclValue slots(Tcl_NewListObj(0, nullptr));
+                for (const auto slot : progress.image_slots) {
+                    append(slots.value, Tcl_NewIntObj(slot));
+                }
+                put(metrics.value, "imageSlots", slots.value);
+                if (prepared) {
+                    put(metrics.value, "prepared", prepared->value);
+                }
+            }
+            put(result.value, "diagnostics", metrics.value);
+        }
         if (events) {
             const TclValue event(Tcl_DuplicateObj(result.value));
             put(event.value, "event", Tcl_NewStringObj("done", -1));
             put_index(event.value, "sequence", ++sequence);
             put_index(event.value, "pendingUtf8", response.pending_utf8());
-            const int code = generation_callback(interp, plan, events, event.value);
+            const int code = callback(events, event.value);
             if (code != TCL_OK) {
                 return code;
             }

@@ -641,6 +641,7 @@ ac_header_c_list=
 ac_subst_vars='LTLIBOBJS
 TCL_SHLIB_SUFFIX
 TCL_INCLUDE_SPEC
+STATIC_MTMD
 STATIC_COMMON
 llama_build_path
 LLAMA_ARCHIVES
@@ -765,6 +766,7 @@ with_tcl8
 with_llama
 with_llama_build
 enable_static_common
+enable_static_mtmd
 with_tclinclude
 enable_threads
 enable_shared
@@ -1405,6 +1407,8 @@ Optional Features:
   --enable-FEATURE[=ARG]  include FEATURE [ARG=yes]
   --enable-static-common  use the pinned llama-common static PIC CPU build
                           (Linux ELF, opt-in)
+  --enable-static-mtmd    link pinned MTMD into the --enable-static-common CPU
+                          profile
   --enable-threads        build with threads (default: on)
   --enable-shared         build and link with shared libraries (default: on)
   --enable-stubs          build and link with stub libraries. Always true for
@@ -5642,6 +5646,25 @@ case $STATIC_COMMON in #(
   *) :
     as_fn_error $? "--enable-static-common accepts only yes or no" "$LINENO" 5 ;;
 esac
+# Check whether --enable-static-mtmd was given.
+if test ${enable_static_mtmd+y}
+then :
+  enableval=$enable_static_mtmd; STATIC_MTMD="$enableval"
+else case e in #(
+  e) STATIC_MTMD=no ;;
+esac
+fi
+
+case $STATIC_MTMD in #(
+  yes|no) :
+     ;; #(
+  *) :
+    as_fn_error $? "--enable-static-mtmd accepts only yes or no" "$LINENO" 5 ;;
+esac
+if test "$STATIC_MTMD" = yes && test "$STATIC_COMMON" != yes
+then :
+  as_fn_error $? "--enable-static-mtmd requires --enable-static-common" "$LINENO" 5
+fi
 if test "$STATIC_COMMON" = yes
 then :
 
@@ -5652,7 +5675,7 @@ then :
     { printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking the pinned static PIC common build" >&5
 printf %s "checking the pinned static PIC common build... " >&6; }
     "$SHELL" "$srcdir/scripts/static_common_manifest.sh" \
-        "$llama_path" "$llama_build_path" "$CXX" >conftest.static-common ||
+        "$llama_path" "$llama_build_path" "$CXX" "$STATIC_MTMD" >conftest.static-common ||
         as_fn_error $? "invalid llama.cpp build for --enable-static-common; see BUILDING.md" "$LINENO" 5
     { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: verified" >&5
 printf "%s\n" "verified" >&6; }
@@ -9429,6 +9452,7 @@ printf %s "checking for tclsh... " >&6; }
     fi
     { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: ${TCLSH_PROG}" >&5
 printf "%s\n" "${TCLSH_PROG}" >&6; }
+
 
 
 

@@ -14,7 +14,9 @@
 #ifndef TCLLLAMA_CHAT_RENDER_H
 #define TCLLLAMA_CHAT_RENDER_H
 
+#include <cstdint>
 #include <functional>
+#include <string>
 #include <memory>
 #include <vector>
 
@@ -46,6 +48,7 @@ struct TextGenerationOptions {
     int batch_threads = 0;
     int max_tokens = 0;
     Tcl_Obj *sampling = nullptr;
+    bool diagnostics = false; ///< Copy native timing, IDs and final prefill logits digest.
     llama_token excluded_control = LLAMA_TOKEN_NULL; ///< Resolved incompatible framing ID.
 };
 
@@ -59,6 +62,15 @@ struct TextGenerationProgress {
     int generated = 0;
     llama_token sampled_stop_id = LLAMA_TOKEN_NULL;
     const char *reason = nullptr;
+    int positions = 0;
+    std::vector<llama_token> generated_ids;
+    std::vector<int> image_slots;
+    std::string logits_sha256;
+    int64_t prepare_us = 0;
+    int64_t encode_us = 0;
+    int64_t prefill_us = 0;
+    int64_t generation_us = 0;
+    int64_t release_us = 0;
 };
 
 /**
@@ -72,10 +84,12 @@ bool *tclllama_chat_model_busy(Tcl_Interp *interp, LlamaModelOwner *owner,
     const llama_model *model);
 
 /**
- * @brief Execute the native portion of one text plan.
+ * @brief Execute the native portion of one disposable plan.
  * @param[in,out] interp Owning Tcl interpreter and diagnostic destination.
  * @param[in] model Retained decoder-only model locked by the caller.
- * @param[in] prompt Nonempty native token IDs of the selected policy.
+ * @param[in] prompt Native token IDs for a textual plan.
+ * @param[in] visual_rows Validated row and position count for a visual plan.
+ * @param[in] prefill Optional visual prefill using already prepared native chunks.
  * @param[in] options Validated numeric options and borrowed sampling dictionary.
  * @param[in] grammar Owned native grammar to consume, or null.
  * @param[in] classify Set a terminal reason for an ID to skip its decode.
@@ -87,14 +101,15 @@ bool *tclllama_chat_model_busy(Tcl_Interp *interp, LlamaModelOwner *owner,
  * before returning or unwinding, including if a callback deletes a command.
  */
 int tclllama_decode_plan(Tcl_Interp *interp, const llama_model *model,
-    const std::vector<llama_token> &prompt, const TextGenerationOptions &options,
+    const std::vector<llama_token> &prompt, int visual_rows,
+    const std::function<int(llama_context *)> &prefill, const TextGenerationOptions &options,
     std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)> grammar,
     const std::function<const char *(llama_token)> &classify,
     const std::function<int(int, bool &)> &checkpoint,
     const std::function<int(llama_token)> &observe, TextGenerationProgress &progress);
 
 /**
- * @brief Run llama::generate_plan plan ?-options dict? ?-control prefix? ?-events prefix?.
+ * @brief Run llama::generate_plan plan ?-projector handle? ?-options dict? ?-control prefix? ?-events prefix?.
  * @param[in] data Unused Tcl client data.
  * @param[in,out] interp Owning interpreter and result destination.
  * @param[in] objc Number of command words.

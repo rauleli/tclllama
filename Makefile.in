@@ -18,6 +18,7 @@ LLAMA_DIR = @LLAMA_DIR@
 LLAMA_ARCHIVES = @LLAMA_ARCHIVES@
 LLAMA_BUILD_DIR = @llama_build_path@
 STATIC_COMMON = @STATIC_COMMON@
+STATIC_MTMD = @STATIC_MTMD@
 CFLAGS = @CFLAGS@
 CFLAGS_DEFAULT = @CFLAGS_DEFAULT@
 CFLAGS_WARNING = @CFLAGS_WARNING@
@@ -32,7 +33,8 @@ PKG_LIB_FILE = @PKG_LIB_FILE@
 
 BUILD_DIR = .
 PKG_INSTALL_DIR = $(DESTDIR)$(libdir)/$(PACKAGE_NAME)$(PACKAGE_VERSION)
-NATIVE_INSTALL_FILES = native-build.txt LICENSE.tclllama LICENSE.llama.cpp LICENSE.nlohmann-json
+MTMD_INSTALL_FILES = LICENSE.stb-image LICENSE.miniaudio LICENSE.mtmd-sha256 LICENSE.mtmd-rotate-bits
+NATIVE_INSTALL_FILES = native-build.txt LICENSE.tclllama LICENSE.llama.cpp LICENSE.nlohmann-json $(MTMD_INSTALL_FILES)
 SHLIB = $(PKG_LIB_FILE)
 SHA256_SHLIB = sha256$(TCL_SHLIB_SUFFIX)
 SHA256_FAULTS = $(BUILD_DIR)/sha256-faults
@@ -54,10 +56,19 @@ NATIVE_LINK_FLAGS = -Wl,-z,defs,-z,text,--version-script=$(NATIVE_EXPORTS) \
 	-Wl,--require-defined=tclllama_common_chat_entry
 NATIVE_LINK_INPUTS = $(NATIVE_EXPORTS) native-build.txt
 NATIVE_CHECK = check-static-common
+ifeq ($(STATIC_MTMD),yes)
+VISION_OBJS = $(BUILD_DIR)/vision_media.o
+VISION_HEADER = $(srcdir)/generic/vision_media.h
+CHAT_FLAGS += -DTCLLLAMA_STATIC_MTMD
+CHAT_VISION_FLAGS = -DTCLLLAMA_STATIC_MTMD
+ENGINE_ARCHIVES += $(LLAMA_BUILD_DIR)/tools/mtmd/libmtmd.a \
+	$(LLAMA_BUILD_DIR)/vendor/hash/libvendor-hash.a
+NATIVE_LINK_FLAGS += -Wl,--require-defined=mtmd_helper_bitmap_init_from_buf
+endif
 endif
 
 OBJS = $(BUILD_DIR)/tclllama.o \
-	$(SCHEMA_OBJS) $(BUILD_DIR)/schema_adapter.o $(CHAT_OBJS)
+	$(SCHEMA_OBJS) $(BUILD_DIR)/schema_adapter.o $(CHAT_OBJS) $(VISION_OBJS)
 
 COMMON_FLAGS = $(CPPFLAGS) $(CFLAGS) $(PKG_CFLAGS) \
 	-DUSE_TCL_STUBS -I. $(TCL_INCLUDE_SPEC) \
@@ -86,24 +97,32 @@ $(SHLIB): $(OBJS) $(ENGINE_ARCHIVES) $(NATIVE_LINK_INPUTS) Makefile | $(NATIVE_C
 ifeq ($(STATIC_COMMON),yes)
 check-static-common:
 	@manifest=$$($(SHELL) "$(srcdir)/scripts/static_common_manifest.sh" \
-		"$(LLAMA_DIR)" "$(LLAMA_BUILD_DIR)" "$(CXX)") && \
+		"$(LLAMA_DIR)" "$(LLAMA_BUILD_DIR)" "$(CXX)" "$(STATIC_MTMD)") && \
 		printf '%s\n' "$$manifest" | cmp -s native-build.txt - || \
-		{ echo "Static common inputs changed. Re-run configure after rebuilding llama-common." >&2; exit 1; }
+		{ echo "Static native inputs changed. Re-run configure after rebuilding the engine." >&2; exit 1; }
 
 $(BUILD_DIR)/static_common.o: $(srcdir)/generic/static_common.cpp Makefile | check-static-common
 	$(CXX) $(COMMON_FLAGS) -std=c++17 -fvisibility=hidden -c $< -o $@
 
 $(CHAT_OBJS): $(BUILD_DIR)/%.o: $(srcdir)/generic/%.cpp \
 		$(srcdir)/generic/chat_input.h $(srcdir)/generic/chat_parser.h \
-		$(srcdir)/generic/chat_render.h Makefile
-	$(CXX) $(COMMON_FLAGS) -std=c++17 -fvisibility=hidden -c $< -o $@
+		$(srcdir)/generic/chat_render.h $(VISION_HEADER) Makefile
+	$(CXX) $(COMMON_FLAGS) $(CHAT_VISION_FLAGS) -std=c++17 -fvisibility=hidden -c $< -o $@
 
 .PHONY: check-static-common
 endif
 
+ifeq ($(STATIC_MTMD),yes)
+$(BUILD_DIR)/vision_media.o: $(srcdir)/generic/vision_media.cpp $(VISION_HEADER) \
+		$(LLAMA_DIR)/vendor/stb/stb_image.h $(LLAMA_DIR)/tools/mtmd/mtmd.h Makefile
+	$(CXX) $(COMMON_FLAGS) -std=c++17 -fvisibility=hidden \
+		-I$(LLAMA_DIR)/tools/mtmd -isystem $(LLAMA_DIR)/vendor/stb -c $< -o $@
+endif
+
 $(BUILD_DIR)/tclllama.o: $(srcdir)/generic/tclllama.c \
 		$(srcdir)/generic/stream_buffer.h $(srcdir)/generic/sampling_guard.h \
-		$(srcdir)/generic/schema_adapter.h $(srcdir)/generic/chat_render.h tclllama_version.h
+		$(srcdir)/generic/schema_adapter.h $(srcdir)/generic/chat_render.h $(VISION_HEADER) \
+		tclllama_version.h Makefile
 	$(CXX) $(COMMON_FLAGS) $(CHAT_FLAGS) -std=c++11 -x c++ -c $< -o $@
 
 $(BUILD_DIR)/sha256.o: $(srcdir)/generic/sha256.c
@@ -131,6 +150,18 @@ ifeq ($(STATIC_COMMON),yes)
 	install -m 644 "$(LLAMA_DIR)/LICENSE" $(PKG_INSTALL_DIR)/LICENSE.llama.cpp
 	cat "$(srcdir)/generic/static_common_notices.txt" >> $(PKG_INSTALL_DIR)/LICENSE.llama.cpp
 	install -m 644 "$(LLAMA_DIR)/licenses/LICENSE-jsonhpp" $(PKG_INSTALL_DIR)/LICENSE.nlohmann-json
+ifeq ($(STATIC_MTMD),yes)
+	awk '/^This software is available under 2 licenses/{copy=1} copy && !/^\*\//{print}' \
+		"$(LLAMA_DIR)/vendor/stb/stb_image.h" > "$(PKG_INSTALL_DIR)/LICENSE.stb-image"
+	awk '/^This software is available as a choice/{copy=1} copy && !/^\*\//{print}' \
+		"$(LLAMA_DIR)/vendor/miniaudio/miniaudio.h" > "$(PKG_INSTALL_DIR)/LICENSE.miniaudio"
+	test -s "$(PKG_INSTALL_DIR)/LICENSE.stb-image"
+	test -s "$(PKG_INSTALL_DIR)/LICENSE.miniaudio"
+	install -m 644 "$(LLAMA_DIR)/vendor/hash/sha256/LICENSE" "$(PKG_INSTALL_DIR)/LICENSE.mtmd-sha256"
+	install -m 644 "$(LLAMA_DIR)/vendor/hash/rotate-bits/LICENSE.md" "$(PKG_INSTALL_DIR)/LICENSE.mtmd-rotate-bits"
+else
+	rm -f $(addprefix $(PKG_INSTALL_DIR)/,$(MTMD_INSTALL_FILES))
+endif
 else
 	rm -f $(addprefix $(PKG_INSTALL_DIR)/,$(NATIVE_INSTALL_FILES))
 endif
@@ -146,7 +177,7 @@ uninstall:
 clean:
 	rm -f $(OBJS) $(addprefix $(BUILD_DIR)/native-,$(addsuffix .o,$(SCHEMA_NAMES))) \
 		$(BUILD_DIR)/static_common.o $(BUILD_DIR)/chat_input.o $(BUILD_DIR)/chat_parser.o \
-		$(BUILD_DIR)/chat_render.o \
+		$(BUILD_DIR)/chat_render.o $(BUILD_DIR)/vision_media.o \
 		$(SHLIB) $(BUILD_DIR)/sha256.o $(SHA256_SHLIB) $(SHA256_FAULTS)
 
 distclean: clean

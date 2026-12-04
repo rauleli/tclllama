@@ -394,8 +394,9 @@ test chat-render-3.3 {closed forms, invalid history and quotas leave no dependen
     lappend issues [lindex [dict get $options -errorcode] end]
 } -cleanup {
     llama::model_free $model
-} -result [list INPUT INPUT INPUT UNSUPPORTED INPUT INPUT LIMIT \
-    INPUT TEMPLATE UNSUPPORTED INPUT LIMIT LIMIT LIMIT]
+} -result [list INPUT INPUT INPUT \
+    [expr {[llength [info commands ::llama::image_create]] ? "HANDLE" : "UNSUPPORTED"}] \
+    INPUT INPUT LIMIT INPUT TEMPLATE UNSUPPORTED INPUT LIMIT LIMIT LIMIT]
 
 test chat-render-3.4 {Qwen parallel tool history enforces order and unique IDs} \
     -constraints QWEN -setup {

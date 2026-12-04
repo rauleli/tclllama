@@ -15,13 +15,17 @@
 #define TCLLLAMA_CHAT_INPUT_H
 
 #include <cstddef>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <tcl.h>
 
 #include "chat.h"
+
+struct mtmd_bitmap;
 
 /* ========================================================================
  * Namespace: tclllama_chat
@@ -70,9 +74,12 @@ struct Error : std::runtime_error {
         std::runtime_error(message), reason(category) {}
 };
 
-/** @brief Own every field of a validated text render request. */
+/** @brief Own every field of a validated chat render request. */
 struct Request {
     common_chat_templates_inputs inputs;
+#ifdef TCLLLAMA_STATIC_MTMD
+    std::vector<std::shared_ptr<const mtmd_bitmap>> images;
+#endif
     std::string variant = "default";
     std::string template_source;
     std::string tail = "prefix";
@@ -111,12 +118,13 @@ void validate_json(std::string_view text, bool require_object);
 
 /**
  * @brief Copy Tcl conversation and options into native chat structures.
+ * @param[in,out] interp Interpreter used to resolve local image commands.
  * @param[in] messages Borrowed Tcl list of message dictionaries.
  * @param[in] options Borrowed closed dictionary, or null for defaults.
  * @return Owned and validated render request.
  * @throws Error Invalid input, JSON, modality, or a quota violation.
  */
-Request read_request(Tcl_Obj *messages, Tcl_Obj *options);
+Request read_request(Tcl_Interp *interp, Tcl_Obj *messages, Tcl_Obj *options);
 
 } // namespace tclllama_chat
 
