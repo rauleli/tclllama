@@ -315,6 +315,27 @@ test cancellation-1.2 {Immediate cancellation preserves prefill and no token acc
     }
 } -result {cancelled {} 0 0 1}
 
+test cancellation-telemetry-1.1 {Legacy preparation belongs to the measured prefill} \
+        -constraints model -body {
+    set h [llama::init $::env(TCLLLAMA_TEST_MODEL) 512]
+    try {
+        set expected [llength [llama::tokenize $h Hello]]
+        set result [llama::generate $h Hello -control {controlUntil 0} -details 1]
+        set metrics [dict get [llama::info $h] telemetry]
+        set errorCode [catch {llama::generate $h {A different prompt} -control badControl} message options]
+        set after [dict get [llama::info $h] telemetry]
+        llama::clear_cache $h
+        list [dict get $result reason] [expr {[dict get $metrics n_eval] == $expected}] \
+            [dict get $metrics n_gen] [expr {[string is wideinteger -strict [dict get $metrics prepare_us]]
+                && [dict get $metrics prepare_us] >= 0 && [dict get $metrics t_eval_ms] >= 0
+                && [dict get $metrics t_gen_ms] >= 0}] \
+            $errorCode [dict get $options -errorcode] [expr {$after eq $metrics}] \
+            [dict get [llama::info $h] telemetry prepare_us]
+    } finally {
+        llama::free $h
+    }
+} -result {cancelled 1 0 1 1 {TCLLLAMA GENERATION control_error} 1 0}
+
 # Force setup to fail after init and verify controlledSequences releases its handle.
 test cancellation-helper-1.1 {Failed sequence fixture setup releases its context handle} \
     -constraints model -body {

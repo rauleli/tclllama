@@ -303,6 +303,30 @@ test vision-generate-4.1 {cancel after native projection and before its embeddin
         [dict get $result diagnostics imageSlots] $::visionGenerateTest::events
 } -result {cancelled 5 {} {{done cancelled}}}
 
+test vision-generate-telemetry-1.1 {Projection can finish without committing image rows} \
+    -constraints visual -body {
+    set ::visionGenerateTest::checks 0
+    set cancelled [llama::generate_plan $plan -projector $projector -options $execution \
+        -control {::visionGenerateTest::poll 5 0}]
+    set normal [llama::generate_plan $plan -projector $projector -options $execution]
+    set prefill [dict get $normal prefill]
+    set valid 1
+    foreach result [list $normal $cancelled] {
+        foreach key {prepare_us context_create_us encode_us prefill_us generation_us release_us} {
+            set value [dict get $result diagnostics $key]
+            if {![string is wideinteger -strict $value] || $value < 0} {
+                set valid 0
+            }
+        }
+    }
+    set load [dict get [$projector info] load_us]
+    list $valid [expr {[string is wideinteger -strict $load] && $load >= 0}] \
+        [dict get $prefill rows] [dict get $prefill text_tokens] [dict get $prefill image_rows] \
+        [dict get $prefill n_threads] [dict get $cancelled status] \
+        [dict get $cancelled prefill text_tokens] [dict get $cancelled prefill image_rows] \
+        [expr {[dict get $cancelled diagnostics encode_us] > 0}]
+} -result {1 1 156 28 128 2 cancelled 5 0 1}
+
 test vision-generate-4.2 {cancel after a generated token with provisional visible output} \
     -constraints visual -body {
     set ::visionGenerateTest::checks 0

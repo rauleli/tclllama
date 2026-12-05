@@ -2113,14 +2113,13 @@ int tclllama_generate_plan(ClientData data, Tcl_Interp *interp, int objc,
         if (!keep) {
             progress.reason = "cancelled";
         } else {
+            const int64_t start_prepare = ggml_time_us();
             std::vector<llama_token> ids;
             int visual_rows = 0;
             std::function<int(llama_context *)> native_prefill;
 #ifdef TCLLLAMA_STATIC_MTMD
             if (vision) {
-                const auto before_prepare = ggml_time_us();
                 const int code = tclllama_vision_build(interp, *vision, visual_parts(plan));
-                progress.prepare_us = ggml_time_us() - before_prepare;
                 if (code != TCL_OK) {
                     return code;
                 }
@@ -2180,6 +2179,7 @@ int tclllama_generate_plan(ClientData data, Tcl_Interp *interp, int objc,
                 last_view = response.visible();
                 return callback(events, event.value);
             };
+            progress.prepare_us = ggml_time_us() - start_prepare;
             const int code = tclllama_decode_plan(interp, model, ids, visual_rows, native_prefill, options.native,
                 std::move(grammar), classify, poll, observe, progress);
             if (code != TCL_OK) {
@@ -2218,11 +2218,17 @@ int tclllama_generate_plan(ClientData data, Tcl_Interp *interp, int objc,
         const TclValue result(Tcl_NewDictObj());
         const TclValue prefill(Tcl_NewDictObj());
         put_index(prefill.value, "rows", progress.rows);
+        put_index(prefill.value, "text_tokens", progress.rows - progress.image_rows);
+        put_index(prefill.value, "image_rows", progress.image_rows);
         put_index(prefill.value, "positions", progress.positions);
         put_index(prefill.value, "batches", progress.batches);
         put_index(prefill.value, "n_ctx", progress.context);
         put_index(prefill.value, "n_batch", progress.batch);
         put_index(prefill.value, "n_ubatch", progress.ubatch);
+        if (progress.context > 0) {
+            put_index(prefill.value, "n_threads", progress.threads);
+            put_index(prefill.value, "n_threads_batch", progress.batch_threads);
+        }
         put_index(prefill.value, "reserved", options.native.max_tokens);
         put(prefill.value, "policy", new_text(options.policy));
         put(result.value, "prefill", prefill.value);
@@ -2238,14 +2244,15 @@ int tclllama_generate_plan(ClientData data, Tcl_Interp *interp, int objc,
         put_message(result.value, message, complete);
         if (options.native.diagnostics) {
             const TclValue metrics(Tcl_NewDictObj());
-            put_index(metrics.value, "prepare_us", progress.prepare_us);
-            put_index(metrics.value, "encode_us", progress.encode_us);
-            put_index(metrics.value, "prefill_us", progress.prefill_us);
-            put_index(metrics.value, "generation_us", progress.generation_us);
-            put_index(metrics.value, "release_us", progress.release_us);
+            put(metrics.value, "prepare_us", Tcl_NewWideIntObj(progress.prepare_us));
+            put(metrics.value, "context_create_us", Tcl_NewWideIntObj(progress.context_create_us));
+            put(metrics.value, "encode_us", Tcl_NewWideIntObj(progress.encode_us));
+            put(metrics.value, "prefill_us", Tcl_NewWideIntObj(progress.prefill_us));
+            put(metrics.value, "generation_us", Tcl_NewWideIntObj(progress.generation_us));
+            put(metrics.value, "release_us", Tcl_NewWideIntObj(progress.release_us));
             if (cancelled_at) {
-                put_index(metrics.value, "cancelObserved_us", cancelled_at - started);
-                put_index(metrics.value, "cancelToResult_us", ggml_time_us() - cancelled_at);
+                put(metrics.value, "cancelObserved_us", Tcl_NewWideIntObj(cancelled_at - started));
+                put(metrics.value, "cancelToResult_us", Tcl_NewWideIntObj(ggml_time_us() - cancelled_at));
             }
             put(metrics.value, "logitsSha256", new_text(progress.logits_sha256));
             const TclValue generated(Tcl_NewListObj(0, nullptr));

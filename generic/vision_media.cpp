@@ -198,6 +198,7 @@ struct Projector : Handle {
     VisionModel owner;
     std::unique_ptr<mtmd_context, decltype(&mtmd_free)> context{nullptr, mtmd_free};
     int threads;
+    int64_t load_us = 0; ///< Elapsed native projector initialization wall time.
     std::string model_name;
     std::string model_source;
     std::string projector_name;
@@ -439,6 +440,7 @@ static int projector_command(ClientData data, Tcl_Interp *interp, int objc, Tcl_
     auto *info = Tcl_NewDictObj();
     put(info, "backend", Tcl_NewStringObj("cpu", -1));
     put(info, "threads", Tcl_NewIntObj(handle->threads));
+    put(info, "load_us", Tcl_NewWideIntObj(handle->load_us));
     put(info, "vision", Tcl_NewBooleanObj(true));
     put(info, "opened", Tcl_NewBooleanObj(true));
     put(info, "structuralCompatible", Tcl_NewBooleanObj(true));
@@ -778,7 +780,9 @@ int tclllama_projector_open(ClientData, Tcl_Interp *interp, int objc, Tcl_Obj *c
     params.warmup = false;
     params.print_timings = false;
     params.n_threads = threads;
+    const int64_t start_load = ggml_time_us();
     handle->context.reset(mtmd_init_from_file(path.c_str(), native_model, params));
+    handle->load_us = ggml_time_us() - start_load;
     if (!handle->context || !mtmd_support_vision(handle->context.get())) {
         return fail(interp, "PROJECTOR", "MTMD could not open a compatible visual projector");
     }
@@ -1233,6 +1237,7 @@ int tclllama_vision_prefill(Tcl_Interp *interp, VisionExecution &execution,
         progress.positions = next;
         progress.batches += (static_cast<int>(entry.rows) + progress.batch - 1) / progress.batch;
         if (entry.slot >= 0) {
+            progress.image_rows += static_cast<int>(entry.rows);
             progress.image_slots.push_back(entry.slot);
         }
         if (i == 0 && tclllama_vision_fault(interp, "vision_after_prefill")) {

@@ -20,6 +20,8 @@ that the consolidated public release has been published.
 
 ### Added
 
+- Add opt-in preselection token logprobs to ordinary generation and legacy
+  chat, with byte pieces, bounded alternatives, and a per-sample callback.
 - Native single-text embeddings through `llama::embedding_context_create` and
   `llama::embed`, using llama.cpp encoder/decoder evaluation and sequence
   pooling, with optional L2 normalization. Generation contexts retain their

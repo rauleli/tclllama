@@ -148,6 +148,40 @@ test context-configuration-1.2 {Native defaults and model characteristics preser
 # Use two contexts on one model. Reject a YaRN request that would mutate training metadata and
 # reject incompatible cache bytes on the sibling. Check requested settings after state restore,
 # memory edit and snapshot replacement.
+test context-configuration-model-1.1 {Loaded model inspection needs no context} \
+        -constraints model -body {
+    set model [llama::model_load $::env(TCLLLAMA_TEST_MODEL)]
+    set context {}
+    try {
+        set descriptor [llama::info $model]
+        rename $model ::renamedInspectionModel
+        set model ::renamedInspectionModel
+        set renamed [llama::info $model]
+        set context [llama::context_create $model 512]
+        set inspected [llama::info $context]
+        set load [dict get $inspected model load_us]
+        set equal 1
+        foreach key {model model_size model_desc model_n_params n_vocab} {
+            if {[dict get $descriptor $key] ne [dict get $inspected $key]} {
+                set equal 0
+            }
+        }
+        set busy [catch {llama::model_free $model}]
+        rename $model {}
+        list $equal [expr {$descriptor eq $renamed}] [dict exists $descriptor context] \
+            [expr {[string is wideinteger -strict $load] && $load >= 0}] \
+            $busy [catch {llama::info $model}] [expr {[dict get [llama::info $context] model] eq
+                [dict get $descriptor model]}]
+    } finally {
+        if {$context ne {}} {
+            llama::context_free $context
+        }
+        if {[llength [info commands $model]]} {
+            llama::model_free $model
+        }
+    }
+} -result {1 1 0 1 1 1 1}
+
 test context-configuration-1.3 {Independent context settings survive native and snapshot restoration and memory edits} -constraints model -body {
     set m [llama::model_load $::env(TCLLLAMA_TEST_MODEL)]
     set a [llama::context_create $m 512 -options {

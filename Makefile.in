@@ -60,7 +60,6 @@ ifeq ($(STATIC_MTMD),yes)
 VISION_OBJS = $(BUILD_DIR)/vision_media.o
 VISION_HEADER = $(srcdir)/generic/vision_media.h
 CHAT_FLAGS += -DTCLLLAMA_STATIC_MTMD
-CHAT_VISION_FLAGS = -DTCLLLAMA_STATIC_MTMD
 ENGINE_ARCHIVES += $(LLAMA_BUILD_DIR)/tools/mtmd/libmtmd.a \
 	$(LLAMA_BUILD_DIR)/vendor/hash/libvendor-hash.a
 NATIVE_LINK_FLAGS += -Wl,--require-defined=mtmd_helper_bitmap_init_from_buf
@@ -107,7 +106,7 @@ $(BUILD_DIR)/static_common.o: $(srcdir)/generic/static_common.cpp Makefile | che
 $(CHAT_OBJS): $(BUILD_DIR)/%.o: $(srcdir)/generic/%.cpp \
 		$(srcdir)/generic/chat_input.h $(srcdir)/generic/chat_parser.h \
 		$(srcdir)/generic/chat_render.h $(VISION_HEADER) Makefile
-	$(CXX) $(COMMON_FLAGS) $(CHAT_VISION_FLAGS) -std=c++17 -fvisibility=hidden -c $< -o $@
+	$(CXX) $(COMMON_FLAGS) $(CHAT_FLAGS) -std=c++17 -fvisibility=hidden -c $< -o $@
 
 .PHONY: check-static-common
 endif
@@ -121,6 +120,7 @@ endif
 
 $(BUILD_DIR)/tclllama.o: $(srcdir)/generic/tclllama.c \
 		$(srcdir)/generic/stream_buffer.h $(srcdir)/generic/sampling_guard.h \
+		$(srcdir)/generic/token_logprobs.h \
 		$(srcdir)/generic/schema_adapter.h $(srcdir)/generic/chat_render.h $(VISION_HEADER) \
 		tclllama_version.h Makefile
 	$(CXX) $(COMMON_FLAGS) $(CHAT_FLAGS) -std=c++11 -x c++ -c $< -o $@

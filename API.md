@@ -136,7 +136,7 @@ accepted as an alias for `model`; both preserve the engine/model default.
 `llama::info` reports `context_kind embedding` and the effective native pooling
 and attention settings.
 
-`llama::embed handle text ?-normalize none|l2? ?-format list|f32le? ?-add_special boolean? ?-parse_special boolean?`
+`llama::embed handle text ?-normalize none|l2? ?-format list|f32le? ?-add_special boolean? ?-parse_special boolean? ?-details boolean?`
 tokenizes one nonempty Tcl string, evaluates it natively and returns a Tcl list
 of finite output-dimension floating-point values. Special-token defaults match
 `llama::tokenize`: add specials and do not parse special spellings. Input is
@@ -173,7 +173,7 @@ header. The byte array owns its bytes independently of the context.
 `llama::info $handle` reports the output dimension at the nested key
 `model n_embd_out`.
 
-`llama::embed_batch handle texts ?-normalize none|l2? ?-format list|f32le? ?-add_special boolean? ?-parse_special boolean?`
+`llama::embed_batch handle texts ?-normalize none|l2? ?-format list|f32le? ?-add_special boolean? ?-parse_special boolean? ?-details boolean?`
 evaluates multiple texts using distinct native sequence IDs and one `llama_encode` or
 `llama_decode` call for the whole collection. Returned vectors preserve input
 order; repeated text values are allowed. An empty list returns an empty list
@@ -191,6 +191,13 @@ ready, and any conversion error releases the partial list.
 The same normalization and tokenization options as `llama::embed` apply to all
 items. With `-format f32le`, each result list element is an independent Tcl
 ByteArray with the same per-vector format described above.
+
+Both embedding commands accept `-details true`. The result contains
+`output` in the usual representation and a `telemetry` dictionary.
+`inputs` counts evaluated texts and `input_tokens` counts their total evaluated
+tokens, including inserted specials. An empty batch returns an empty output
+and four zero metrics. Errors keep their Tcl diagnostics and return no detail
+dictionary. See [Operation metrics](#operation-metrics) for timing boundaries.
 
 The repository includes `tests/embeddings_benchmark.tcl`, which compares
 individual calls against native batches of 2, 4 and 8 texts. It writes TSV to
@@ -462,7 +469,7 @@ context/sequence restore could not be reconciled with the binding's logical
 state; eligible restores may synchronize positions and use fresh sampling
 after new input is decoded. `llama::clear_cache` or a complete tclllama
 snapshot restore also clears the flag. The `model` subdictionary contains
-GGUF/model properties:
+loaded-model properties:
 
 ```tcl
 set info [llama::info $handle]
@@ -477,10 +484,16 @@ and recurrent/hybrid/diffusion flags, BOS/EOS/EOT token IDs, and tokenizer
 add-BOS/add-EOS/add-SEP flags. Scalar metadata strings such as `architecture`,
 `name`, `description`, `basename`, `finetune`, `size_label`, `tokenizer_model`
 and `tokenizer_pre` are included only if present in the model. `model_desc`,
-vocabulary count, file size and parameter count remain at their existing
-top-level keys to avoid duplicate fields. Negative special-token IDs are the
+vocabulary count, logical model size and parameter count remain at their existing
+top-level keys. `llama::info $model` accepts a live `model_load` handle and
+returns those four keys and the same `model` dictionary without allocating a
+context. Its `model load_us` field records the original native load call and is
+shared by all contexts of that owner. Native `model_size` counts logical tensor
+bytes. Use Tcl file size for bytes on disk. Negative special-token IDs are the
 native API's sentinel for an unavailable token. Training context describes the
-model metadata; top-level `n_ctx` is the effective runtime context.
+model metadata. Top-level `n_ctx` is the effective runtime context.
+`n_ctx_available` retains the binding's requested capacity minus its current
+logical position. Use `context effective` for the native capacity getters.
 
 `llama::init` also accepts `-options` before or after the optional positional
 context size. Its dictionary keys are `n_threads` (1–256), `n_threads_batch`
@@ -498,6 +511,42 @@ the handle and persist for later calls, matching the current implementation.
 Whether these should instead be per-call settings remains an open API decision.
 Initialization options and defaults are listed in the preceding paragraph;
 unsupported legacy keys are rejected.
+
+### Operation metrics
+
+Durations are monotonic wall-clock intervals measured by the binding. Fields
+ending in `_us` are integer microseconds, while legacy `_ms` fields are
+floating-point milliseconds. Zero can indicate an unentered phase or work
+below clock resolution. Counts describe work on the calling interpreter and
+handle. CPU profiles are characterized. Native performance counters
+configured by `no_perf` are independent.
+
+| Source | Counts and duration boundaries |
+|---|---|
+| `info model load_us`, `$projector info load_us` | One successful native model load or MTMD initialization. Filesystem checks, registration and later calls are outside this interval. Reused owners retain the original load measurement. |
+| `info $ctx telemetry` for `generate` or `chat` | `prepare_us` covers input preparation through the sampling update and any reset before prefill. `n_eval` counts tokens submitted for that call's prompt, including added specials. `t_eval_ms` covers prompt decode. `n_gen` counts ordinary decoded output tokens. `t_gen_ms` covers the output loop, including callbacks and final flush. Existing rate fields derive from the counts and times. Successful calls publish the sample together. An error preserves the prior sample. Explicit cache clear and native context replacement operations that reset telemetry clear the sample. |
+| `embed` or `embed_batch -details true` | `prepare_us` covers validation, tokenization, batch preparation and initial memory clear after switch parsing. `embedding_us` covers the native evaluation and extraction into owned floats, including synchronization by the native getter. Normalization, serialization and final memory cleanup are outside those intervals. |
+| `generate_plan` diagnostics | `prepare_us` covers plan inputs, restrictions and sampler preparation after the initial control check. `context_create_us` covers the disposable native context constructor. `prefill_us` covers text prefill including its checkpoints or, on MTMD, the native text and image decode intervals. `encode_us` covers MTMD projection only. `generation_us` covers the output loop and its callbacks. `release_us` covers destruction of the disposable native context, sampler and any chunks before the terminal event. |
+
+Phase intervals in a plan do not overlap. Cancellation latencies
+`cancelObserved_us` and `cancelToResult_us` span stages and are separate
+observations. A cancel result counts only completed prefill rows and decoded
+output tokens. For example, encode can finish before cancellation even when
+zero image rows reach prefill. Normal termination or cancellation does not
+close persistent model, context or projector handles. Plan error paths
+preserve Tcl completion options and use scoped cleanup, with no terminal
+metric dictionary on those paths. A terminal callback can itself fail after
+receiving a result, in which case its error propagates. For persistent calls
+measure explicit handle release, resident occupancy and total call latency
+in Tcl. These CPU intervals do not force extra device synchronization.
+
+Catalog code can consume declared GGUF metadata and descriptor pages directly.
+Use model/context queries for loaded recipe properties and effective capacity.
+Device memory and logical model size are inputs to admission estimates. Measure
+resident process memory, peak loading usage, active leases and TTL in Tcl.
+Combine these sources in the consumer when applying policy, deriving
+end-to-end timing, or converting to a service contract. Count load time only
+when the consumer actually loads an owner.
 
 ## Inference continuity (current implementation)
 
@@ -760,6 +809,77 @@ The control-token rule is broader than EOG and may stop at other control tokens;
 the fixed set of textual markers cannot cover every model convention.
 
 
+### Token logprobs
+
+Ordinary text generation and legacy chat accept these call-local switches
+in the conventional, advanced textual and advanced MTMD CPU builds:
+
+```tcl
+llama::generate $ctx $prompt -logprobs true -top_logprobs 5 -max_tokens 32
+llama::chat $ctx $messages -logprobs true -logprob_callback $observer
+```
+
+- `-logprobs boolean` defaults to false. When true, the command returns the
+  usual detailed result with an additional `logprobs` list. It leaves the
+  context's persistent sampling options unchanged.
+- `-top_logprobs N` defaults to zero and accepts 0 through 20. Zero reports
+  the selected token only. Positive values require `-logprobs true`.
+- `-logprob_callback commandPrefix` optionally receives one record at each
+  completed sample. It requires `-logprobs true` and a nonempty Tcl list.
+  The returned list also retains each record.
+
+Each record has `index` (zero-based sample ordinal), `stage`, `decoded`,
+`token` (the selected token) and `alternatives` (up to N ranked entries).
+Each token entry contains a native integer `id`, a `bytes` Tcl ByteArray
+and double values `probability` and `logprob`. The log probability uses the
+natural logarithm. Its probability can underflow to zero while the log
+probability remains finite. Top entries are ordered by decreasing score
+with ascending ID as the tie break. The top list can include the selected
+token. Its probabilities use the full finite support as denominator,
+including candidates outside the list. Masked IDs are omitted from the
+ranking.
+
+`stage model_logits` means the original model row. With GBNF or JSON Schema,
+`stage grammar_masked_logits` means the row after the binding's native grammar
+stage, before bias, history penalties, temperature or candidate filters.
+The binding computes a stable log-softmax from that stage. Greedy,
+categorical selection and existing strategies still use their configured
+selection paths. For example, greedy decoding can choose a token whose
+preselection probability is below one. The selected ID can also differ from
+the highest-ranked ID because of bias or sampling. This API reports no
+post-filter probability and adds no sampling or acceptance step.
+
+Sampled terminal IDs, including native EOG, controls, explicit stop IDs and a
+token that completes a text stop marker, have `decoded false` and a `reason`.
+Decoded samples have `decoded true`. Context and token limits and cancellation
+between samples generate no additional records. ByteArrays remain usable
+after the call or context teardown. A token piece can contain only part of a
+UTF-8 scalar or bytes the legacy text stream filters or replaces.
+
+The observer runs after decode or terminal classification, on the owning
+interpreter thread while the context is busy. Its sample ordinals are
+independent of the fragment boundaries passed to `-callback`. For example,
+two sample records can supply bytes for one text fragment. Callback errors
+propagate with their Tcl options. A successful observer that deletes the
+active handle stops generation safely. Previously delivered text and
+records remain with the caller.
+
+Observation allows up to 4096 requested output tokens and a vocabulary of
+up to 1,048,576 IDs. It caps each piece at 4096 bytes and the total copied
+piece payload at 2 MiB, counting selected and ranked copies. Bounds, malformed
+scores and unavailable native data cause an error rather than a partial
+successful observation result. Observation costs a copied float row and a
+vocabulary scan with a bounded top-N heap per sample. Observation errors
+use `{TCLLLAMA GENERATION logprob_input}`, `logprob_distribution`,
+`logprob_limit` or `logprob_callback_error` as applicable. Tcl conversions,
+native sampling and callback completion use their own diagnostics. The
+normal output and sampler result contract apply when observation is off.
+
+Plans, FIM and multi-sequence generation retain their existing APIs.
+The future A10 adapter owns text-fragment alignment, terminal filtering,
+JSON-safe conversion and any reference-specific clipping. It can consume
+the per-sample records directly to associate IDs, bytes and scores.
+
 ## Loading and command reference
 
 Package loading rejects a conflicting provided version or an occupied
@@ -793,7 +913,7 @@ The package registers these public commands:
 | `llama::chat handle messages ?switches?` | Format messages and generate a response. |
 | `llama::tokenize handle text ?-add_special boolean? ?-parse_special boolean?` | Return token IDs using llama.cpp tokenization flags; omitted flags retain legacy defaults. |
 | `llama::detokenize handle token_list ?-native? ?-remove_special boolean? ?-unparse_special boolean?` | Keep legacy per-token text by default, or return native detokenized bytes explicitly. |
-| `llama::info handle` | Return model, context, sampling and telemetry dictionaries. |
+| `llama::info handle` | Describe a loaded model or report model, context, sampling and telemetry for a context handle. |
 | `llama::get_context handle` | Return the current `n_past` token position. |
 | `llama::memory_info handle` | Inspect native sequence 0 position bounds and shift capability. |
 | `llama::memory_truncate handle position` | Remove a sequence 0 suffix and reset sampler history. |
@@ -1180,8 +1300,9 @@ promised; the branches remain in one native context.
 `llama::model_meta $model count` returns the native metadata entry count;
 `keys` lists keys, `get $key` retrieves a scalar string, and `index $i` returns
 `{key value}`. Missing scalar keys and out-of-range indices are errors. These
-commands require a model handle from `model_load`; `info` remains available for
-context handles. The native scalar interface is not a general GGUF array reader.
+commands require a model handle from `model_load`. Use `info` with either a
+loaded model or a context for model descriptors, and `gguf` for typed values
+declared in the file.
 
 For typed, read-only inspection of GGUF metadata without loading a `llama_model`
 or creating an inference context, use a separate file handle:
@@ -1191,6 +1312,7 @@ set gguf [llama::gguf_open model.gguf]
 set info [llama::gguf $gguf info]
 set architecture [llama::gguf $gguf get general.architecture]
 set first_tokens [llama::gguf $gguf get tokenizer.ggml.tokens -offset 0 -limit 20]
+set first_tensors [llama::gguf $gguf tensors -limit 20]
 llama::gguf_close $gguf
 ```
 
@@ -1205,6 +1327,19 @@ a scalar, and `get $key ?-offset n? ?-limit n?` returns `{type array
 element_type count offset values}` for an array. Offset defaults to zero,
 limit defaults to 100, and each query is capped at 10,000 returned items.
 Use `info key_count` or the array's `count` to learn the total before paging.
+
+`llama::gguf $handle tensors ?-offset n? ?-limit n?` returns a list of
+descriptors in GGUF file order. Each dictionary contains `name`, `type`
+(the GGML storage type), `shape` (four native dimensions in axis order,
+padded with ones), `bytes` (logical payload bytes, excluding alignment padding)
+and `offset` (bytes relative to `info data_offset`). The pin does not expose
+the original serialized rank. Offsets and limits for paging count descriptors
+and use the same defaults and cap as `keys`. Use `info tensor_count` as the
+page total. Offset equal to the count and zero limit return an empty page.
+An offset beyond the count is an error. Each descriptor is copied into Tcl
+and remains usable after closing the handle. The read-only file parser skips
+tensor payloads. A descriptor page does not validate that those bytes are
+present or establish that a model can load.
 
 The type names distinguish all GGUF scalar and array element types: `uint8`,
 `int8`, `uint16`, `int16`, `uint32`, `int32`, `uint64`, `int64`, `float32`,
@@ -1456,6 +1591,86 @@ blocked and explicit snapshot restore or clear is needed. Truncate before
 copying when appropriate. This follows from the existing capacity/pending
 contracts; it is not an assertion that copying allocates free KV capacity.
 
+## Fill-in-the-middle generation
+
+```tcl
+llama::fim prepare modelHandle prefix suffix
+llama::fim generate modelHandle prefix suffix ?-options dict? ?-control commandPrefix?
+```
+
+Both operations accept a live `model_load` handle in all three CPU profiles.
+The admitted policy is single-file StarCoder2 PSM, with `starcoder2`
+architecture, `gpt2` BPE, the `starcoder` pretokenizer and its canonical
+prefix, suffix, middle, padding and end-of-text controls. The binding rejects
+other architectures, incompatible control vocabularies, automatic EOS and
+recognized repository framing variants. The presence of three FIM IDs alone
+does not establish compatibility.
+
+Each argument is independent Tcl text, with a limit of 64 KiB after conversion
+to standard UTF-8. Empty literals are valid. NUL and unpaired surrogates are
+errors. Tokenization turns off both automatic specials and parsing of control
+spellings. The binding checks that content did not produce a reserved ID.
+It then constructs the exact sequence below. BOS appears only when the
+admitted vocabulary requests it. EOS is never appended to the input.
+
+```text
+[BOS if requested] FIM_PRE prefix-IDs FIM_SUF suffix-IDs FIM_MID
+```
+
+`prepare` returns `policy`, `prompt_ids`, `framing` (control IDs keyed by
+role), `prefix_tokens` and `suffix_tokens`. It creates no context and retains
+no plan. It can describe input beyond the budget of an inference call.
+
+`generate` accepts these keys in `-options`:
+
+| Key | Default and accepted range |
+|---|---|
+| `n_ctx` | Smaller of 4096 and the training context. Explicit values are 1 through the smaller of 32768 and the training context. |
+| `n_batch`, `n_ubatch` | 512 and the native microbatch clipped to the batch. Explicit values are 1–2048. The microbatch must fit in the batch. |
+| `n_threads`, `n_threads_batch` | Native defaults. Explicit values are 1–256. Supplying only `n_threads` sets both thread counts. |
+| `max_tokens` | 64. Explicit values are 1–4096. |
+| `sampling` | Call-local native sampling dictionary. Excludes `grammar`, `json_schema` and `num_predict`. |
+| `infill` | Boolean, default false. True adds the pinned infill filter after candidate filtering and before temperature and final selection. It requires `top_k` in 1–128, disables neither EOS nor controls, and is incompatible with Mirostat and Adaptive-P. |
+
+The default sampler uses ordinary native selection. PSM framing itself does
+not require the optional infill filter. The filter can change EOG selection
+and merge token probabilities. Both requested and effective sequence capacity
+must fit the entire frame plus the output reservation. Inputs are never
+silently truncated.
+
+The result contains `insertion` as a Tcl ByteArray of native decoded pieces,
+`generated_ids`, `generated_tokens`, `reason`, `sampler`, `prepared` (the
+same diagnostics as `prepare`), `prefill` and `telemetry`. The insertion
+contains generated bytes only. Caller-supplied prefix and suffix are outside
+the result bytes and can be joined by the application. The ByteArray preserves
+partial UTF-8 if generation stops across a scalar boundary. Use
+`encoding convertfrom utf-8` when the application has established text
+integrity. Output is limited to 256 KiB.
+
+Reasons are `eog`, `control_token`, `token_limit` and `cancelled`.
+Terminal sampled IDs are reported separately as `sampled_stop_id` and do
+not enter decoded output or its count. `prefill` counts only successfully
+evaluated `rows` and reports `requested_n_ctx` and output `reserved`.
+Effective `n_ctx` (per sequence), `n_batch`, `n_ubatch`, `n_threads` and
+`n_threads_batch` are present after allocation. The copied `telemetry`
+values are monotonic wall microseconds with the same phase boundaries as
+[Operation metrics](#operation-metrics). The model is already loaded.
+
+The control prefix is called synchronously with the number of decoded output
+tokens, before creating the context, at prefill batch boundaries and before
+sampling. False cancels at that checkpoint. Tcl callback errors and other
+completion codes propagate. The model is retained and busy during execution.
+A callback can rename it. Deletion aborts safely before further native work.
+The context and sampler are disposable. All result values remain usable after
+the model is freed. Binding errors use `{TCLLLAMA ADVANCED FIM REASON}`;
+wrong argument counts use Tcl's usual error code.
+
+See `examples/fim.tcl` for a standalone caller. The native formatter has been
+checked against the pinned StarCoder2 vocabulary using a synthetic decoder.
+Useful insertion with trained StarCoder2 weights remains unverified. The
+future `suffix` adapter can pass the two literals and use `insertion` as the
+generated middle. It owns model selection, option mapping and transport policy.
+
 ## Advanced text chat plans
 
 The Linux ELF TEA profile configured with `--enable-static-common` adds
@@ -1687,10 +1902,14 @@ control IDs retain their terminal behavior.
 
 The result has `message`, `status`, `reason`, `generated_tokens`,
 `buffered_bytes`, `parser_bytes` and `prefill`. When sampling hits a terminal
-ID, `sampled_stop_id` records it. `prefill` contains `rows`, `positions`,
-`batches`, effective `n_ctx`, `n_batch`, `n_ubatch`, output `reserved`
-and tokenization `policy`. Effective capacities are zero when cancellation
-precedes context allocation.
+ID, `sampled_stop_id` records it. `prefill` contains successfully evaluated
+`rows`, `text_tokens`, `image_rows`, `positions` and `batches`, effective
+`n_ctx` (sequence capacity), `n_batch`, `n_ubatch`, output `reserved` and
+tokenization `policy`. The two row counts add up to `rows`. Text counts
+include inserted specials. Effective `n_threads` and `n_threads_batch` are
+reported once a context exists. Earlier cancellation leaves zero capacities
+and omits thread counts. For a text plan, opt in to phase timing with
+`diagnostics true` in `-options`.
 
 `generated_tokens` counts successfully decoded output IDs, including
 preserved control IDs and any marker lookahead. EOG, an explicit stop ID and
@@ -1822,7 +2041,7 @@ working memory usage.
 
 Opening checks the visual GGUF declaration and the extent of its tensor
 data, then asks MTMD to load it against the retained decoder and check
-the projection width. `info` returns `backend`, `threads`, `vision`,
+the projection width. `info` returns `backend`, `threads`, `load_us`, `vision`,
 `opened`, `structuralCompatible`, `embeddingWidth`, `mrope`, and
 `nonCausal`. It also returns copied `modelName`, `modelSource`,
 `projectorName`, `projectorSource`, and `projectorType` metadata where
@@ -1932,9 +2151,9 @@ checkpoint. Existing event rules and Tcl return options apply.
 
 `diagnostics` copies `generatedIds` (successfully decoded output IDs),
 `logitsSha256` (native final prefill float bytes, empty before a full
-prefill), and `prepare_us`, `encode_us`, `prefill_us`, `generation_us`,
-`release_us`. Visual prefill time excludes encode. Release time measures
-the disposable native context, sampler and chunks. A cancelled operation
+prefill), and `prepare_us`, `context_create_us`, `encode_us`, `prefill_us`,
+`generation_us`, `release_us`. See [Operation metrics](#operation-metrics)
+for the precise phase boundaries. A cancelled operation
 reports `cancelObserved_us` from invocation start to the false callback
 reply, and `cancelToResult_us` from that reply to result construction.
 Visual diagnostics additionally include the copied `prepared` metadata
@@ -2026,9 +2245,8 @@ local decoder models do not validate inference for those other architectures.
 Previously exposed dimensions, encoder/decoder and recurrent/hybrid/diffusion
 flags and 64-bit size/count fields are retained without duplicate commands.
 
-`model_meta` remains a scalar metadata interface. A complete GGUF reader with
-arrays/types would be a distinct facility using native gguf APIs and is not
-implemented here. Model characteristics, raw GGUF strings and effective context
+`model_meta` remains a scalar metadata interface. Use the separate read-only `gguf` file handle for
+typed arrays and tensor descriptors. Model characteristics, raw GGUF strings and effective context
 properties are different kinds of information; detection is not inference
 support. Quantized/BF16 KV caches, recurrent rollback, MoE cache parameters,
 MTP ctx_type and complex callbacks remain pending/model-specific. Embedding

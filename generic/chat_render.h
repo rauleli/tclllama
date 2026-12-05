@@ -48,7 +48,9 @@ struct TextGenerationOptions {
     int batch_threads = 0;
     int max_tokens = 0;
     Tcl_Obj *sampling = nullptr;
-    bool diagnostics = false; ///< Copy native timing, IDs and final prefill logits digest.
+    bool diagnostics = false; ///< Copy native IDs and the final prefill logits digest.
+    bool infill = false; ///< Add the validated FIM sampler before final selection.
+    const char *error_stage = "GENERATE"; ///< Constant Tcl error category.
     llama_token excluded_control = LLAMA_TOKEN_NULL; ///< Resolved incompatible framing ID.
 };
 
@@ -57,6 +59,9 @@ struct TextGenerationProgress {
     int context = 0;
     int batch = 0;
     int ubatch = 0;
+    int threads = 0;
+    int batch_threads = 0;
+    int image_rows = 0;
     int rows = 0;
     int batches = 0;
     int generated = 0;
@@ -67,6 +72,7 @@ struct TextGenerationProgress {
     std::vector<int> image_slots;
     std::string logits_sha256;
     int64_t prepare_us = 0;
+    int64_t context_create_us = 0;
     int64_t encode_us = 0;
     int64_t prefill_us = 0;
     int64_t generation_us = 0;
@@ -83,8 +89,9 @@ struct TextGenerationProgress {
 bool *tclllama_chat_model_busy(Tcl_Interp *interp, LlamaModelOwner *owner,
     const llama_model *model);
 
+#ifdef TCLLLAMA_STATIC_COMMON
 /**
- * @brief Execute the native portion of one disposable plan.
+ * @brief Execute one disposable text, FIM or visual decoder invocation.
  * @param[in,out] interp Owning Tcl interpreter and diagnostic destination.
  * @param[in] model Retained decoder-only model locked by the caller.
  * @param[in] prompt Native token IDs for a textual plan.
@@ -107,6 +114,7 @@ int tclllama_decode_plan(Tcl_Interp *interp, const llama_model *model,
     const std::function<const char *(llama_token)> &classify,
     const std::function<int(int, bool &)> &checkpoint,
     const std::function<int(llama_token)> &observe, TextGenerationProgress &progress);
+#endif
 
 /**
  * @brief Run llama::generate_plan plan ?-projector handle? ?-options dict? ?-control prefix? ?-events prefix?.

@@ -1,18 +1,37 @@
-/*
- * gguf_fixture.cpp -- Small deterministic GGUF metadata fixture generator.
+/**
+ * ========================================================================
+ * @file gguf_fixture.cpp
+ * @brief Write a GGUF metadata and tensor descriptor fixture.
+ * Project: Tcl-Llama
+ * Module: Binding regression tests
+ * License: MIT (repository LICENSE).
  *
- * Purpose: exercise gguf.h readers without model weights or inference.
- * Public interface: executable path argument, which is written as a GGUF file.
- * Requirements: the pinned ggml public GGUF API and the project's native build.
- * The project license applies.
+ * Description: Write a deterministic GGUF metadata and descriptor fixture.
+ * Public API: gguf-fixture output.gguf.
+ * Dependencies: Public GGML and GGUF APIs from the pinned llama.cpp build.
+ * Files: The executable writes the caller-selected fixture path.
+ * Lifecycle: Native contexts are scoped to the executable.
+ * Restrictions: The output contains no tensor payloads.
+ * ========================================================================
  */
-
-#include "gguf.h"
 
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 
+#include "ggml.h"
+#include "gguf.h"
+
+/**
+ * @brief Write a deterministic GGUF header with typed metadata and tensor descriptors.
+ * @param[in] argc Two command-line words are required.
+ * @param[in] argv Borrowed program name and output pathname.
+ * @retval 0 The fixture was written.
+ * @retval 1 Native allocation or writing failed.
+ * @retval 2 The pathname argument is missing or there are extra words.
+ * The executable owns both native contexts for the duration of the call.
+ * No tensor storage is allocated or written.
+ */
 int main(int argc, char **argv) {
     if (argc != 2) {
         std::fprintf(stderr, "usage: gguf-fixture output.gguf\n");
@@ -20,7 +39,9 @@ int main(int argc, char **argv) {
     }
 
     gguf_context *ctx = gguf_init_empty();
-    if (!ctx) return 1;
+    if (!ctx) {
+        return 1;
+    }
 
     gguf_set_val_u8(ctx, "test.scalar.u8", UINT8_MAX);
     gguf_set_val_i8(ctx, "test.scalar.i8", INT8_MIN);
@@ -62,7 +83,19 @@ int main(int argc, char **argv) {
     gguf_set_arr_data(ctx, "test.array.f64", GGUF_TYPE_FLOAT64, f64, 2);
     gguf_set_arr_data(ctx, "test.array.empty", GGUF_TYPE_INT16, NULL, 0);
 
-    const bool written = gguf_write_to_file(ctx, argv[1], false);
+    ggml_context *tensors = ggml_init({2 * ggml_tensor_overhead(), nullptr, true});
+    if (!tensors) {
+        gguf_free(ctx);
+        return 1;
+    }
+    ggml_tensor *first = ggml_new_tensor_2d(tensors, GGML_TYPE_F32, 3, 2);
+    ggml_set_name(first, "test.tensor.f32");
+    gguf_add_tensor(ctx, first);
+    ggml_tensor *second = ggml_new_tensor_2d(tensors, GGML_TYPE_Q4_0, 32, 2);
+    ggml_set_name(second, "test.tensor.q4_0");
+    gguf_add_tensor(ctx, second);
+    const bool written = gguf_write_to_file(ctx, argv[1], true);
+    ggml_free(tensors);
     gguf_free(ctx);
     return written ? 0 : 1;
 }

@@ -143,13 +143,41 @@ test gguf-1.4 {Array ranges are bounded and report the requested offset} -body {
         [dict get $slice values] [llength $keys]
 } -result {2 1 18446744073709551615 2}
 
-# Check GGUF version, reported key count, positive alignment and the fixture zero tensor count.
+# Check GGUF version, reported key count, positive alignment and the fixture tensor count.
 test gguf-1.5 {Info and key enumeration report native counts} -body {
     set info [llama::gguf $::gguf info]
     set keys [llama::gguf $::gguf keys]
     list [dict get $info version] [expr {[dict get $info key_count] == [llength $keys]}] \
         [expr {[dict get $info alignment] > 0}] [dict get $info tensor_count]
-} -result {3 1 1 0}
+} -result {3 1 1 2}
+
+# Compare copied descriptors against the synthetic header with no tensor payload.
+test gguf-tensors-1.1 {Tensor pages report GGML shapes, bytes and aligned data offsets} -body {
+    set first [lindex [llama::gguf $::gguf tensors -limit 1] 0]
+    set second [lindex [llama::gguf $::gguf tensors -offset 1] 0]
+    set result {}
+    foreach entry [list $first $second] {
+        lappend result [lmap key {name type shape bytes offset} {dict get $entry $key}]
+    }
+    list $result [expr {[llama::gguf $::gguf tensors] eq [list $first $second]}] \
+        [expr {[file size $::fixturePath] == [dict get [llama::gguf $::gguf info] data_offset]}]
+} -result {{{test.tensor.f32 f32 {3 2 1 1} 24 0} {test.tensor.q4_0 q4_0 {32 2 1 1} 36 32}} 1 1}
+
+test gguf-tensors-1.2 {Tensor pages reject invalid bounds and survive handle closure} -body {
+    set handle [llama::gguf_open $::fixturePath]
+    try {
+        set page [llama::gguf $handle tensors -offset 1]
+        set empty [list [llama::gguf $handle tensors -offset 2] [llama::gguf $handle tensors -limit 0]]
+        set rejected {}
+        foreach args {{-offset 3} {-offset -1} {-limit 10001} {-limit 1.5}
+                {-offset 18446744073709551616} {-limit 1 -limit 0} {-invalid 1} {-offset}} {
+            lappend rejected [catch {llama::gguf $handle tensors {*}$args}]
+        }
+    } finally {
+        llama::gguf_close $handle
+    }
+    list $empty $rejected [dict get [lindex $page 0] bytes] [catch {llama::gguf $handle tensors}]
+} -result {{{} {}} {1 1 1 1 1 1 1 1} 36 1}
 
 # Reject missing keys, scalar ranges, invalid bounds and switches, and NUL in key or path.
 # Verify the zero-limit slice is empty.

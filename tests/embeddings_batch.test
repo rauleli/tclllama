@@ -327,6 +327,46 @@ test embeddings-batch-native-1.3 {Empty lists are no-ops; invalid batches preser
     }
 } -result {0 1 1 1 1 1}
 
+test embeddings-telemetry-1.1 {Per-call details preserve vectors and count successful inputs once} \
+        -constraints embeddingModel -body {
+    set model [llama::model_load $::env(TCLLLAMA_TEST_EMBEDDING_MODEL)]
+    set context {}
+    try {
+        set context [llama::embedding_context_create $model 512 -options {
+            pooling_type model attention_type model n_threads 2 n_batch 64 n_ubatch 64 n_seq_max 2
+        }]
+        set text {A short text.}
+        set tokens [llength [llama::tokenize $context $text]]
+        set single [llama::embed $context $text -details 1 -format f32le]
+        set texts [list $text $text]
+        set batch [llama::embed_batch $context $texts -details 1]
+        set empty [llama::embed_batch $context {} -details 1]
+        set valid 1
+        foreach result [list $single $batch $empty] {
+            foreach key {prepare_us embedding_us} {
+                set value [dict get $result telemetry $key]
+                if {![string is wideinteger -strict $value] || $value < 0} {
+                    set valid 0
+                }
+            }
+        }
+        list $valid [expr {[dict get $single output] eq [llama::embed $context $text -format f32le]}] \
+            [expr {[dict get $batch output] eq [llama::embed_batch $context $texts]}] \
+            [dict get $single telemetry inputs] [dict get $batch telemetry inputs] \
+            [expr {[dict get $single telemetry input_tokens] == $tokens &&
+                [dict get $batch telemetry input_tokens] == 2 * $tokens}] \
+            [dict get $empty output] [dict values [dict get $empty telemetry]] \
+            [catch {llama::embed $context $text -details invalid}] \
+            [catch {llama::embed_batch $context $texts -details 1 -details 0}] \
+            [catch {llama::embed_batch $context [list $text {}] -details 1}]
+    } finally {
+        if {$context ne {}} {
+            llama::context_free $context
+        }
+        llama::model_free $model
+    }
+} -result {1 1 1 1 2 1 {} {0 0 0 0} 1 1 1}
+
 # Use explicit causal MEAN on the decoder. Require two vectors of dimension 2048, agreement with
 # individual results at 1e-4 and n_past zero.
 test embeddings-batch-native-1.4 {Decoder-only causal contexts batch independent sequences} \

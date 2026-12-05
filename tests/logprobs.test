@@ -1,0 +1,389 @@
+#!/usr/bin/env tclsh
+# ========================================================================
+# logprobs.test -- Observe ordinary generation without changing sampling
+# Project: Tcl-Llama
+# Module: Binding regression tests
+# License: MIT (repository LICENSE).
+#
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Check preselection probabilities, byte pieces, terminal records, streaming,
+#    seeded non-interference and recovery.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest suite. Reports case outcomes on stdout.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest 2 and one installed CPU profile of Tcl-Llama.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Reads caller-selected local GGUF fixtures. Creates no cache files.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    TCLLLAMA_TEST_FIM_MODEL selects the zero-weight StarCoder2 FIM fixture.
+#    TCLLLAMA_TEST_DECODER_MODEL selects the synthetic 279-token Llama decoder.
+#    TCLLLAMA_TEST_LOGPROB_TRAINED optionally selects a trained text decoder.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh tests/logprobs.test package-directory ?tcltest-options?
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    P1 selects the installed package and fixtures. P2 runs selected assertions.
+#    P3 returns a failing exit status if Tcltest counted any failures.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Run in a dedicated interpreter. Test-specific IDs are fixture contracts.
+#
+# ========================================================================
+
+# --- P1. Initialize the harness
+set packageDir [file normalize [lindex $argv 0]]
+package require tcltest 2
+::tcltest::configure {*}[lrange $argv 1 end]
+set argv {}
+set argc 0
+namespace import ::tcltest::test
+lappend auto_path $packageDir
+package require -exact tclllama 0.1.0
+foreach {constraint variable} {
+    zero TCLLLAMA_TEST_FIM_MODEL
+    byte TCLLLAMA_TEST_DECODER_MODEL
+    trained TCLLLAMA_TEST_LOGPROB_TRAINED
+} {
+    ::tcltest::testConstraint $constraint [expr {[info exists ::env($variable)] &&
+        [file isfile $::env($variable)]}]
+}
+
+##########
+# captureLogprob
+#
+# Description: Store the exact observation dictionary received during generation.
+# Syntax: captureLogprob record
+# Arguments: record - One copied token logprob record.
+# Returns: The updated capture list.
+# Errors: Tcl list operation errors propagate.
+# Side effects: Appends to ::logprobRecords and ::logprobTrace.
+proc captureLogprob {record} {
+    lappend ::logprobRecords $record
+    lappend ::logprobTrace [list token [dict get $record index]]
+}
+
+##########
+# captureLogprobText
+#
+# Description: Store one legacy text fragment for later concatenation.
+# Syntax: captureLogprobText fragment
+# Arguments: fragment - One Tcl text fragment.
+# Returns: The updated capture list.
+# Errors: Tcl list operation errors propagate.
+# Side effects: Appends to ::logprobText and ::logprobTrace.
+proc captureLogprobText {fragment} {
+    lappend ::logprobText $fragment
+    lappend ::logprobTrace [list text $fragment]
+}
+
+##########
+# logprobContinue
+#
+# Description: Cancel when one token has been decoded.
+# Syntax: logprobContinue count
+# Arguments: count - The number of tokens decoded in this call.
+# Returns: Whether generation may continue.
+# Errors: Tcl numeric comparison errors propagate.
+# Side effects: None.
+proc logprobContinue {count} {
+    return [expr {$count < 1}]
+}
+
+##########
+# rejectLogprob
+#
+# Description: Supply an observer error with a test-owned diagnostic.
+# Syntax: rejectLogprob record
+# Arguments: record - Unused observation dictionary.
+# Returns: TCL_ERROR.
+# Errors: TEST LOGPROBS CALLBACK.
+# Side effects: None.
+proc rejectLogprob {record} {
+    return -code error -errorcode {TEST LOGPROBS CALLBACK} {observer rejected the sample}
+}
+
+##########
+# retireLogprobHandle
+#
+# Description: Delete the active context during a token callback.
+# Syntax: retireLogprobHandle handle record
+# Arguments: handle - Active context command. record - Unused observation dictionary.
+# Returns: The empty result after successful deletion.
+# Errors: Tcl rename errors propagate.
+# Side effects: Deletes the context command during a preserved native operation.
+proc retireLogprobHandle {handle record} {
+    rename $handle {}
+}
+
+##########
+# logprobContext
+#
+# Description: Load a local fixture and its single-sequence CPU context.
+# Syntax: logprobContext variable
+# Arguments: variable - Environment variable naming the fixture.
+# Returns: Owned context handle.
+# Errors: Propagates model load and context creation errors.
+# Side effects: Creates one model owner and Tcl context on success.
+proc logprobContext {variable} {
+    return [llama::init $::env($variable) 512 -options {
+        n_gpu_layers 0 n_threads 2 n_threads_batch 2
+    }]
+}
+
+# --- P2. Exercise the generation entry points
+test logprobs-1.1 {Raw stage is uniform despite bias, and ties sort by ID}     -constraints zero -setup {
+    set handle [logprobContext TCLLLAMA_TEST_FIM_MODEL]
+} -body {
+    set result [llama::generate $handle hello -max_tokens 1 -logprobs true -top_logprobs 20         -options {temperature 0 logit_bias {125 100 0 suppress}}]
+    set record [lindex [dict get $result logprobs] 0]
+    set chosen [dict get $record token]
+    set ids [lmap entry [dict get $record alternatives] {dict get $entry id}]
+    set expected {}
+    for {set id 0} {$id < 20} {incr id} {
+        lappend expected $id
+    }
+    set n [dict get [llama::info $handle] n_vocab]
+    list [dict get $result output] [dict get $result reason] [dict get $record index]         [dict get $record stage] [dict get $chosen id] [binary encode hex [dict get $chosen bytes]]         [expr {abs([dict get $chosen logprob] + log($n)) < 1e-12}]         [expr {abs([dict get $chosen probability] * $n - 1) < 1e-12}] [expr {$ids eq $expected}]
+} -cleanup {
+    llama::free $handle
+} -result {x token_limit 0 model_logits 125 78 1 1 1}
+
+test logprobs-1.2 {Grammar precedes bias and observer includes the terminal EOS}     -constraints zero -setup {
+    set handle [logprobContext TCLLLAMA_TEST_FIM_MODEL]
+    set plain [logprobContext TCLLLAMA_TEST_FIM_MODEL]
+} -body {
+    set args {-details true -max_tokens 4 -options {
+        temperature 0 grammar {root ::= "a" | "b" | "c"} logit_bias {102 suppress 103 50 0 90}
+    }}
+    set normal [llama::generate $plain hello {*}$args]
+    set result [llama::generate $handle hello {*}$args -logprobs 1 -top_logprobs 20]
+    lassign [dict get $result logprobs] first terminal
+    set alternatives [dict get $first alternatives]
+    set sum 0.0
+    foreach entry $alternatives {
+        set sum [expr {$sum + [dict get $entry probability]}]
+    }
+    list [expr {$normal eq [dict remove $result logprobs]}] [dict get $result output]         [dict get $first stage] [dict get $first token id]         [lmap entry $alternatives {dict get $entry id}] [expr {abs($sum - 1.0) < 1e-12}]         [dict get $first decoded] [dict get $terminal index] [dict get $terminal reason]         [dict get $terminal decoded] [dict get $terminal token id]
+} -cleanup {
+    llama::free $plain
+    llama::free $handle
+} -result {1 b grammar_masked_logits 103 {102 103 104} 1 1 1 eog 0 0}
+
+test logprobs-2.1 {Seeded stochastic filtering and continuation preserve emitted IDs}     -constraints zero -setup {
+    set plain [logprobContext TCLLLAMA_TEST_FIM_MODEL]
+    set watched [logprobContext TCLLLAMA_TEST_FIM_MODEL]
+} -body {
+    set opts {temperature 1 top_k 3 top_p 0.95 min_p 0.05 repeat_penalty 1.0
+        seed 17 logit_bias {125 30 126 29.9 127 29.8}}
+    set checks {}
+    set distinct {}
+    foreach suffix [list [list -options $opts] {}] {
+        set normal [llama::generate $plain hello -details 1 -max_tokens 12 {*}$suffix]
+        set result [llama::generate $watched hello -max_tokens 12 {*}$suffix -logprobs 1             -top_logprobs 4]
+        set ids [lmap point [dict get $result logprobs] {dict get $point token id}]
+        set expected [lmap char [split [dict get $normal output] {}] {
+            dict get {x 125 y 126 z 127} $char
+        }]
+        lappend distinct {*}$ids
+        lappend checks [expr {$ids eq $expected && $normal eq [dict remove $result logprobs]}]
+    }
+    list $checks [expr {[llength [lsort -unique $distinct]] > 1}]
+} -cleanup {
+    llama::free $plain
+    llama::free $watched
+} -result {{1 1} 1}
+
+test logprobs-2.2 {Greedy native fast path and explicit observation-off preserve legacy output}     -constraints zero -setup {
+    set plain [logprobContext TCLLLAMA_TEST_FIM_MODEL]
+    set watched [logprobContext TCLLLAMA_TEST_FIM_MODEL]
+} -body {
+    set opts {temperature 0}
+    set off [llama::generate $plain hello -reset true -max_tokens 3 -details 1 -options $opts         -logprobs false -top_logprobs 0]
+    set on [llama::generate $watched hello -max_tokens 3 -options $opts -logprobs 1]
+    set expected [lmap char [split [dict get $off output] {}] {
+        lindex [llama::tokenize $plain $char -add_special 0 -parse_special 0] 0
+    }]
+    list [expr {$off eq [dict remove $on logprobs]}]         [expr {$expected eq [lmap point [dict get $on logprobs] {dict get $point token id}]}]         [dict get [lindex [dict get $on logprobs] 0] alternatives]
+} -cleanup {
+    llama::free $plain
+    llama::free $watched
+} -result {1 1 {}}
+
+test logprobs-2.3 {Binary byte pieces stay token-aligned while incomplete UTF-8 flushes as text}     -constraints byte -setup {
+    set handle [logprobContext TCLLLAMA_TEST_DECODER_MODEL]
+} -body {
+    set ::logprobText {}
+    set ::logprobRecords {}
+    set result [llama::generate $handle hello -max_tokens 4 -logprobs 1         -callback captureLogprobText -logprob_callback captureLogprob -control logprobContinue         -options {temperature 0 logit_bias {218 100}}]
+    llama::clear_cache $handle
+    set record [lindex $::logprobRecords 0]
+    list [dict get $result reason] [dict get $record token id]         [binary encode hex [dict get $record token bytes]] [dict get $record decoded]         [expr {$::logprobRecords eq [dict get $result logprobs]}]         [expr {[join $::logprobText {}] eq [dict get $result output]}]         [expr {[dict get $result output] eq "\ufffd"}]
+} -cleanup {
+    llama::free $handle
+} -result {cancelled 218 c3 1 1 1 1}
+
+test logprobs-2.4 {Native EOG, control IDs and explicit stops are distinct from decoded tokens}     -constraints zero -setup {
+    set handle [logprobContext TCLLLAMA_TEST_FIM_MODEL]
+} -body {
+    set result {}
+    foreach {id stops} {0 {} 1 {} 125 125} {
+        set opts [dict create temperature 0 logit_bias [dict create $id 100]]
+        set output [llama::generate $handle hello -reset 1 -max_tokens 2 -logprobs 1             -stop_ids $stops -options $opts]
+        set record [lindex [dict get $output logprobs] 0]
+        lappend result [list [dict get $output reason] [dict get $record reason]             [dict get $record token id] [dict get $record decoded]             [dict get $output generated_tokens] [dict get $output output]]
+    }
+    set result
+} -cleanup {
+    llama::free $handle
+} -result {{eog eog 0 0 0 {}} {control_token control_token 1 0 0 {}} {stop_id stop_id 125 0 0 {}}}
+
+test logprobs-2.5 {Option errors precede mutation; empty distributions and callback errors recover}     -constraints byte -setup {
+    set handle [logprobContext TCLLLAMA_TEST_DECODER_MODEL]
+} -body {
+    set invalid {}
+    foreach opts {{-logprobs true -top_logprobs 21} {-logprobs true -top_logprobs -1}
+            {-top_logprobs 1} {-logprobs true -top_logprobs 18446744073709551616}
+            {-logprobs true -max_tokens 4097} {-logprob_callback rejectLogprob}
+            {-logprobs true -logprob_callback {}}} {
+        lappend invalid [catch {llama::generate $handle hello {*}$opts}]
+    }
+    set position [llama::get_context $handle]
+    set bias {}
+    for {set id 0} {$id < [dict get [llama::info $handle] n_vocab]} {incr id} {
+        lappend bias $id suppress
+    }
+    catch {llama::generate $handle hello -logprobs true -max_tokens 1         -options [dict create temperature 0 logit_bias $bias]} empty emptyOptions
+    catch {llama::generate $handle hello -logprobs 1 -max_tokens 1         -options {temperature 0 logit_bias {3 100}} -logprob_callback rejectLogprob} message options
+    set recovered [llama::generate $handle hello -logprobs 1 -max_tokens 1]
+    list $invalid $position [dict get $emptyOptions -errorcode] $message         [dict get $options -errorcode] [llength [dict get $recovered logprobs]]
+} -cleanup {
+    llama::free $handle
+} -result {{1 1 1 1 1 1 1} 0 {TCLLLAMA GENERATION sampling_error} {observer rejected the sample} {TEST LOGPROBS CALLBACK} 1}
+
+test logprobs-2.6 {Successful observer deletion prevents another native sample}     -constraints zero -setup {
+    set handle [logprobContext TCLLLAMA_TEST_FIM_MODEL]
+} -body {
+    set status [catch {llama::generate $handle hello -logprobs 1 -max_tokens 2         -options {temperature 0 logit_bias {125 100}}         -logprob_callback [list retireLogprobHandle $handle]} message options]
+    list $status [dict get $options -errorcode] [llength [info commands $handle]]
+} -cleanup {
+    if {[llength [info commands $handle]]} {
+        llama::free $handle
+    }
+} -result {1 {TCLLLAMA GENERATION logprob_callback_error} 0}
+
+test logprobs-2.7 {Legacy chat uses the same observation and early cancellation rules}     -constraints zero -setup {
+    set handle [logprobContext TCLLLAMA_TEST_FIM_MODEL]
+} -body {
+    set messages [list [dict create role user content Hello]]
+    set result [llama::chat $handle $messages -logprobs 1 -max_tokens 1         -options {temperature 0 logit_bias {125 100}}]
+    set cancelled [llama::chat $handle $messages -logprobs 1 -max_tokens 2         -control {apply {{count} {return false}}}]
+    list [dict get $result output] [dict get [lindex [dict get $result logprobs] 0] token id]         [dict get $cancelled reason] [dict get $cancelled logprobs]
+} -cleanup {
+    llama::free $handle
+} -result {x 125 cancelled {}}
+
+test logprobs-2.8 {Two sampled byte pieces correspond to one streamed Unicode fragment} \
+    -constraints byte -setup {
+    set handle [logprobContext TCLLLAMA_TEST_DECODER_MODEL]
+} -body {
+    set ::logprobRecords {}
+    set ::logprobText {}
+    set ::logprobTrace {}
+    set result [llama::generate $handle hello -max_tokens 4 -logprobs 1 \
+        -logprob_callback captureLogprob -callback captureLogprobText \
+        -options {temperature 0 grammar {root ::= "é"} logit_bias {218 100 192 100}}]
+    list [dict get $result output] [dict get $result reason] $::logprobTrace \
+        [lmap row [dict get $result logprobs] {dict get $row token id}] \
+        [lmap row [dict get $result logprobs] {binary encode hex [dict get $row token bytes]}]
+} -cleanup {
+    llama::free $handle
+} -result {é eog {{token 0} {text é} {token 1} {token 2}} {218 192 2} {c3 a9 3c2f733e}}
+
+test logprobs-2.9 {Context capacity stops before another sample without a phantom record} \
+    -constraints byte -setup {
+    set handle [logprobContext TCLLLAMA_TEST_DECODER_MODEL]
+} -body {
+    set prompt a
+    set count [llength [llama::tokenize $handle $prompt -add_special 0 -parse_special 0]]
+    llama::prefill $handle [lrepeat [expr {512 - $count - 2}] 3]
+    set result [llama::generate $handle $prompt -max_tokens 5 -logprobs true \
+        -options {temperature 0 logit_bias {3 100}}]
+    list [dict get $result reason] [dict get $result generated_tokens] \
+        [lmap row [dict get $result logprobs] {dict get $row index}] \
+        [lmap row [dict get $result logprobs] {dict get $row decoded}]
+} -cleanup {
+    llama::free $handle
+} -result {context_limit 2 {0 1} {1 1}}
+
+test logprobs-2.10 {JSON Schema observations use the same preselection grammar boundary} \
+    -constraints byte -setup {
+    set handle [logprobContext TCLLLAMA_TEST_DECODER_MODEL]
+    set plain [logprobContext TCLLLAMA_TEST_DECODER_MODEL]
+} -body {
+    set options {temperature 0 json_schema {{"type":"string","const":"x"}}}
+    set normal [llama::generate $plain Hello -details 1 -max_tokens 16 -options $options]
+    set result [llama::generate $handle Hello -logprobs 1 -max_tokens 16 -options $options]
+    set stages [lmap row [dict get $result logprobs] {dict get $row stage}]
+    list [expr {$normal eq [dict remove $result logprobs]}] [dict get $result output] \
+        [dict get $result reason] [lsort -unique $stages]
+} -cleanup {
+    llama::free $plain
+    llama::free $handle
+} -result {1 {"x"} eog grammar_masked_logits}
+
+test logprobs-3.1 {Trained decoder observations preserve seeded biased IDs and natural-log values}     -constraints trained -setup {
+    set plain [logprobContext TCLLLAMA_TEST_LOGPROB_TRAINED]
+    set watched [logprobContext TCLLLAMA_TEST_LOGPROB_TRAINED]
+} -body {
+    set ids {}
+    set chars {}
+    set bias {}
+    foreach {char weight} {x 80 y 79 z 78} {
+        set id [lindex [llama::tokenize $watched $char -add_special 0 -parse_special 0] 0]
+        dict set chars $char $id
+        lappend bias $id $weight
+    }
+    set opts [dict create temperature 0.8 top_k 3 top_p 1.0 min_p 0.0 seed 27 logit_bias $bias]
+    set normal [llama::generate $plain Hello -max_tokens 4 -details 1 -options $opts]
+    set result [llama::generate $watched Hello -max_tokens 4 -logprobs 1 -top_logprobs 5 -options $opts]
+    set numeric 1
+    foreach record [dict get $result logprobs] {
+        lappend ids [dict get $record token id]
+        set logprob [dict get $record token logprob]
+        set probability [dict get $record token probability]
+        if {$logprob > 0 || abs(exp($logprob) - $probability) > 1e-15} {
+            set numeric 0
+        }
+    }
+    set expected [lmap char [split [dict get $normal output] {}] {dict get $chars $char}]
+    list [expr {$normal eq [dict remove $result logprobs]}] [expr {$ids eq $expected}]         [llength $ids] $numeric
+} -cleanup {
+    llama::free $plain
+    llama::free $watched
+} -result {1 1 4 1}
+
+# --- P3. Report the final suite status
+set failures $::tcltest::numTests(Failed)
+::tcltest::cleanupTests
+exit [expr {$failures != 0}]

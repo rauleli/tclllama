@@ -50,7 +50,7 @@ $(BUILD_DIR)/sampling-strategies-test: tests/sampling_strategies.cpp tests/test_
 $(BUILD_DIR):
 	mkdir -p "$@"
 
-$(BUILD_DIR)/tclllama.o: generic/tclllama.c generic/stream_buffer.h generic/sampling_guard.h generic/schema_adapter.h $(BUILD_DIR)/tclllama_version.h | $(BUILD_DIR)
+$(BUILD_DIR)/tclllama.o: generic/tclllama.c generic/stream_buffer.h generic/sampling_guard.h generic/token_logprobs.h generic/schema_adapter.h generic/chat_render.h $(BUILD_DIR)/tclllama_version.h | $(BUILD_DIR)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -std=c++11 -fPIC -x c++ -c "$<" -o "$@"
 
 $(BUILD_DIR)/tclllama_version.h: tclllama_version.h.in configure.ac Makefile.local | $(BUILD_DIR)

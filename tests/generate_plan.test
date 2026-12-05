@@ -239,6 +239,36 @@ test generate-plan-2.2 {cancel before allocation and between batches, then reuse
     llama::model_free $model
 } -result {{{cancelled 0 0 1} {cancelled 1 0 1}} {done done} 1}
 
+test generate-plan-telemetry-1.1 {Text diagnostics distinguish successful work and early cancellation} \
+    -constraints decoder -setup {
+    lassign [::generatePlanTest::fixture] model plan
+} -body {
+    set measured [dict replace $execution diagnostics true max_tokens 1]
+    set normal [llama::generate_plan $plan -options $measured]
+    set cancelled [llama::generate_plan $plan -options $measured \
+        -control {::generatePlanTest::control 1}]
+    set prefill [dict get $normal prefill]
+    set metrics [dict get $normal diagnostics]
+    set valid 1
+    foreach key {prepare_us context_create_us prefill_us generation_us release_us} {
+        set value [dict get $metrics $key]
+        if {![string is wideinteger -strict $value] || $value < 0} {
+            set valid 0
+        }
+    }
+    list $valid [expr {[dict get $prefill rows] == [dict get $prefill text_tokens]}] \
+        [dict get $prefill image_rows] [dict get $prefill n_threads] \
+        [dict get $prefill n_threads_batch] [dict get $cancelled status] \
+        [dict get $cancelled prefill text_tokens] [dict exists $cancelled prefill n_threads] \
+        [dict get $cancelled diagnostics context_create_us] \
+        [expr {[dict get $cancelled diagnostics cancelObserved_us] >= 0 &&
+            [dict get $cancelled diagnostics cancelToResult_us] >= 0}] \
+        [dict exists [llama::generate_plan $plan -options $execution] diagnostics]
+} -cleanup {
+    $plan close
+    llama::model_free $model
+} -result {1 1 0 1 1 cancelled 0 0 0 1 0}
+
 test generate-plan-2.3 {retain Tcl error options from both callbacks and recover} \
     -constraints decoder -setup {
     lassign [::generatePlanTest::fixture] model plan

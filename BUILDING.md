@@ -488,14 +488,95 @@ tclsh tests/gguf.test build/local
 /tmp/tclllama-stream-buffer-test
 ```
 
-`gguf-fixture` builds a small metadata-only GGUF through the public gguf.h
-setters. `tests/gguf.test` can run without inference weights for its synthetic
-cases. To enable its real-model inspection case, set
+`gguf-fixture` builds a small GGUF header with typed metadata and two tensor
+descriptors through the public GGML and GGUF APIs. It writes no tensor payloads.
+`tests/gguf.test` can run without inference weights for its synthetic cases. To enable its real-model inspection case, set
 `TCLLLAMA_TEST_MODEL=/path/to/model.gguf` when invoking `tclsh`.
 
 `schema.test` uses Python 3 to parse generated JSON and check the specific
 properties exercised by those cases. It is not a general JSON Schema
 validator. The current test setup does not verify GPU execution.
+
+For targeted inspection and operation-metric checks, use the same Tcl 8.6
+executable and package directory as the profile build. Supply existing local
+fixtures as needed:
+
+```sh
+pkg=/path/to/tclllama0.1.0
+export TCLLLAMA_TEST_MODEL=/path/to/decoder.gguf
+export TCLLLAMA_TEST_DECODER_MODEL="$TCLLLAMA_TEST_MODEL"
+export TCLLLAMA_TEST_EMBEDDING_MODEL=/path/to/encoder.gguf
+tclsh tests/context_configuration.test "$pkg"
+tclsh tests/cancellation.test "$pkg"
+tclsh tests/embeddings_batch.test "$pkg"
+tclsh tests/generate_plan.test "$pkg"
+```
+
+The file, model, context and embedding queries run in the conventional and
+both advanced profiles. Text plan inference requires the advanced build.
+Use the documented MTMD fixture pair and `vision_generate.test` to verify
+image rows, projection timing and cancellation after projection. The tests
+check timing units, nonnegative ranges and consistency with successful work.
+They make no throughput or memory-budget guarantees.
+
+## Fill-in-the-middle checks
+
+The conventional, advanced text and advanced MTMD CPU profiles all provide
+`llama::fim`. The StarCoder2 regression uses the pinned vocabulary with small
+synthetic tensors. Build the fixture generator against the same GGML archives
+as the package:
+
+```sh
+pkg=/path/to/tclllama0.1.0
+engine_src=/path/to/llama.cpp
+engine_build=/path/to/pinned-cpu-build
+fixtures=$(mktemp -d)
+c++ -std=c++11 -I"$engine_src/ggml/include" tests/fim_fixture.cpp \
+    -Wl,--start-group "$engine_build/ggml/src/libggml.a" \
+    "$engine_build/ggml/src/libggml-base.a" "$engine_build/ggml/src/libggml-cpu.a" \
+    -Wl,--end-group -fopenmp -ldl -pthread -o "$fixtures/fim-fixture"
+vocab="$engine_src/models/ggml-vocab-starcoder.gguf"
+"$fixtures/fim-fixture" "$vocab" "$fixtures/starcoder2.gguf"
+"$fixtures/fim-fixture" "$vocab" "$fixtures/starcoder2-bos.gguf" bos
+export TCLLLAMA_TEST_FIM_MODEL="$fixtures/starcoder2.gguf"
+export TCLLLAMA_TEST_FIM_BOS="$fixtures/starcoder2-bos.gguf"
+tclsh tests/fim.test "$pkg"
+TCLLIBPATH="$pkg" tclsh examples/fim.tcl prepare "$TCLLLAMA_TEST_FIM_MODEL" 'x = ' ';'
+```
+
+Set `TCLLLAMA_TEST_DECODER_MODEL` to the ordinary decoder fixture to enable
+the unsupported-model case. To enable ID comparison, set
+`TCLLLAMA_TEST_FIM_ORACLE` to a driver built against the pin's unmodified
+`format_prompt_infill`. The driver takes a GGUF path and two literal arguments
+and writes the native PSM IDs as a space-separated list. Synthetic tensors
+exercise the decoder and sampler contracts. Semantic insertion requires
+compatible trained StarCoder2 weights.
+
+## Token logprob checks
+
+Run the numerical oracle without loading a model:
+
+```sh
+c++ -std=c++11 -Wall -Wextra -Werror tests/token_logprobs.cpp -o /tmp/tclllama-logprob-oracle
+/tmp/tclllama-logprob-oracle
+```
+
+Run the Tcl cases against each installed CPU profile. Reuse the zero-weight
+StarCoder2 fixture from the FIM checks and the synthetic Llama decoder:
+
+```sh
+pkg=/path/to/tclllama0.1.0
+export TCLLLAMA_TEST_FIM_MODEL=/path/to/starcoder2.gguf
+export TCLLLAMA_TEST_DECODER_MODEL=/path/to/decoder.gguf
+# Optional. The trained comparison was verified with Llama 3.2 1B Instruct.
+export TCLLLAMA_TEST_LOGPROB_TRAINED=/path/to/trained.gguf
+tclsh tests/logprobs.test "$pkg"
+```
+
+The suite checks the preselection stage against the synthetic distribution,
+checks seeded generation with observation on and off, and verifies the
+distinct text and token callback boundaries. The trained case uses existing
+local weights selected by the caller.
 
 ## AVX, AVX2 and AVX-512 validation
 

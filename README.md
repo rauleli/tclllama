@@ -63,8 +63,13 @@ At this point, switching languages would be the experimental choice.
   shared model handle and receive pooled vectors for individual inputs or
   native batches of independent sequences, with optional L2 normalization and
   list or little-endian Float32 output. RAG and vector storage remain separate.
-- **Model inspection**: Query GGUF metadata, effective context settings and
-  inference telemetry.
+- **Token logprobs**: Observe selected tokens, raw byte pieces and bounded
+  preselection probabilities in ordinary text generation and legacy chat.
+- **Fill-in-the-middle**: Frame StarCoder2 prefix and suffix as independent
+  literals and generate insertion bytes from Tcl. The CPU contract is checked
+  with the pinned vocabulary and synthetic tensors.
+- **Model inspection**: Query typed GGUF metadata, paged tensor descriptors, loaded
+  models, effective context settings and inference telemetry.
 - **Native state transfer**: Expose llama.cpp context and sequence state as Tcl
   byte arrays or native session files. These APIs do not serialize Tcl sampler
   state and are distinct from complete, temporary tclllama snapshots.
