@@ -13,7 +13,12 @@ CXXFLAGS ?= -O2
 LLAMA_ARCHIVES = $(LLAMA_BUILD)/src/libllama.a $(LLAMA_BUILD)/ggml/src/libggml.a $(LLAMA_BUILD)/ggml/src/libggml-cpu.a $(LLAMA_BUILD)/ggml/src/libggml-base.a
 
 .PHONY: all sampler-history-test logit-bias-test sampling-strategies-test gguf-fixture
-all: $(BUILD_DIR)/tclllama.so $(BUILD_DIR)/pkgIndex.tcl sha256 $(BUILD_DIR)/sha256-faults
+CATALOG_SCRIPTS = model_catalog.tcl catalog_blobs.tcl catalog_mutations.tcl \
+    catalog_pull.tcl catalog_push.tcl catalog_modelfile.tcl catalog_create.tcl \
+    registry_client.tcl registry_wire.tcl registry_tls.tcl registry_sha256.tcl \
+    registry_transaction.tcl ollama_registry.tcl
+all: $(BUILD_DIR)/tclllama.so $(BUILD_DIR)/pkgIndex.tcl $(addprefix $(BUILD_DIR)/,$(CATALOG_SCRIPTS)) \
+    sha256 $(BUILD_DIR)/sha256-faults
 
 .PHONY: schema-adapter-test
 schema-adapter-test: $(BUILD_DIR)/schema-adapter-test
@@ -69,6 +74,9 @@ $(BUILD_DIR)/pkgIndex.tcl: pkgIndex.tcl.in configure.ac Makefile.local | $(BUILD
 	sed -e 's|@PACKAGE_NAME@|tclllama|g' \
 		-e 's|@PACKAGE_VERSION@|$(PACKAGE_VERSION)|g' \
 		-e 's|@PKG_LIB_FILE@|tclllama.so|g' "$<" > "$@"
+
+$(BUILD_DIR)/%.tcl: library/%.tcl | $(BUILD_DIR)
+	cp "$<" "$@"
 
 # Generates tensor-free upstream GGUF adapters for lifecycle checks, not inference quality.
 .PHONY: lora-fixture

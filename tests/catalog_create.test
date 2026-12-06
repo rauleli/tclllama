@@ -1,0 +1,501 @@
+#!/usr/bin/env tclsh
+# ========================================================================
+# catalog_create.test
+# Project: Tcl-Llama
+# Module: Isolated local creation regression suite
+# License: MIT (repository LICENSE).
+#
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Exercise synthetic GGUF import, recipe creation and writer recovery.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest suite.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest 2, installed catalog and N5A binding, Tcllib and Linux flock.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Creates synthetic sources and stores in a private temporary root.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    TCLLIBPATH locates dependencies. TCLLLAMA_TEST_CREATE_SHA selects 1 (native)
+#    or 0 (Tcllib) and defaults to 1. TCLLLAMA_TEST_CREATE_JSON pins rl_json if set.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh tests/catalog_create.test
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    Removes temporary files in finally. A private child mode exercises SIGKILL.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Structural fixtures contain synthetic tensors. Trained inference is separate.
+# ========================================================================
+
+package require Tcl 8.6
+if {[info exists ::env(TCLLLAMA_TEST_CREATE_JSON)]} {
+    package require -exact rl_json $::env(TCLLLAMA_TEST_CREATE_JSON)
+}
+set native 1
+if {[info exists ::env(TCLLLAMA_TEST_CREATE_SHA)]} {
+    set native $::env(TCLLLAMA_TEST_CREATE_SHA)
+}
+if {$native} {
+    package require -exact sha256 2.0
+} else {
+    package require sha256 1
+}
+package require tclllama::catalog 0.1.0
+package require json::write
+namespace import ::tclllama::catalog::*
+
+if {[lindex $argv 0] eq {--crash}} {
+    lassign $argv unused crashPhase sourcePath root
+    rename ::tclllamaStoreTxn::checkpoint ::tclllamaStoreTxn::originalCheckpoint
+
+    ##########
+    # ::tclllamaStoreTxn::checkpoint
+    #
+    # Description: Kill the fixture child when it reaches the designated phase.
+    # Syntax: ::tclllamaStoreTxn::checkpoint phase
+    # Arguments: phase - Internal writer phase.
+    # Returns: Empty string at other phases.
+    # Errors: exec failures propagate.
+    # Side effects: May send SIGKILL to this child process.
+    proc ::tclllamaStoreTxn::checkpoint {phase} {
+        if {$phase eq $::crashPhase} {
+            exec kill -KILL [pid]
+        }
+    }
+    importGGUF [openStore $root] $sourcePath base {-replace 1}
+    exit 2
+}
+
+if {[llength $argv]} {
+    error "usage: tclsh catalog_create.test"
+}
+package require tcltest 2
+namespace import ::tcltest::test
+set testScript [file normalize [info script]]
+source [file join [file dirname $testScript] catalog_fixtures.tcl]
+
+##########
+# ::creationError
+#
+# Description: Invoke a test script and return its Tcl error code.
+# Syntax: ::creationError testScript
+# Arguments: testScript - Script evaluated in the caller's scope.
+# Returns: Tcl error code, or an empty string for normal completion.
+# Errors: None expected.
+# Side effects: Those of the test script.
+proc ::creationError {testScript} {
+    if {[catch {uplevel 1 $testScript} message options]} {
+        return [dict get $options -errorcode]
+    }
+    return {}
+}
+
+##########
+# ::creationFixture
+#
+# Description: Prepare a new isolated destination in the test root.
+# Syntax: ::creationFixture name
+# Arguments: name - Single unique fixture identifier.
+# Returns: Catalog store dictionary.
+# Errors: Catalog path errors propagate.
+# Side effects: None. The caller's operation creates the store as needed.
+proc ::creationFixture {name} {
+    return [openStore [file join $::fixtureRoot $name]]
+}
+
+##########
+# ::installCreationFault
+#
+# Description: Substitute a test-owned checkpoint body.
+# Syntax: ::installCreationFault faultScript
+# Arguments: faultScript - Test script which receives the writer phase variable.
+# Returns: Empty string.
+# Errors: Tcl command-definition errors propagate.
+# Side effects: Redirects the writer checkpoint until restoreCreationCheckpoint runs.
+proc ::installCreationFault {faultScript} {
+    rename ::tclllamaStoreTxn::checkpoint ::tclllamaStoreTxn::originalCheckpoint
+    proc ::tclllamaStoreTxn::checkpoint {phase} $faultScript
+}
+
+##########
+# ::restoreCreationCheckpoint
+#
+# Description: Restore the checkpoint after a directed fault.
+# Syntax: ::restoreCreationCheckpoint
+# Arguments: None.
+# Returns: Empty string.
+# Errors: Tcl rename errors if no fault was installed.
+# Side effects: Restores the original writer checkpoint.
+proc ::restoreCreationCheckpoint {} {
+    rename ::tclllamaStoreTxn::checkpoint {}
+    rename ::tclllamaStoreTxn::originalCheckpoint ::tclllamaStoreTxn::checkpoint
+}
+
+set reservation [file tempfile fixtureRoot]
+close $reservation
+file delete -- $fixtureRoot
+file mkdir $fixtureRoot
+try {
+    set source [file join $fixtureRoot source.gguf]
+    set sourceBytes [syntheticGGUF A]
+    writeCatalogFixture $source $sourceBytes
+    set other [file join $fixtureRoot other.gguf]
+    writeCatalogFixture $other [syntheticGGUF B]
+    set provider [::tclllamaRegistryHash::provider]
+    set expected "sha256:[::tclllamaRegistryHash::hashBytes $sourceBytes $provider]"
+    puts "catalog creation: SHA native=$provider, rl_json=[package provide rl_json]"
+    if {$provider != $native} {
+        error "unexpected test SHA-256 provider"
+    }
+
+    test create-gguf-1.1 {import validates structure and preserves the source} -body {
+        set store [creationFixture valid]
+        set result [importGGUF $store $source team/base:stable \
+            [dict create -digest $expected -size [file size $source]]]
+        set record [inspect $store team/base:stable digest 1]
+        list [dict get $result status] [dict get $result weightsReused] \
+            [dict get $record status] [expr {[dict get $record weights] eq $expected}] \
+            [dict get $record binding inferenceCompatibility] \
+            [expr {[::tclllama::catalog::readBytes $source 100000] eq $sourceBytes}]
+    } -result {published 0 valid 1 unknown 1}
+
+    test create-gguf-1.2 {reuse and identical commits verify bytes and avoid duplicate blobs} -body {
+        set store [creationFixture reused]
+        importGGUF $store $source one
+        set two [importGGUF $store $source two]
+        set repeat [importGGUF $store $source two]
+        list [dict get $two weightsReused] [dict get $repeat status] \
+            [dict get [referenceCounts $store] $expected count] \
+            [llength [glob -directory [file join [dict get $store root] blobs] sha256-*]]
+    } -result {1 unchanged 2 1}
+
+    test create-gguf-1.3 {missing, non-regular and unreadable inputs fail before publication} -body {
+        set store [creationFixture unavailable]
+        set denied [file join $fixtureRoot unreadable.gguf]
+        writeCatalogFixture $denied $sourceBytes
+        file attributes $denied -permissions 0000
+        set errors [list [creationError {importGGUF $store [file join $fixtureRoot missing] one}] \
+            [creationError {importGGUF $store $fixtureRoot one}]]
+        if {![file readable $denied]} {
+            lappend errors [lrange [creationError {importGGUF $store $denied one}] 0 1]
+        } else {
+            # Force the inaccessible-channel path for a privileged test process.
+            installCreationFault {
+                if {$phase eq {import_copy}} {
+                    throw {POSIX EACCES} "fixture read denied"
+                }
+            }
+            try {
+                lappend errors [creationError {importGGUF $store $denied one}]
+            } finally {
+                restoreCreationCheckpoint
+            }
+        }
+        lappend errors [file exists [file join [dict get $store root] manifests]]
+    } -result {{TCLLLAMA CATALOG NOT_FOUND} {TCLLLAMA CATALOG PATH} {POSIX EACCES} 0}
+
+    test create-gguf-1.4 {reject malformed headers, truncated payloads and split files} -body {
+        set store [creationFixture malformed]
+        set results {}
+        foreach bytes [list broken [string range $sourceBytes 0 20] \
+            [string range $sourceBytes 0 end-1] [syntheticGGUF A 2]] {
+            set path [file join $fixtureRoot malformed.gguf]
+            writeCatalogFixture $path $bytes
+            lappend results [creationError {importGGUF $store $path one}]
+        }
+        lappend results [file exists [::tclllamaStoreTxn::importStage [dict get $store root]]]
+    } -result {{TCLLLAMA CATALOG GGUF} {TCLLLAMA CATALOG GGUF} {TCLLLAMA CATALOG GGUF} {TCLLLAMA CATALOG UNSUPPORTED} 0}
+
+    test create-gguf-1.5 {detect source growth during copying} -body {
+        set store [creationFixture growth]
+        set ::changing [file join $fixtureRoot growing.gguf]
+        writeCatalogFixture $::changing $sourceBytes
+        installCreationFault {
+            if {$phase eq {import_copy}} {
+                set fd [open $::changing ab]
+                puts -nonewline $fd X
+                close $fd
+            }
+        }
+        try {
+            creationError {importGGUF $store $::changing one}
+        } finally {
+            restoreCreationCheckpoint
+        }
+    } -result {TCLLLAMA CATALOG SOURCE_CHANGED}
+
+    test create-gguf-1.6 {detect a same-length rewrite after the copied chunk} -body {
+        set store [creationFixture rewritten]
+        set ::changing [file join $fixtureRoot rewritten.gguf]
+        writeCatalogFixture $::changing $sourceBytes
+        installCreationFault {
+            if {$phase eq {import_copy}} {
+                set fd [open $::changing r+b]
+                seek $fd 128
+                puts -nonewline $fd X
+                close $fd
+            }
+        }
+        try {
+            creationError {importGGUF $store $::changing one}
+        } finally {
+            restoreCreationCheckpoint
+        }
+    } -result {TCLLLAMA CATALOG SOURCE_CHANGED}
+
+    test create-gguf-1.7 {reject wrong expected size and digest} -body {
+        set store [creationFixture expected]
+        list [creationError {importGGUF $store $source one {-size 12}}] \
+            [creationError {importGGUF $store $source one \
+                [dict create -digest sha256:[string repeat 0 64]]}]
+    } -result {{TCLLLAMA CATALOG INTEGRITY} {TCLLLAMA CATALOG INTEGRITY}}
+
+    test create-gguf-1.8 {reject and retain a wrong cached digest or size} -body {
+        set store [creationFixture corrupt]
+        importGGUF $store $source fresh
+        set path [dict get [lindex [dict get [inspect $store fresh] components] 0] path]
+        set corrupt [syntheticGGUF B]
+        writeCatalogFixture $path $corrupt
+        set wrongDigest [creationError {importGGUF $store $source fresh}]
+        set preserved [expr {[::tclllama::catalog::readBytes $path 100000] eq $corrupt}]
+        writeCatalogFixture $path tiny
+        list $wrongDigest $preserved [creationError {importGGUF $store $source alias}] [file size $path]
+    } -result {{TCLLLAMA CATALOG INTEGRITY} 1 {TCLLLAMA CATALOG INTEGRITY} 4}
+
+    test create-gguf-1.9 {collision requires explicit replacement and keeps the old blob} -body {
+        set store [creationFixture replacement]
+        set first [importGGUF $store $source base]
+        set prior [creationError {importGGUF $store $other base}]
+        set kept [expr {[dict get [inspect $store base] manifest digest] eq [dict get $first digest]}]
+        set second [importGGUF $store $other base {-replace 1}]
+        list $prior $kept [dict get $second status] \
+            [llength [glob -directory [file join [dict get $store root] blobs] sha256-*]]
+    } -result {{TCLLLAMA CATALOG COLLISION} 1 published 2}
+
+    test create-recipe-2.1 {retain weight descriptor and inheritance while applying typed overrides} -body {
+        set store [creationFixture recipe]
+        set parent [createModel $store base [format {FROM "%s"
+TEMPLATE original
+SYSTEM inherited
+PARAMETER temperature 0.5
+PARAMETER seed 17
+PARAMETER stop "old stop"
+MESSAGE user old
+LICENSE old-license} $source] [dict create -file $source]]
+        set base [inspect $store base digest]
+        set recipe [string map [list @spaces@ {  }] {from base
+# A full-line comment
+TEMPLATE """{{ .System }}@spaces@
+# literal
+{{ .Prompt }}"""
+SYSTEM earlier
+SYSTEM "new [exit] $literal"
+PARAMETER temperature 0.35
+PARAMETER temperature 0.25
+PARAMETER stop "one"
+PARAMETER stop "two#"
+MESSAGE user "new"
+MESSAGE assistant """multi
+line"""
+LICENSE new-license
+LICENSE third-license}]
+        set child [createModel $store derived $recipe]
+        set record [inspect $store derived digest]
+        set config [dict get $record configuration requested]
+        set params [dict get $config parameters value]
+        set layers [dict get $record manifest recipe inheritedLayers]
+        list [expr {[dict get $record weights] eq [dict get $base weights]}] \
+            [expr {[lrange [dict get $record components] 0 [expr {$layers - 1}]] eq
+                [dict get $base components]}] \
+            [expr {[dict get $record manifest recipe parentManifest] eq [dict get $parent digest]}] \
+            [expr {[dict get $child digest] ne [dict get $parent digest]}] \
+            [dict get $child weightsReused] [dict get $config system value] \
+            [expr {[dict get $config template value] eq "{{ .System }}  \n# literal\n{{ .Prompt }}"}] \
+            [dict get $params temperature type] [dict get $params temperature value] \
+            [dict get $params seed value] [lmap item [dict get $params stop value] {dict get $item value}] \
+            [lmap item [dict get $config license] {dict get $item value}] \
+            [lmap item [dict get $config messages value] {dict get $item value content value}]
+    } -result {1 1 1 1 1 {new [exit] $literal} 1 number 0.25 17 {one two#} {old-license new-license third-license} {new {multi
+line}}}
+
+    test create-recipe-2.2 {integrate list, copy, delete and reference counts with derived manifests} -body {
+        set store [creationFixture integration]
+        set base [importGGUF $store $source base]
+        set child [createModel $store derived {FROM base}]
+        set same [createModel $store derived {FROM base}]
+        set copy [copyModel $store derived copy]
+        set count [dict get [referenceCounts $store] $expected count]
+        set names [lmap row [listModels $store digest] {dict get $row identity name}]
+        deleteModel $store base collect
+        set remaining [referenceCounts $store]
+        list [dict get $same status] [expr {[dict get $copy digest] eq [dict get $child digest]}] \
+            [expr {[dict get $base digest] ne [dict get $child digest]}] $names $count \
+            [dict get $remaining $expected count] [dict get [inspect $store derived digest] status]
+    } -result {unchanged 1 1 {base copy derived} 3 2 valid}
+
+    test create-recipe-2.3 {reject invalid and unimplemented directives with line numbers} -body {
+        set store [creationFixture parser]
+        set results {}
+        foreach line {{ADAPTER file} {PROJECTOR file} {DRAFT file} {RENDERER x} {REQUIRES 1.0} \
+            {FUTURE x} {PARAMETER num_ctx 1.1} {PARAMETER top_p NaN} \
+            {PARAMETER temperature 1e999} {PARAMETER wat 1} {MESSAGE tool a} \
+            {SYSTEM "unfinished} {SYSTEM "valid" junk} {FROM other}} {
+            lappend results [lrange [creationError {createModel $store model "FROM base\n$line"}] 3 end]
+        }
+        lappend results [lrange [creationError {createModel $store model {SYSTEM here}}] 3 end]
+    } -result {{DIRECTIVE 2} {DIRECTIVE 2} {DIRECTIVE 2} {DIRECTIVE 2} {DIRECTIVE 2} {DIRECTIVE 2} {PARAMETER 2} {PARAMETER 2} {PARAMETER 2} {PARAMETER 2} {MESSAGE 2} {SYNTAX 2} {SYNTAX 2} {SOURCE 2} {SOURCE 1}}
+
+    test create-recipe-2.4 {FROM never opens unapproved files or uses URLs or globs} -body {
+        set store [creationFixture permissions]
+        importGGUF $store $source base
+        set local [format {FROM "%s"} $source]
+        set linked [file join $fixtureRoot linked.gguf]
+        file link -symbolic $linked $source
+        set blob [dict get [lindex [dict get [inspect $store base] components] 0] path]
+        list [creationError {createModel $store one $local}] \
+            [creationError {createModel $store one {FROM https://example.invalid/model}}] \
+            [creationError {createModel $store one {FROM /tmp/*.gguf} {-file /tmp/*.gguf}}] \
+            [creationError {createModel $store one "# C\n$local" [dict create -file $other]}] \
+            [creationError {importGGUF $store $linked one}] \
+            [creationError {importGGUF $store $blob one}] \
+            [creationError {createModel $store one {FROM local-missing}}]
+    } -result {{TCLLLAMA CATALOG REFERENCE} {TCLLLAMA CATALOG REFERENCE} {TCLLLAMA CATALOG PATH} {TCLLLAMA CATALOG MODELFILE SOURCE 2} {TCLLLAMA CATALOG PATH} {TCLLLAMA CATALOG PATH} {TCLLLAMA CATALOG NOT_FOUND}}
+
+    test create-recipe-2.5 {inherit a pinned local alias but reject immutable and alias destinations} -body {
+        set store [openStore [file join $fixtureRoot refs] {alias base}]
+        set original [importGGUF $store $source base]
+        set pin [dict get $original digest]
+        list [dict get [createModel $store child "FROM alias@$pin"] status] \
+            [creationError {createModel $store alias {FROM base}}] \
+            [creationError {createModel $store $pin {FROM base}}] \
+            [creationError {createModel $store child "FROM base@sha256:[string repeat 0 64]"}]
+    } -result {published {TCLLLAMA CATALOG COLLISION} {TCLLLAMA CATALOG REFERENCE} {TCLLLAMA CATALOG DIGEST}}
+
+    test create-recipe-2.6 {substitute selected settings and preserve configuration after a restart} -body {
+        set store [creationFixture fresh-reader]
+        importGGUF $store $source base
+        createModel $store one "FROM base\r\nSYSTEM \"\"\r\nPARAMETER top_p 8e-1\r\n"
+        set opened [openStore [dict get $store root]]
+        set config [dict get [inspect $opened one digest] configuration requested]
+        list [dict get $config system value] \
+            [expr {[dict get $config parameters value top_p value] == 0.8}]
+    } -result {{} 1}
+
+    test create-recipe-2.7 {reject inheritance when a configuration blob is invalid} -body {
+        set store [creationFixture corrupt-parent]
+        importGGUF $store $source base
+        set params [catalogLayer [dict get $store root] params {[]}]
+        set weights [catalogLayer [dict get $store root] model $sourceBytes 0]
+        catalogManifest [dict get $store root] library/parent/latest [list $weights $params]
+        creationError {createModel $store one {FROM parent}}
+    } -result {TCLLLAMA CATALOG FORMAT}
+
+    test create-recipe-2.8 {preserve existing component roles and descriptor provenance} -body {
+        set store [creationFixture component-lineage]
+        set root [dict get $store root]
+        set weights [catalogLayer $root model $sourceBytes]
+        ::rl_json::json set weights from {"origin@sha256:example"}
+        ::rl_json::json set weights name {"base.gguf"}
+        set layers [list $weights [catalogLayer $root adapter custom-a] \
+            [catalogLayer $root projector custom-p] [catalogLayer $root draft custom-d]]
+        catalogManifest $root library/parent/latest $layers
+        set original [inspect $store parent digest]
+        createModel $store derived {FROM parent
+SYSTEM local}
+        set derived [inspect $store derived digest]
+        list [expr {[lrange [dict get $derived components] 0 3] eq
+            [dict get $original components]}] \
+            [dict get $derived binding inferenceCompatibility] \
+            [dict get $derived binding projectorCompatibility]
+    } -result {1 unknown unknown}
+
+    test create-recipe-2.9 {a failed configuration write leaves the prior manifest visible} -body {
+        set store [creationFixture config-fault]
+        set before [importGGUF $store $source base]
+        installCreationFault {
+            if {$phase eq {import_config_write}} {
+                throw {FIXTURE CONFIG} "directed configuration write error"
+            }
+        }
+        try {
+            set code [creationError {createModel $store base {FROM base
+SYSTEM changed} {-replace 1}}]
+        } finally {
+            restoreCreationCheckpoint
+        }
+        list $code [expr {[dict get [inspect $store base digest] manifest digest] eq
+            [dict get $before digest]}] [dict get [recover $store] status]
+    } -result {{FIXTURE CONFIG} 1 idle}
+
+    foreach {phase wanted status count} {
+        before_import_blob old idle 1
+        after_import_blob old idle 2
+        before_publish old aborted 2
+        after_publish new published 2
+    } {
+        test create-transaction-$phase {failed replacement has a recoverable visibility boundary} -body {
+            set store [creationFixture error-$phase]
+            set ::faultPhase $phase
+            importGGUF $store $source base
+            installCreationFault {
+                if {$phase eq $::faultPhase} {
+                    throw {FIXTURE FAULT} "directed creation error"
+                }
+            }
+            try {
+                set error [creationError {importGGUF $store $other base {-replace 1}}]
+            } finally {
+                restoreCreationCheckpoint
+            }
+            set seen [expr {[dict get [inspect $store base digest] weights] eq $expected ? "old" : "new"}]
+            set state [recover $store]
+            list $error $seen [dict get $state status] \
+                [llength [glob -directory [file join [dict get $store root] blobs] sha256-*]]
+        } -result [list {FIXTURE FAULT} $wanted $status $count]
+    }
+
+    foreach {phase wanted status discarded} {
+        import_copy old aborted 1
+        after_import_blob old idle 0
+        before_publish old aborted 0
+        after_publish new published 0
+    } {
+        test create-crash-$phase {SIGKILL releases the lock and recovery preserves committed bytes} -body {
+            set store [creationFixture crash-$phase]
+            set root [dict get $store root]
+            importGGUF $store $source base
+            set code [creationError {exec [info nameofexecutable] $testScript --crash $phase \
+                $other $root 2>@1}]
+            set seen [expr {[dict get [inspect $store base digest] weights] eq $expected ? "old" : "new"}]
+            set state [recover $store]
+            list [lindex $code 0] [lindex $code 2] $seen [dict get $state status] \
+                [dict exists $state importDiscarded] [file exists [::tclllamaStoreTxn::importStage $root]]
+        } -result [list CHILDKILLED SIGKILL $wanted $status $discarded 0]
+    }
+} finally {
+    file delete -force -- $fixtureRoot
+}
+
+set failures $::tcltest::numTests(Failed)
+::tcltest::cleanupTests
+exit [expr {$failures != 0}]

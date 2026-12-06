@@ -1,0 +1,607 @@
+#!/usr/bin/env tclsh
+# ========================================================================
+# catalog_blobs.test
+# Project: Tcl-Llama
+# Module: Isolated blob reception tests
+# License: MIT (repository LICENSE).
+#
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Exercise binary framing, integrity, writer exclusion and recovery.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest suite.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest 2, catalog and N5A binding, Tcllib and Linux flock.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Uses synthetic data and temporary stores. The suite removes its fixture root.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    TCLLIBPATH locates dependencies. TCLLLAMA_TEST_BLOB_SHA selects 1 (native,
+#    default) or 0 (Tcllib). TCLLLAMA_TEST_BLOB_JSON pins rl_json if supplied.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh tests/catalog_blobs.test
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    The suite owns its fixtures and children, then returns the test result as exit status.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Tests exercise local storage. Child modes are internal to this suite.
+# ========================================================================
+
+package require Tcl 8.6
+if {[info exists ::env(TCLLLAMA_TEST_BLOB_JSON)]} {
+    package require -exact rl_json $::env(TCLLLAMA_TEST_BLOB_JSON)
+}
+set native 1
+if {[info exists ::env(TCLLLAMA_TEST_BLOB_SHA)]} {
+    set native $::env(TCLLLAMA_TEST_BLOB_SHA)
+}
+if {$native} {
+    package require -exact sha256 2.0
+} else {
+    package require sha256 1
+}
+package require tclllama::catalog 0.1.0
+package require json::write
+namespace import ::tclllama::catalog::*
+set testPath [file normalize [info script]]
+source [file join [file dirname $testPath] catalog_fixtures.tcl]
+
+##########
+# ::blobTestError
+#
+# Description: Run a test operation, returning its structured error code if any.
+# Syntax: ::blobTestError testScript
+# Arguments: testScript - Script evaluated in the caller's local scope.
+# Returns: Error code or empty string.
+# Errors: None expected.
+# Side effects: Those of the test operation.
+proc ::blobTestError {testScript} {
+    if {[catch {uplevel 1 $testScript} message options]} {
+        return [dict get $options -errorcode]
+    }
+    return {}
+}
+
+##########
+# ::blobTestRead
+#
+# Description: Return a bounded read from a caller-owned binary fixture channel.
+# Syntax: ::blobTestRead channel limit
+# Arguments: channel - Open channel. limit - Maximum requested bytes.
+# Returns: List containing chunk and bytes, or the single eof element.
+# Errors: Channel errors propagate.
+# Side effects: Advances the fixture channel.
+# Execution cycle: receiveBlob invokes this prefix until eof or failure.
+proc ::blobTestRead {channel limit} {
+    set bytes [read $channel $limit]
+    if {$bytes eq {} && [eof $channel]} {
+        return {eof}
+    }
+    return [list chunk $bytes]
+}
+
+##########
+# ::blobTestDigest
+#
+# Description: Hash a fixture in memory using the selected provider.
+# Syntax: ::blobTestDigest bytes
+# Arguments: bytes - Small synthetic fixture bytes.
+# Returns: Canonical SHA-256 digest.
+# Errors: Provider errors propagate.
+# Side effects: May load the SHA-256 provider.
+proc ::blobTestDigest {bytes} {
+    set provider [::tclllamaRegistryHash::provider]
+    return "sha256:[::tclllamaRegistryHash::hashBytes $bytes $provider]"
+}
+
+if {[lindex $argv 0] eq {--busy}} {
+    lassign $argv unused root digest
+    puts [blobTestError {receiveBlob [openStore $root] $digest 0 [list apply {{limit} {
+        error "source must remain uncalled while busy"
+    }}]}]
+    exit 0
+}
+if {[lindex $argv 0] eq {--crash}} {
+    lassign $argv unused crashPhase root source digest
+    rename ::tclllamaStoreTxn::checkpoint ::tclllamaStoreTxn::originalCheckpoint
+
+    ##########
+    # ::tclllamaStoreTxn::checkpoint
+    #
+    # Description: Kill the isolated child at the selected storage boundary.
+    # Syntax: ::tclllamaStoreTxn::checkpoint phase
+    # Arguments: phase - Checkpoint name.
+    # Returns: Empty when another checkpoint was invoked.
+    # Errors: exec errors propagate.
+    # Side effects: Sends SIGKILL to this fixture child at the selected checkpoint.
+    proc ::tclllamaStoreTxn::checkpoint {phase} {
+        if {$phase eq $::crashPhase} {
+            exec kill -KILL [pid]
+        }
+    }
+    set input [open $source rb]
+    try {
+        receiveBlob [openStore $root] $digest 300 [list blobTestRead $input]
+    } finally {
+        close $input
+    }
+    exit 2
+}
+if {[llength $argv]} {
+    error "usage: tclsh catalog_blobs.test"
+}
+package require tcltest 2
+namespace import ::tcltest::test
+
+##########
+# ::blobTestSource
+#
+# Description: Return one queued fragment, or explicit EOF when exhausted.
+# Syntax: ::blobTestSource limit
+# Arguments: limit - Requested maximum bytes.
+# Returns: List of chunk and its queued bytes, or eof.
+# Errors: FIXTURE REQUEST if an invalid fixture fragment violates the requested bound.
+# Side effects: Removes a fragment from the test-local global queue.
+# Execution cycle: Invoked synchronously by receiveBlob.
+proc ::blobTestSource {limit} {
+    if {![llength $::fragments]} {
+        return {eof}
+    }
+    set bytes [lindex $::fragments 0]
+    set ::fragments [lrange $::fragments 1 end]
+    if {[string length $bytes] > $limit} {
+        throw {FIXTURE REQUEST} "fixture supplied an oversized fragment"
+    }
+    return [list chunk $bytes]
+}
+
+##########
+# ::blobTestProgress
+#
+# Description: Record a progress event and execute the test's optional handler.
+# Syntax: ::blobTestProgress event
+# Arguments: event - Reception event dictionary.
+# Returns: Empty or the test handler result.
+# Errors: Handler errors propagate with their options.
+# Side effects: Records fixture events and executes the test's handler.
+# Execution cycle: Invoked synchronously by receiveBlob at its progress points.
+proc ::blobTestProgress {event} {
+    lappend ::events $event
+    if {$::eventScript ne {}} {
+        tailcall apply [list event $::eventScript] $event
+    }
+    return {}
+}
+
+##########
+# ::blobTestStore
+#
+# Description: Select an independent fixture store.
+# Syntax: ::blobTestStore name
+# Arguments: name - Synthetic fixture directory component.
+# Returns: Catalog store dictionary.
+# Errors: Catalog path errors propagate.
+# Side effects: Resets the test source and event state.
+proc ::blobTestStore {name} {
+    set ::events {}
+    set ::eventScript {}
+    set ::fragments {}
+    return [openStore [file join $::fixtureRoot $name]]
+}
+
+##########
+# ::blobTestFault
+#
+# Description: Raise a directed reception fault at the selected boundary.
+# Syntax: ::blobTestFault phase
+# Arguments: phase - Internal checkpoint name.
+# Returns: Empty when the selected checkpoint has not been reached.
+# Errors: FIXTURE FAILURE at the selected checkpoint.
+# Side effects: None.
+# Execution cycle: Invoked through a test override of the writer checkpoint.
+proc ::blobTestFault {phase} {
+    if {$phase eq $::faultPhase} {
+        throw {FIXTURE FAILURE} "directed reception failure"
+    }
+}
+
+set reservation [file tempfile fixtureRoot]
+close $reservation
+file delete -- $fixtureRoot
+file mkdir $fixtureRoot
+set bytes {}
+for {set octet 0} {$octet < 256} {incr octet} {
+    append bytes [binary format c $octet]
+}
+set bytes [binary format a* $bytes]
+set source [file join $fixtureRoot octets.dat]
+writeCatalogFixture $source $bytes
+set digest [blobTestDigest $bytes]
+set emptyDigest [blobTestDigest {}]
+set provider [::tclllamaRegistryHash::provider]
+puts "catalog blobs: SHA native=$provider, rl_json=[package provide rl_json]"
+if {$provider != $native} {
+    error "unexpected test SHA-256 provider"
+}
+
+try {
+    test blob-inspect-1.1 {missing and existence queries use metadata without hashing} -body {
+        set store [blobTestStore inspect]
+        set missing [inspectBlob $store $digest]
+        set ::fragments [list $bytes]
+        receiveBlob $store $digest 256 blobTestSource
+        rename ::tclllamaRegistryHash::provider ::tclllamaRegistryHash::originalProvider
+        interp alias {} ::tclllamaRegistryHash::provider {} error "provider must not be loaded here"
+        try {
+            set present [inspectBlob $store $digest existence 3]
+            set size [inspectBlob $store $digest size]
+            set mismatch [inspectBlob $store $digest size 255]
+        } finally {
+            interp alias {} ::tclllamaRegistryHash::provider {}
+            rename ::tclllamaRegistryHash::originalProvider ::tclllamaRegistryHash::provider
+        }
+        list [dict get $missing verification] [dict exists $missing actualSize] \
+            [dict get $present verification] [dict get $present expectedSize] \
+            [dict get $present actualSize] [dict get $size verification] \
+            [dict get $mismatch verification]
+    } -result {missing 0 present 3 256 size size_mismatch}
+
+    test blob-inspect-1.2 {verify digest, detect corruption, and report I/O failures} -body {
+        set store [blobTestStore digest]
+        set ::fragments [list $bytes]
+        set path [dict get [receiveBlob $store $digest 256 blobTestSource] path]
+        set verified [inspectBlob $store $digest digest]
+        writeCatalogFixture $path [string repeat A 256]
+        set corrupt [inspectBlob $store $digest digest]
+        rename ::tclllamaRegistryHash::hashFile ::tclllamaRegistryHash::originalHashFile
+        interp alias {} ::tclllamaRegistryHash::hashFile {} throw {POSIX EIO} "fixture read failure"
+        try {
+            set failed [inspectBlob $store $digest digest]
+        } finally {
+            interp alias {} ::tclllamaRegistryHash::hashFile {}
+            rename ::tclllamaRegistryHash::originalHashFile ::tclllamaRegistryHash::hashFile
+        }
+        list [dict get $verified verification] [expr {[dict get $verified actualDigest] eq $digest}] \
+            [dict get $corrupt verification] [dict get $failed verification] \
+            [dict get $failed actualSize] [dict exists $failed diagnostic]
+    } -result {digest 1 digest_mismatch unreadable 256 1}
+
+    test blob-inspect-1.3 {reject directories, symbolic links and malformed selectors} -body {
+        set store [blobTestStore paths]
+        set path [dict get [inspectBlob $store $digest] path]
+        file mkdir $path
+        set directory [dict get [inspectBlob $store $digest] verification]
+        file delete -- $path
+        file link -symbolic $path $source
+        set link [dict get [inspectBlob $store $digest digest] verification]
+        set ::fragments [list $bytes]
+        list $directory $link [blobTestError {receiveBlob $store $digest 256 blobTestSource}] \
+            [file type $path] [blobTestError {inspectBlob $store ../../source}] \
+            [blobTestError {inspectBlob $store [string toupper $digest]}] \
+            [blobTestError {inspectBlob $store $digest bad}] \
+            [blobTestError {inspectBlob $store $digest size 01}]
+    } -result {invalid_type invalid_type {TCLLLAMA BLOB INTEGRITY EXISTING} link {TCLLLAMA BLOB DIGEST} {TCLLLAMA BLOB DIGEST} {TCLLLAMA BLOB OPTION} {TCLLLAMA BLOB OPTION}}
+
+    test blob-receive-2.1 {preserve every octet across varied and empty fragments} -body {
+        set store [blobTestStore octets]
+        set ::fragments [list {} [string range $bytes 0 0] [string range $bytes 1 150] \
+            {} [string range $bytes 151 end] {}]
+        set result [receiveBlob $store $digest 300 blobTestSource \
+            [dict create -size 256 -progress blobTestProgress]]
+        list [dict get $result status] [dict get $result size] \
+            [expr {[::tclllama::catalog::readBytes [dict get $result path] 256] eq $bytes}] \
+            [lmap event $::events {dict get $event event}] \
+            [lmap event $::events {dict get $event receivedBytes}] \
+            [lmap event $::events {dict get $event chunkBytes}]
+    } -result {published 256 1 {start progress progress progress verify} {0 1 151 256 256} {0 1 150 105 0}}
+
+    test blob-receive-2.2 {receive unknown and known zero length and enforce exact EOF} -body {
+        set store [blobTestStore zero]
+        set ::fragments [list {} {}]
+        set first [receiveBlob $store $emptyDigest 0 blobTestSource]
+        set again [receiveBlob $store $emptyDigest 0 blobTestSource {-size 0}]
+        set ::fragments [list X]
+        list [dict get $first status] [dict get $again status] [dict get $again size] \
+            [blobTestError {receiveBlob $store $emptyDigest 0 blobTestSource}]
+    } -result {published reused 0 {TCLLLAMA BLOB LIMIT}}
+
+    test blob-receive-2.3 {distinguish short, excessive, unknown and incorrect digest} -body {
+        set store [blobTestStore limits]
+        set ::fragments [list abc]
+        set short [blobTestError {receiveBlob $store $digest 900 blobTestSource {-size 4}}]
+        set ::fragments [list abc]
+        set long [blobTestError {receiveBlob $store $digest 900 blobTestSource {-size 2}}]
+        set ::fragments [list abc]
+        set limit [blobTestError {receiveBlob $store $digest 2 blobTestSource}]
+        set ::fragments [list abc]
+        set hash [blobTestError {receiveBlob $store $digest 900 blobTestSource}]
+        list $short $long $limit $hash [dict get [inspectBlob $store $digest] verification] \
+            [dict get [recover $store] status]
+    } -result {{TCLLLAMA BLOB SIZE} {TCLLLAMA BLOB SIZE} {TCLLLAMA BLOB LIMIT} {TCLLLAMA BLOB INTEGRITY STREAM} missing idle}
+
+    test blob-receive-2.4 {verify incoming bytes even when a target is already cached} -body {
+        set store [blobTestStore dedup]
+        set ::fragments [list $bytes]
+        receiveBlob $store $digest 256 blobTestSource
+        set ::fragments [list $bytes]
+        set result [receiveBlob $store $digest 256 blobTestSource]
+        set ::fragments [list wrong]
+        list [dict get $result status] [dict get $result size] \
+            [blobTestError {receiveBlob $store $digest 256 blobTestSource}] \
+            [llength [glob -directory [file join [dict get $store root] blobs] sha256-*]]
+    } -result {reused 256 {TCLLLAMA BLOB INTEGRITY STREAM} 1}
+
+    test blob-receive-2.5 {preserve wrong-sized and same-size corrupt cache files} -body {
+        set store [blobTestStore corrupt]
+        set path [dict get [inspectBlob $store $digest] path]
+        set result {}
+        foreach corrupt [list invalid [string repeat A 256]] {
+            writeCatalogFixture $path $corrupt
+            set ::fragments [list $bytes]
+            lappend result [blobTestError {receiveBlob $store $digest 256 blobTestSource}] \
+                [expr {[::tclllama::catalog::readBytes $path 256] eq $corrupt}]
+        }
+        set result
+    } -result {{TCLLLAMA BLOB INTEGRITY EXISTING} 1 {TCLLLAMA BLOB INTEGRITY EXISTING} 1}
+
+    test blob-receive-2.6 {reject malformed, oversized, non-binary and non-progressing sources} -body {
+        set store [blobTestStore bad-source]
+        set result {}
+        foreach reply [list "\{" {eof with-junk} [list chunk "\u0100"] {chunk oversize} {chunk {}}] {
+            set prefix [list apply {{reply limit} {return $reply}} $reply]
+            lappend result [blobTestError {receiveBlob $store $digest 1 $prefix}]
+        }
+        set result
+    } -result {{TCLLLAMA BLOB SOURCE} {TCLLLAMA BLOB SOURCE} {TCLLLAMA BLOB SOURCE} {TCLLLAMA BLOB SOURCE} {TCLLLAMA BLOB SOURCE}}
+
+    test blob-receive-2.7 {cancel or handle callback failures without a committed blob} -body {
+        set store [blobTestStore callback]
+        set result {}
+        foreach handler {
+            {if {[dict get $event event] eq {start}} {return cancel}}
+            {if {[dict get $event event] eq {progress}} {return cancel}}
+            {if {[dict get $event event] eq {verify}} {return cancel}}
+            {throw {FIXTURE CALLBACK} "progress failed"}
+            {return invalid-action}
+            {return -code break}
+        } {
+            set ::fragments [list $bytes]
+            set ::eventScript $handler
+            lappend result [blobTestError {
+                receiveBlob $store $digest 256 blobTestSource {-progress blobTestProgress}
+            }]
+        }
+        lappend result [dict get [inspectBlob $store $digest] verification] \
+            [dict get [recover $store] status]
+    } -result {{TCLLLAMA BLOB CANCELLED} {TCLLLAMA BLOB CANCELLED} {TCLLLAMA BLOB CANCELLED} {FIXTURE CALLBACK} {TCLLLAMA BLOB CALLBACK} {TCLLLAMA BLOB CALLBACK} missing idle}
+
+    test blob-receive-2.8 {release the stage on a source I/O error and preserve caller channels} -body {
+        set store [blobTestStore read-error]
+        set input [open $source rb]
+        try {
+            set ::eventScript {if {[dict get $event event] eq {progress}} {return cancel}}
+            set cancelled [blobTestError {
+                receiveBlob $store $digest 256 [list blobTestRead $input] {-progress blobTestProgress}
+            }]
+            set open [expr {$input in [chan names]}]
+        } finally {
+            close $input
+        }
+        set failed [blobTestError {
+            receiveBlob $store $digest 256 [list apply {{limit} {
+                throw {POSIX EIO} "fixture input error"
+            }}]
+        }]
+        list $cancelled $open $failed [dict get [recover $store] status]
+    } -result {{TCLLLAMA BLOB CANCELLED} 1 {POSIX EIO} idle}
+
+    test blob-receive-2.9 {reject invalid counts and options before requesting data} -body {
+        set store [blobTestStore invalid-options]
+        set result {}
+        foreach options {{-size 2} {-size -1} {-size 0x0} {-file bad} {-progress \{}} {
+            lappend result [blobTestError {receiveBlob $store $digest 1 blobTestSource $options}]
+        }
+        lappend result [blobTestError {receiveBlob $store $digest 9223372036854775808 blobTestSource}] \
+            [blobTestError {receiveBlob $store $digest -1 blobTestSource}] \
+            [blobTestError {receiveBlob $store $digest 1 {}}] \
+            [file exists [dict get $store root]]
+    } -result {{TCLLLAMA BLOB OPTION} {TCLLLAMA BLOB OPTION} {TCLLLAMA BLOB OPTION} {TCLLLAMA BLOB OPTION} {TCLLLAMA BLOB OPTION} {TCLLLAMA BLOB OPTION} {TCLLLAMA BLOB OPTION} {TCLLLAMA BLOB OPTION} 0}
+
+    test blob-receive-2.10 {handle a stage write failure and permit a retry} -body {
+        set store [blobTestStore write-error]
+        set ::fragments [list $bytes]
+        rename ::puts ::originalBlobTestPuts
+
+        ##########
+        # ::puts
+        #
+        # Description: Fail one stage write and delegate all other fixture output.
+        # Syntax: ::puts args
+        # Arguments: args - Ordinary Tcl puts arguments.
+        # Returns: Original Tcl puts result.
+        # Errors: POSIX ENOSPC when the fixture payload is received.
+        # Side effects: Writes through the original command on unrelated calls.
+        proc ::puts {args} {
+            if {[llength $args] == 3 && [lindex $args 0] eq {-nonewline} &&
+                [lindex $args 2] eq $::bytes} {
+                throw {POSIX ENOSPC} "fixture disk write failure"
+            }
+            ::originalBlobTestPuts {*}$args
+        }
+        try {
+            set failed [blobTestError {receiveBlob $store $digest 256 blobTestSource}]
+        } finally {
+            rename ::puts {}
+            rename ::originalBlobTestPuts ::puts
+        }
+        set initial [inspectBlob $store $digest]
+        set ::fragments [list $bytes]
+        list $failed [dict get $initial verification] [dict get \
+            [receiveBlob $store $digest 256 blobTestSource] status]
+    } -result {{POSIX ENOSPC} missing published}
+
+    test blob-receive-2.11 {closed stage integrity is checked separately from stream integrity} -body {
+        set store [blobTestStore stage-check]
+        set ::fragments [list $bytes]
+        rename ::tclllama::catalog::checkStagedBlob ::tclllama::catalog::originalCheckStagedBlob
+
+        ##########
+        # ::tclllama::catalog::checkStagedBlob
+        #
+        # Description: Corrupt the closed synthetic stage before the real verification.
+        # Syntax: ::tclllama::catalog::checkStagedBlob component stage provider
+        # Arguments: component - Expected descriptor. stage - Fixture path. provider - SHA selector.
+        # Returns: Original verification status.
+        # Errors: Fixture I/O and verification errors propagate.
+        # Side effects: Writes to the owned synthetic stage.
+        proc ::tclllama::catalog::checkStagedBlob {component stage provider} {
+            writeCatalogFixture $stage [string repeat X [dict get $component size]]
+            return [originalCheckStagedBlob $component $stage $provider]
+        }
+        try {
+            set code [blobTestError {receiveBlob $store $digest 256 blobTestSource}]
+        } finally {
+            rename ::tclllama::catalog::checkStagedBlob {}
+            rename ::tclllama::catalog::originalCheckStagedBlob ::tclllama::catalog::checkStagedBlob
+        }
+        list $code [dict get [inspectBlob $store $digest] verification] \
+            [dict get [recover $store] status]
+    } -result {{TCLLLAMA BLOB INTEGRITY STAGE} missing idle}
+
+    test blob-concurrency-3.1 {lock excludes same and separate interpreter writers} -body {
+        set ::writerStore [blobTestStore concurrent]
+        set ::eventScript {
+            if {[dict get $event event] eq {start}} {
+                set ::busy [list \
+                    [blobTestError {receiveBlob $::writerStore $::digest 0 blobTestSource}] \
+                    [blobTestError {recover $::writerStore}] \
+                    [exec [info nameofexecutable] $::testPath --busy \
+                        [dict get $::writerStore root] $::digest]]
+            }
+            return continue
+        }
+        set ::fragments [list $bytes]
+        set result [receiveBlob $::writerStore $digest 256 blobTestSource {-progress blobTestProgress}]
+        list {*}$::busy [dict get $result status]
+    } -result {{TCLLLAMA CATALOG BUSY} {TCLLLAMA CATALOG BUSY} {TCLLLAMA CATALOG BUSY} published}
+
+    foreach {phase expected} {before_receive_blob missing after_receive_blob digest} {
+        test blob-boundary-$phase {directed failure retains only committed bytes} -body {
+            set store [blobTestStore fault-$phase]
+            set ::faultPhase $phase
+            set ::fragments [list $bytes]
+            rename ::tclllamaStoreTxn::checkpoint ::tclllamaStoreTxn::originalCheckpoint
+            interp alias {} ::tclllamaStoreTxn::checkpoint {} blobTestFault
+            try {
+                set failure [blobTestError {receiveBlob $store $digest 256 blobTestSource}]
+            } finally {
+                interp alias {} ::tclllamaStoreTxn::checkpoint {}
+                rename ::tclllamaStoreTxn::originalCheckpoint ::tclllamaStoreTxn::checkpoint
+            }
+            list $failure [dict get [inspectBlob $store $digest digest] verification] \
+                [dict get [recover $store] status]
+        } -result [list {FIXTURE FAILURE} $expected idle]
+    }
+
+    foreach {phase visible recovered discarded} {
+        receive_write missing aborted 1
+        before_receive_blob missing aborted 1
+        after_receive_blob digest idle 0
+    } {
+        test blob-crash-$phase {recover from an abrupt child exit without touching other files} -body {
+            set store [blobTestStore crash-$phase]
+            set root [dict get $store root]
+            set untouched [file join $root blobs unrelated.part]
+            writeCatalogFixture $untouched retained
+            set code [blobTestError {exec [info nameofexecutable] $testPath --crash $phase \
+                $root $source $digest 2>@1}]
+            set result [recover $store]
+            list [lindex $code 0] [lindex $code 2] \
+                [dict get [inspectBlob $store $digest digest] verification] \
+                [dict get $result status] [dict exists $result receiveDiscarded] \
+                [::tclllama::catalog::readBytes $untouched 8] [dict get [recover $store] status]
+        } -result [list CHILDKILLED SIGKILL $visible $recovered $discarded retained idle]
+    }
+
+    test blob-crash-stage-link {a reserved symlink neither resolves nor gets removed} -body {
+        set store [blobTestStore stage-link]
+        set root [dict get $store root]
+        file mkdir [file join $root blobs]
+        set stage [::tclllamaStoreTxn::receiveStage $root]
+        file link -symbolic $stage $source
+        list [blobTestError {recover $store}] \
+            [blobTestError {receiveBlob $store $digest 300 blobTestSource}] \
+            [file type $stage] [file size $source]
+    } -result {{TCLLLAMA CATALOG PATH} {TCLLLAMA CATALOG PATH} link 256}
+
+    test blob-create-4.1 {receive without changing manifests and later select a verified GGUF} -body {
+        set store [blobTestStore create]
+        set root [dict get $store root]
+        set initial [catalogManifest $root library/existing/latest \
+            [list [catalogLayer $root model previous]]]
+        set gguf [syntheticGGUF A]
+        set ggufSource [file join $fixtureRoot prior.gguf]
+        writeCatalogFixture $ggufSource $gguf
+        set from [blobTestDigest $gguf]
+        set input [open $ggufSource rb]
+        try {
+            set reception [receiveBlob $store $from [file size $ggufSource] [list blobTestRead $input]]
+            set same [expr {[::tclllama::catalog::readBytes \
+                [file join $root manifests library existing latest] 65536] eq $initial}]
+            set manifestCount [llength [listModels $store]]
+            set blobCountBefore [llength [glob -directory [file join $root blobs] sha256-*]]
+        } finally {
+            close $input
+        }
+        set created [createModel $store new "FROM $from\nSYSTEM use this" [dict create -blob $from]]
+        set row [inspect $store new digest]
+        set weightPath [dict get [lindex [dict get $row components] 0] path]
+        list $same $manifestCount [dict get $created weightsReused] \
+            [expr {$weightPath eq [dict get $reception path]}] [dict get $row status] \
+            [expr {[llength [glob -directory [file join $root blobs] sha256-*]] == $blobCountBefore + 1}] \
+            [dict get $row configuration requested system value]
+    } -result {1 1 1 1 valid 1 {use this}}
+
+    test blob-create-4.2 {require a canonical authorized digest and a verified GGUF} -body {
+        set store [blobTestStore create-rejected]
+        set ::fragments [list $bytes]
+        set path [dict get [receiveBlob $store $digest 256 blobTestSource] path]
+        set result [list \
+            [blobTestError {createModel $store one "FROM $digest" [dict create -blob /tmp/input]}] \
+            [blobTestError {createModel $store one "FROM other" [dict create -blob $digest]}] \
+            [blobTestError {createModel $store one "FROM $digest"}] \
+            [blobTestError {createModel $store one "FROM $digest" \
+                [dict create -blob $digest -file $source]}] \
+            [blobTestError {createModel $store one "FROM $digest" [dict create -blob $digest]}]]
+        writeCatalogFixture $path changed
+        lappend result [blobTestError {createModel $store one "FROM $digest" [dict create -blob $digest]}] \
+            [blobTestError {createModel $store one "FROM $emptyDigest" [dict create -blob $emptyDigest]}] \
+            [file exists [file join [dict get $store root] manifests]]
+    } -result {{TCLLLAMA BLOB DIGEST} {TCLLLAMA CATALOG MODELFILE SOURCE 1} {TCLLLAMA CATALOG NOT_FOUND} {TCLLLAMA CATALOG OPTION} {TCLLLAMA CATALOG GGUF} {TCLLLAMA CATALOG INTEGRITY} {TCLLLAMA CATALOG NOT_FOUND} 0}
+} finally {
+    file delete -force -- $fixtureRoot
+}
+
+set failures $::tcltest::numTests(Failed)
+::tcltest::cleanupTests
+exit [expr {$failures != 0}]

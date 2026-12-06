@@ -1,0 +1,348 @@
+# ========================================================================
+# catalog_integration.test
+# Project: Tcl-Llama
+# Module: Integrated catalog administration
+# License: MIT (repository LICENSE).
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Round-trip a synthetic model and exercise publication and recovery errors.
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest suite.
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Installed Tcl-Llama, Tcl 8.6, Tcltest, json::write, Tcl HTTP/TLS, OpenSSL,
+#    Python 3 and Linux util-linux flock.
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Owns two temporary stores, a loopback registry and disposable certificates.
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    Preload the desired SHA-256 and rl_json packages to select the matrix cell.
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    TCLLIBPATH=/path/to/prefix/lib tclsh tests/catalog_integration.test
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    Stops the fixture and removes all files on completion. Exits 1 on failures.
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Uses synthetic GGUF data and fictitious credentials on loopback.
+# ========================================================================
+
+package require Tcl 8.6
+package require tcltest 2
+package require json::write
+package require tclllama::catalog 0.1.0
+
+namespace import ::tcltest::test
+namespace import ::tclllama::catalog::*
+set testDirectory [file dirname [file normalize [info script]]]
+source [file join $testDirectory catalog_fixtures.tcl]
+
+##########
+# ::assertCatalog
+#
+# Description: Fail the scenario with the first unsatisfied invariant.
+# Syntax: ::assertCatalog expression
+# Arguments: expression - Trusted Tcl expression in the caller's frame.
+# Returns: Empty string on success.
+# Errors: Reports the failed expression without expanding its data.
+# Side effects: None.
+proc ::assertCatalog {expression} {
+    if {![uplevel 1 [list expr $expression]]} {
+        error "catalog integration check failed: $expression"
+    }
+}
+
+##########
+# ::integrationRead
+#
+# Description: Feed the receiver binary data from a caller-owned channel.
+# Syntax: ::integrationRead channel limit
+# Arguments: channel - Binary input. limit - Maximum octets for this read.
+# Returns: A chunk record or an EOF marker.
+# Errors: Tcl channel errors propagate.
+# Side effects: Advances the channel.
+# Execution cycle: receiveBlob invokes this synchronously until EOF or failure.
+proc ::integrationRead {channel limit} {
+    if {[eof $channel]} {
+        return {eof}
+    }
+    return [list chunk [read $channel $limit]]
+}
+
+##########
+# ::integrationCredentials
+#
+# Description: Supply fixture Basic credentials to the approved token exchange.
+# Syntax: ::integrationCredentials result context
+# Arguments: result - good or bad fixture credential selector. context - Scoped challenge.
+# Returns: A fictitious username and password.
+# Errors: None expected.
+# Side effects: Records the authorized scope for test assertions.
+# Execution cycle: The scoped client calls this on a matching 401 in the caller interpreter.
+proc ::integrationCredentials {result context} {
+    lappend ::integrationScopes [dict get $context scope]
+    set password [expr {$result eq {good} ? {fixture-private-marker-password} : {invalid}}]
+    return [dict create username fixture-private-marker-user password $password]
+}
+
+##########
+# ::integrationTerminal
+#
+# Description: Observe transport teardown before every terminal notification.
+# Syntax: ::integrationTerminal event
+# Arguments: event - Catalog transfer event dictionary.
+# Returns: continue.
+# Errors: None expected.
+# Side effects: Saves terminal observations for assertions outside the callback.
+# Execution cycle: Pull or push invokes this inline in the same Tcl interpreter.
+proc ::integrationTerminal {event} {
+    if {[dict get $event event] eq {terminal}} {
+        lappend ::integrationTerminals $event
+        # The callback runs inside the event dispatcher, two frames below the public operation.
+        lappend ::integrationResources [list [uplevel 2 {info exists client}] \
+            [lsort [interp slaves]] [lsort [chan names]]]
+    }
+    return continue
+}
+
+##########
+# ::integrationBytes
+#
+# Description: Read the exact bytes of a small test artifact.
+# Syntax: ::integrationBytes path
+# Arguments: path - Test-owned file.
+# Returns: Exact binary contents.
+# Errors: Filesystem or Tcl channel errors propagate.
+# Side effects: Opens and closes an input channel.
+proc ::integrationBytes {path} {
+    set channel [open $path rb]
+    try {
+        return [read $channel]
+    } finally {
+        close $channel
+    }
+}
+
+##########
+# ::integrationError
+#
+# Description: Verify the structured failure of one deliberately failing operation.
+# Syntax: ::integrationError command expected
+# Arguments: command - Trusted command list. expected - Exact Tcl error code.
+# Returns: Empty string.
+# Errors: A mismatch fails the test.
+# Side effects: Executes the operation within the test fixture.
+proc ::integrationError {command expected} {
+    set code [catch {{*}$command} message details]
+    assertCatalog {$code == 1 && [dict get $details -errorcode] eq $expected}
+    assertCatalog {[string first fixture-private-marker $message] < 0}
+}
+
+##########
+# ::replaceIntegrationManifest
+#
+# Description: Substitute another valid flat envelope after a streamed manifest closes.
+# Syntax: ::replaceIntegrationManifest command code result op
+# Arguments: command, code, result, op - Tcl execution trace arguments.
+# Returns: Empty string.
+# Errors: Tcl channel and filesystem errors propagate.
+# Side effects: Changes local recipe provenance without changing the manifest byte count.
+# Execution cycle: The injected leave trace runs synchronously on successful manifest download.
+proc ::replaceIntegrationManifest {command code result op} {
+    if {$code == 0 && [lindex $command 7] eq {manifest}} {
+        set path [lindex $command 4]
+        set bytes [integrationBytes $path]
+        if {![regexp -indices {"parentManifest"\s*:\s*"sha256:([0-9a-f])} $bytes match digit]} {
+            error "fixture manifest has no parent digest"
+        }
+        lassign $digit position
+        set replacement [expr {[string index $bytes $position] eq {0} ? {1} : {0}}]
+        writeCatalogFixture $path [string replace $bytes $position $position $replacement]
+    }
+}
+
+##########
+# ::integrationRoundTrip
+#
+# Description: Verify one complete administrative scenario for the selected store layout.
+# Syntax: ::integrationRoundTrip root port layout
+# Arguments: root - Fixture root. port - TLS registry port. layout - registry or ollama.
+# Returns: ok.
+# Errors: Unexpected operation errors or violated scenario invariants.
+# Side effects: Writes synthetic local and remote model records and exercises cleanup.
+# Preconditions: The test owns the two stores and the loopback registry.
+# Processing flow:
+#    P1. Receive, create, derive, inspect and copy a local model.
+#    P2. Exercise push rejection, local corruption, uncertainty and idempotent confirmation.
+#    P3. Pull, compare exact artifacts, check references, delete and recover.
+proc ::integrationRoundTrip {root port layout} {
+    # --- P1. Compose locally from a bounded synthetic receipt
+    set registry [file join $root registry]
+    set source [openStore [file join $root source] {team/alias team/model:base} $layout]
+    set target [openStore [file join $root target] {} $layout]
+    set gguf [syntheticGGUF x]
+    set provider [::tclllamaRegistryHash::provider]
+    set digest sha256:[::tclllamaRegistryHash::hashBytes $gguf $provider]
+    set inputPath [file join $root input.gguf]
+    writeCatalogFixture $inputPath $gguf
+    set size [string length $gguf]
+    foreach status {published reused} {
+        set input [open $inputPath rb]
+        try {
+            set received [receiveBlob $source $digest $size [list integrationRead $input] \
+                [dict create -size $size]]
+            assertCatalog {[dict get $received status] eq $status && [eof $input]}
+        } finally {
+            close $input
+        }
+    }
+    set blobPath [dict get [inspectBlob $source $digest digest $size] path]
+    assertCatalog {[integrationBytes $blobPath] eq $gguf}
+    set base [createModel $source team/model:base "FROM $digest" [dict create -blob $digest]]
+    set recipe "FROM team/alias\nSYSTEM Synthetic\nPARAMETER temperature 0.2"
+    set derived [createModel $source team/model:derived $recipe]
+    assertCatalog {[dict get $base weightsReused] && [dict get $derived weightsReused]}
+    assertCatalog {[dict get [createModel $source team/model:derived $recipe] status] eq {unchanged}}
+    assertCatalog {[dict get [normalize team/model:base] tag] eq {base}}
+    set copy [copyModel $source team/model:derived team/model:copy]
+    set inspected [inspect $source team/model:copy digest]
+    assertCatalog {[dict get $copy digest] eq [dict get $derived digest]}
+    assertCatalog {[integrationBytes [dict get $derived path]] eq [integrationBytes [dict get $copy path]]}
+    assertCatalog {[dict get [referenceCounts $source] $digest count] == 3}
+    assertCatalog {[llength [listModels $source digest]] == 4}
+
+    # --- P2. Verify rejection, local corruption and readback after an uncertain PUT
+    set authority localhost:$port
+    set remote $authority/team/model:latest
+    set auth [dict create registry $authority repository team/model operation push \
+        realm https://$authority/token service catalog-fixture provider {integrationCredentials good}]
+    set pushOptions [dict create -cafile [file join $::integrationCertificates ca.crt] -auth $auth \
+        -progress integrationTerminal -timeout 5000 -retryDelay 0]
+    set bad [dict replace $pushOptions -auth [dict replace $auth provider {integrationCredentials bad}]]
+    set ::integrationScopes {}
+    set ::integrationTerminals {}
+    set ::integrationResources {}
+    set resources [list 0 [lsort [interp slaves]] [lsort [chan names]]]
+    integrationError [list pushModel $source team/model:copy $remote $bad] {TCLLLAMA REGISTRY AUTH DENIED}
+    set requests [integrationBytes [file join $registry requests]]
+    writeCatalogFixture $blobPath [string replace $gguf end end y]
+    integrationError [list pushModel $source team/model:copy $remote $pushOptions] {TCLLLAMA CATALOG INTEGRITY}
+    assertCatalog {[integrationBytes [file join $registry requests]] eq $requests}
+    writeCatalogFixture $blobPath $gguf
+    writeCatalogFixture [file join $registry mode] hide-manifest
+    integrationError [list pushModel $source team/model:copy $remote $pushOptions] {TCLLLAMA PUSH UNCERTAIN}
+    set uncertain [lindex $::integrationTerminals end]
+    assertCatalog {[dict get $uncertain publication] eq {uncertain}}
+    set total [dict get $uncertain declaredBytes]
+    assertCatalog {$total > $size && [dict get $uncertain transmittedBytes] == $total &&
+        [dict get $uncertain confirmedBytes] == $total}
+    writeCatalogFixture [file join $registry mode] normal
+    set replay [pushModel $source team/model:copy $remote $pushOptions]
+    assertCatalog {[dict get $replay status] eq {unchanged} &&
+        [dict get $replay transmittedBytes] == 0 && [dict get $replay reusedBytes] == $total}
+    set requests [integrationBytes [file join $registry requests]]
+    assertCatalog {[regexp -all -line {^PUT /v2/team/model/manifests/latest$} $requests] == 1}
+    set published [pushModel $source team/model:copy $authority/team/model:second $pushOptions]
+    assertCatalog {[dict get $published status] eq {published} &&
+        [dict get $published publication] eq {confirmed} && [dict get $published reusedBytes] == $total}
+
+    # --- P3. Validate fresh and reused pull, shared deletion and recovery
+    writeCatalogFixture [file join $registry mode] auth-pull
+    set pullOptions [dict replace $pushOptions -auth [dict replace $auth operation pull]]
+    set pullRequest ::tclllama::catalog::pullRequest
+    trace add execution $pullRequest leave ::replaceIntegrationManifest
+    try {
+        integrationError [list pullModel $target $remote $pullOptions] {TCLLLAMA PULL INTEGRITY}
+    } finally {
+        trace remove execution $pullRequest leave ::replaceIntegrationManifest
+    }
+    assertCatalog {[listModels $target] eq {} && [dict get [recover $target] status] eq {idle}}
+    set pulled [pullModel $target $remote $pullOptions]
+    assertCatalog {[dict get $pulled status] eq {published} && [dict get $pulled downloadedBytes] == $total &&
+        [dict get $pulled declaredBytes] == $total && [dict get $pulled reusedBytes] == 0}
+    set repeat [pullModel $target $remote $pullOptions]
+    assertCatalog {[dict get $repeat status] eq {unchanged} && [dict get $repeat downloadedBytes] == 0 &&
+        [dict get $repeat reusedBytes] == $total}
+    set expectedName [expr {$layout eq {ollama} ? $remote : {team/model:latest}}]
+    set other [inspect $target $expectedName digest]
+    set left [dict get $inspected manifest]
+    set right [dict get $other manifest]
+    assertCatalog {[dict get $left digest] eq [dict get $right digest] &&
+        [integrationBytes [dict get $left path]] eq [integrationBytes [dict get $right path]] &&
+        [integrationBytes [dict get $right path]] eq [integrationBytes [file join $registry manifest-latest]]}
+    set localParts [dict get $inspected components]
+    set remoteParts [dict get $other components]
+    assertCatalog {[llength $localParts] == [llength $remoteParts]}
+    foreach local $localParts fetched $remoteParts {
+        set key [dict get $local digest]
+        assertCatalog {$key eq [dict get $fetched digest] &&
+            [dict get $local verification] eq {digest} && [dict get $fetched verification] eq {digest}}
+        set data [integrationBytes [dict get $local path]]
+        assertCatalog {$data eq [integrationBytes [dict get $fetched path]] &&
+            $data eq [integrationBytes [file join $registry blob-$key]] &&
+            $key eq "sha256:[::tclllamaRegistryHash::hashBytes $data $provider]"}
+    }
+    assertCatalog {[dict get [referenceCounts $target] $digest count] == 1}
+    set removed [deleteModel $source team/model:copy collect]
+    assertCatalog {[dict exists $removed retained $digest] && [dict get [referenceCounts $source] $digest count] == 2}
+    set removed [deleteModel $source team/model:derived collect]
+    assertCatalog {[dict exists $removed retained $digest] && [dict get [referenceCounts $source] $digest count] == 1}
+    assertCatalog {[dict get [inspectBlob $source $digest digest $size] verification] eq {digest}}
+    writeCatalogFixture [file join [dict get $source root] blobs .tclllama-receive.part] partial
+    set recovered [recover $source]
+    assertCatalog {[dict get $recovered receiveDiscarded] &&
+        [dict get [recover $source] status] eq {idle} && [dict get [recover $target] status] eq {idle}}
+    assertCatalog {[llength $::integrationResources] == 8}
+    foreach observed $::integrationResources {
+        assertCatalog {$observed eq $resources}
+    }
+    assertCatalog {{repository:team/model:pull,push} in $::integrationScopes &&
+        {repository:team/model:pull} in $::integrationScopes}
+    return ok
+}
+
+set reservation [file tempfile fixtureRoot]
+close $reservation
+file delete -- $fixtureRoot
+file mkdir $fixtureRoot
+set integrationCertificates [file join $fixtureRoot tls]
+set fixture [file join $testDirectory registry_fixture.py]
+try {
+    exec python3 $fixture $integrationCertificates --certificates
+    foreach layout {registry ollama} {
+        test catalog-integration-$layout {authenticated round-trip in one flat store layout} -setup {
+            set root [file join $fixtureRoot $layout]
+            writeCatalogFixture [file join $root registry mode] normal
+            set command [list python3 $fixture [file join $root registry] --tls $integrationCertificates]
+            set server [open |$command r]
+            set port [gets $server]
+            assertCatalog {[string is integer -strict $port]}
+        } -body {
+            integrationRoundTrip $root $port $layout
+        } -cleanup {
+            if {[info exists server]} {
+                catch {exec kill -TERM {*}[pid $server]}
+                catch {close $server}
+                unset server
+            }
+        } -result ok
+    }
+} finally {
+    file delete -force -- $fixtureRoot
+}
+set failed $::tcltest::numTests(Failed)
+::tcltest::cleanupTests
+if {$failed} {
+    exit 1
+}

@@ -321,9 +321,12 @@ foreach scenario [dict get $options -scenarios] {
                         set success 0
                         continue
                     }
+                    # The catalog has its own model-free run with an optional JSON dependency.
                     foreach testPath [lsort [glob -nocomplain [file join $repo tests *.test]]] {
                         if {[file tail $testPath] in {
-                            failure_injection.test native_boundary.test input_validation.test sha256_load.test
+                            failure_injection.test native_boundary.test input_validation.test
+                            sha256_load.test model_catalog.test catalog_mutations.test catalog_pull.test
+                            catalog_create.test catalog_blobs.test
                         }} {
                             continue
                         }

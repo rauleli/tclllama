@@ -1,0 +1,442 @@
+#!/usr/bin/env tclsh
+# ========================================================================
+# model_catalog.test
+# Project: Tcl-Llama
+# Module: Local catalog regression suite
+# License: MIT (repository LICENSE).
+# Description: Verify catalog identity, store isolation, integrity and metadata boundaries.
+# Public API: Standalone Tcltest suite.
+# Dependencies: Tcl 8.6, Tcltest 2, Tcllib json::write, the indexed catalog and
+#    its dependencies, with Tcl http and TLS for the legacy registry case.
+#    Optional tclllama binding and synthetic gguf-fixture executable.
+# Files: Builds synthetic stores below a private temporary directory and removes them.
+# Configuration: TCLLIBPATH locates the catalog. TCLLLAMA_TEST_GGUF_FIXTURE selects
+#    the optional generator binary. No real model files are used.
+# Usage: tclsh tests/model_catalog.test ?package-directory?
+#    Without a directory, discover the package via TCLLIBPATH.
+# Lifecycle: Create one private fixture root, run cases and delete the root in finally.
+#    Exit status is 1 if a Tcltest case fails.
+# ========================================================================
+
+package require Tcl 8.6
+if {$argc > 1} {
+    puts stderr "usage: tclsh model_catalog.test ?package-directory?"
+    exit 2
+}
+if {$argc == 1} {
+    lappend auto_path [file normalize [lindex $argv 0]]
+}
+set argv {}
+set argc 0
+package require tcltest 2
+package require json::write
+package require tclllama::catalog 0.1.0
+namespace import ::tcltest::test
+
+source [file join [file dirname [info script]] catalog_fixtures.tcl]
+
+set reservation [file tempfile fixtureRoot]
+close $reservation
+file delete -- $fixtureRoot
+file mkdir $fixtureRoot
+
+try {
+    set root [file join $fixtureRoot first]
+    set other [file join $fixtureRoot second]
+    set weights [catalogLayer $root model abc]
+    set weights2 [catalogLayer $other model def]
+    set withConfig [catalogLayer $root config \
+        {{"model_format":"gguf","capabilities":["vision"],"renderer":"declared"}}]
+    set firstTemplate [catalogLayer $root template old]
+    set finalTemplate [catalogLayer $root template {}]
+    set system [catalogLayer $root system instructions]
+    set paramsOne [catalogLayer $root params {{"temperature":0.7,"stop":["one"],"zero":0}}]
+    set paramsTwo [catalogLayer $root params {{"temperature":1,"stop":["two","three"],"f":false}}]
+    set messages [catalogLayer $root messages {[{"role":"user","content":"example"}]}]
+    set licenseOne [catalogLayer $root license license-one]
+    set licenseTwo [catalogLayer $root license license-two]
+    set projector [catalogLayer $root projector synthetic-projector]
+    set adapter [catalogLayer $root adapter synthetic-adapter]
+    set recipe [list $firstTemplate $finalTemplate $system $paramsOne $paramsTwo $messages \
+        $licenseOne $licenseTwo $projector $adapter]
+
+    catalogManifest $root library/model/latest [linsert $recipe 0 $weights] $withConfig
+    catalogManifest $root library/model/bare [list $weights]
+    catalogManifest $other library/model/latest [list $weights2]
+    set store [::tclllama::catalog::openStore $root \
+        {stable stable2 stable2 model broken missing}]
+    set independent [::tclllama::catalog::openStore $other]
+
+    test catalog-identity-1.1 {defaults and explicit qualified names agree} -body {
+        set a [::tclllama::catalog::normalize model]
+        set b [::tclllama::catalog::normalize registry.ollama.ai/library/model:latest]
+        list [expr {$a eq $b}] [dict get $b canonical]
+    } -result {1 registry.ollama.ai/library/model:latest}
+
+    test catalog-identity-1.2 {case, dotted legacy namespaces and optional tags are explicit} -body {
+        dict get [::tclllama::catalog::normalize Team.V1/_Model:_tag] canonical
+    } -result registry.ollama.ai/Team.V1/_Model:_tag
+
+    test catalog-identity-1.3 {invalid and ambiguous names never reach path resolution} -body {
+        set rejected {}
+        foreach reference [list {} ../model a/../m a//m /a a/ m: a:b:c ./m \
+            https://registry.ollama.ai/library/m {a\b} m@sha256:abcd sha256:xyz \
+            "m\x00x" [string repeat a 81]] {
+            catch {::tclllama::catalog::normalize $reference} message options
+            lappend rejected [dict get $options -errorcode]
+        }
+        lsort -unique $rejected
+    } -result {{TCLLLAMA CATALOG REFERENCE}}
+
+    test catalog-identity-1.4 {explicit store root isolates matching names across stores} -body {
+        set one [::tclllama::catalog::inspect $store model]
+        set two [::tclllama::catalog::inspect $independent model]
+        list [expr {[dict get $one identity canonical] eq [dict get $two identity canonical]}] \
+            [expr {[dict get $one weights] ne [dict get $two weights]}]
+    } -result {1 1}
+
+    test catalog-identity-1.5 {same weights do not identify the manifest or recipe} -body {
+        set a [::tclllama::catalog::inspect $store model]
+        set b [::tclllama::catalog::inspect $store model:bare]
+        list [expr {[dict get $a weights] eq [dict get $b weights]}] \
+            [expr {[dict get $a identity manifestDigest] ne [dict get $b identity manifestDigest]}] \
+            [dict exists $a configuration requested template] \
+            [dict exists $b configuration requested template]
+    } -result {1 1 1 0}
+
+    test catalog-identity-1.6 {digest lookup and named pins are over the exact manifest bytes} -body {
+        set record [::tclllama::catalog::inspect $store model]
+        set pin [dict get $record manifest digest]
+        set byDigest [::tclllama::catalog::inspect $store @$pin]
+        set byBoth [::tclllama::catalog::inspect $store model@$pin]
+        list [expr {[dict get $record identity] eq [dict get $byDigest identity]}] \
+            [expr {[dict get $byBoth identity manifestDigest] eq $pin}]
+    } -result {1 1}
+
+    test catalog-identity-1.7 {named pin mismatch fails and a weight digest is not a manifest} -body {
+        set pin [lindex [dict get [::tclllama::catalog::inspect $store model] weights] 0]
+        catch {::tclllama::catalog::inspect $store model@$pin} message badPin
+        catch {::tclllama::catalog::inspect $store $pin} message badWeight
+        list [dict get $badPin -errorcode] [dict get $badWeight -errorcode]
+    } -result {{TCLLLAMA CATALOG DIGEST} {TCLLLAMA CATALOG NOT_FOUND}}
+
+    test catalog-identity-1.8 {multiple names for identical manifest bytes make digest lookup ambiguous} \
+        -setup {
+        catalogManifest $root library/duplicate/latest [list $weights]
+    } -body {
+        set pin [dict get [::tclllama::catalog::inspect $store model:bare] manifest digest]
+        catch {::tclllama::catalog::inspect $store $pin} message options
+        list [dict get $options -errorcode] \
+            [dict get [::tclllama::catalog::inspect $store model:bare@$pin] status]
+    } -cleanup {
+        file delete -- [file join $root manifests library duplicate latest]
+        file delete -- [file join $root manifests library duplicate]
+    } -result {{TCLLLAMA CATALOG AMBIGUOUS} valid}
+
+    test catalog-identity-1.9 {exact case and legacy registry host isolation are enforced} -body {
+        catch {::tclllama::catalog::inspect $store Model} message missing
+        catch {::tclllama::catalog::inspect $store example.com/library/model} message foreign
+        list [dict get $missing -errorcode] [dict get $foreign -errorcode]
+    } -result {{TCLLLAMA CATALOG NOT_FOUND} {TCLLLAMA CATALOG REFERENCE}}
+
+    test catalog-alias-2.1 {chains retain the requested alias and resolved immutable identity} -body {
+        set record [::tclllama::catalog::inspect $store stable]
+        list [dict get $record requested canonical] [dict get $record identity canonical] \
+            [dict get $record aliasChain]
+    } -result [list registry.ollama.ai/library/stable:latest registry.ollama.ai/library/model:latest \
+        {registry.ollama.ai/library/stable:latest registry.ollama.ai/library/stable2:latest}]
+
+    test catalog-alias-2.2 {alias cycles, shadowing and normalized duplicate keys are errors} -body {
+        set cycle [::tclllama::catalog::openStore $root {a b b a}]
+        catch {::tclllama::catalog::inspect $cycle a} message cycleError
+        catch {::tclllama::catalog::openStore $root {model unrelated}} message shadowError
+        catch {::tclllama::catalog::openStore $root {a b library/a:latest c}} message duplicate
+        list [dict get $cycleError -errorcode] [dict get $shadowError -errorcode] \
+            [dict get $duplicate -errorcode]
+    } -result {{TCLLLAMA CATALOG ALIAS} {TCLLLAMA CATALOG ALIAS} {TCLLLAMA CATALOG ALIAS}}
+
+    test catalog-alias-2.3 {aliases can target immutable manifest pins} -body {
+        set pin [dict get [::tclllama::catalog::inspect $store model] manifest digest]
+        set pinned [::tclllama::catalog::openStore $root [list pin @$pin]]
+        set result [::tclllama::catalog::inspect $pinned pin]
+        list [dict get $result status] [expr {[dict get $result identity manifestDigest] eq $pin}]
+    } -result {valid 1}
+
+    test catalog-alias-2.4 {a requested pin cannot override a conflicting alias target pin} -body {
+        set pin [dict get [::tclllama::catalog::inspect $store model] manifest digest]
+        set different [dict get [::tclllama::catalog::inspect $store model:bare] manifest digest]
+        set pinned [::tclllama::catalog::openStore $root [list pin model@$pin]]
+        catch {::tclllama::catalog::inspect $pinned pin@$different} message options
+        dict get $options -errorcode
+    } -result {TCLLLAMA CATALOG ALIAS}
+
+    test catalog-list-3.1 {sorted listing includes aliases and reports a dangling alias} -body {
+        set names {}
+        set statuses {}
+        foreach record [::tclllama::catalog::listModels $store] {
+            lappend names [dict get $record requested name]
+            lappend statuses [dict get $record status]
+        }
+        list $names $statuses
+    } -result {{broken model model stable2 stable} {incomplete valid valid valid valid}}
+
+    test catalog-list-3.2 {new roots and missing names leave the filesystem untouched} -body {
+        set absent [file join $fixtureRoot absent]
+        set empty [::tclllama::catalog::openStore $absent]
+        catch {::tclllama::catalog::inspect $empty missing} message options
+        list [::tclllama::catalog::listModels $empty] [file exists $absent] \
+            [dict get $options -errorcode]
+    } -result {{} 0 {TCLLLAMA CATALOG NOT_FOUND}}
+
+    test catalog-list-3.3 {the explicit Ollama flat layout retains the host namespace} -body {
+        set hostRoot [file join $fixtureRoot host]
+        set layer [catalogLayer $hostRoot model xyz]
+        catalogManifest $hostRoot example.net/owner/m/latest [list $layer]
+        set hostStore [::tclllama::catalog::openStore $hostRoot {} ollama]
+        set record [lindex [::tclllama::catalog::listModels $hostStore] 0]
+        list [dict get $record identity canonical] [dict get $record status]
+    } -result {example.net/owner/m:latest valid}
+
+    test catalog-store-3.4 {relative roots remain bound to the opening directory} -body {
+        set origin [pwd]
+        try {
+            cd $fixtureRoot
+            set relative [::tclllama::catalog::openStore first]
+            cd $other
+            dict get [::tclllama::catalog::inspect $relative model] status
+        } finally {
+            cd $origin
+        }
+    } -result valid
+
+    test catalog-storage-4.1 {default listing does not hash blob contents} -setup {
+        rename ::tclllamaRegistryHash::hashFile ::catalogTestOriginalHashFile
+        interp alias {} ::tclllamaRegistryHash::hashFile {} error {unexpected full-file hash}
+    } -body {
+        set record [lindex [::tclllama::catalog::listModels $independent] 0]
+        dict get [lindex [dict get $record components] 0] verification
+    } -cleanup {
+        rename ::tclllamaRegistryHash::hashFile {}
+        rename ::catalogTestOriginalHashFile ::tclllamaRegistryHash::hashFile
+    } -result size
+
+    test catalog-storage-4.2 {same-length changed content fails only at digest level} -setup {
+        set integrityRoot [file join $fixtureRoot integrity]
+        set layer [catalogLayer $integrityRoot model abc]
+        catalogManifest $integrityRoot library/m/latest [list $layer]
+        set integrity [::tclllama::catalog::openStore $integrityRoot]
+        set blobPath [lindex [glob -directory [file join $integrityRoot blobs] *] 0]
+        writeCatalogFixture $blobPath xyz
+    } -body {
+        set results {}
+        foreach check {existence size digest} {
+            set record [::tclllama::catalog::inspect $integrity m $check]
+            lappend results [dict get $record status] \
+                [dict get [lindex [dict get $record components] 0] verification]
+        }
+        set results
+    } -result {valid present valid size corrupt digest_mismatch}
+
+    test catalog-storage-4.3 {size mismatch is classified without hashing and preserves bytes} -setup {
+        writeCatalogFixture $blobPath zz
+        set before [::tclllama::catalog::readBytes $blobPath 20]
+        set modified [file mtime $blobPath]
+    } -body {
+        set row [::tclllama::catalog::inspect $integrity m digest]
+        set blob [lindex [dict get $row components] 0]
+        list [dict get $blob verification] [dict get $blob actualSize] \
+            [expr {$before eq [::tclllama::catalog::readBytes $blobPath 20]}] \
+            [expr {$modified == [file mtime $blobPath]}]
+    } -result {size_mismatch 2 1 1}
+
+    test catalog-storage-4.4 {a missing role is incomplete and does not create a blob} -body {
+        set missing [catalogLayer $root projector absent 0]
+        catalogManifest $root library/no-projector/latest [list $weights $missing]
+        set row [::tclllama::catalog::inspect $store no-projector]
+        set blob [lindex [dict get $row components] 1]
+        list [dict get $row status] [dict get $blob verification] [file exists [dict get $blob path]]
+    } -result {incomplete missing 0}
+
+    test catalog-storage-4.5 {a digest check reuses one hash for a shared blob in one list} -setup {
+        set sharedRoot [file join $fixtureRoot shared]
+        set layer [catalogLayer $sharedRoot model shared-data]
+        catalogManifest $sharedRoot library/a/latest [list $layer]
+        catalogManifest $sharedRoot library/b/latest [list $layer]
+        rename ::tclllamaRegistryHash::hashFile ::catalogTestOriginalHashFile
+        set hashCalls 0
+        trace add execution ::catalogTestOriginalHashFile enter {apply {{command operation} {
+            incr ::hashCalls
+        }}}
+        interp alias {} ::tclllamaRegistryHash::hashFile {} ::catalogTestOriginalHashFile
+    } -body {
+        set rows [::tclllama::catalog::listModels [::tclllama::catalog::openStore $sharedRoot] digest]
+        list [llength $rows] $hashCalls [dict get [lindex $rows 1] status]
+    } -cleanup {
+        rename ::tclllamaRegistryHash::hashFile {}
+        trace remove execution ::catalogTestOriginalHashFile enter {apply {{command operation} {
+            incr ::hashCalls
+        }}}
+        rename ::catalogTestOriginalHashFile ::tclllamaRegistryHash::hashFile
+    } -result {2 1 valid}
+
+    test catalog-storage-4.6 {traversal, symlink roots, directories, manifests and blobs are rejected} \
+        -setup {
+        set outside [file join $fixtureRoot integrity]
+        set linkRoot [file join $fixtureRoot link]
+        file link -symbolic $linkRoot $outside
+        set badRoot [file join $fixtureRoot bad]
+        set manifests [file join $badRoot manifests library]
+        file mkdir [file join $manifests linked-tag]
+        file link -symbolic [file join $manifests linked-name] \
+            [file join $outside manifests library m]
+        file link -symbolic [file join $manifests linked-tag latest] \
+            [file join $outside manifests library m latest]
+        catalogManifest $badRoot library/linked-blob/latest [list $weights]
+        file mkdir [file join $badRoot blobs]
+        set digest [::rl_json::json get $weights digest]
+        file link -symbolic [file join $badRoot blobs [string map {: -} $digest]] $blobPath
+        set pathStore [::tclllama::catalog::openStore $badRoot]
+    } -body {
+        catch {::tclllama::catalog::openStore $linkRoot} message linkError
+        catch {::tclllama::catalog::openStore [file join $root .. second]} message dotError
+        catch {::tclllama::catalog::inspect $pathStore linked-name} message parentError
+        catch {::tclllama::catalog::inspect $pathStore linked-tag} message leafError
+        set row [::tclllama::catalog::inspect $pathStore linked-blob digest]
+        list [dict get $linkError -errorcode] [dict get $dotError -errorcode] \
+            [dict get $parentError -errorcode] [dict get $leafError -errorcode] \
+            [dict get $row status] [dict get [lindex [dict get $row components] 0] verification]
+    } -result [list {TCLLLAMA CATALOG PATH} {TCLLLAMA CATALOG PATH} {TCLLLAMA CATALOG PATH} \
+        {TCLLLAMA CATALOG PATH} corrupt unreadable]
+
+    test catalog-storage-4.7 {unknown component roles and incompatible envelopes stay visible} -body {
+        set unknown [catalogLayer $root unknown fixture]
+        catalogManifest $root library/unknown/latest [list $weights $unknown]
+        writeCatalogFixture [file join $root manifests library v2list latest] \
+            {{"schemaVersion":2,"mediaType":"application/vnd.ollama.manifest.list.v2+json","manifests":[]}}
+        list [dict get [::tclllama::catalog::inspect $store unknown] status] \
+            [dict get [::tclllama::catalog::inspect $store v2list] status]
+    } -result {unsupported unsupported}
+
+    test catalog-storage-4.8 {bad JSON, wrong types and malformed digest/size are corrupt} -body {
+        set cases [list {{"schemaVersion":2,"layers":[],"config":null}} \
+            {{"schemaVersion":"2","layers":[]}} {{"schemaVersion":2,"layers":{}}} \
+            {{"schemaVersion":2,"layers":[]} trailing} {{/* comment */"schemaVersion":2,"layers":[]}} \
+            [string map {sha256: sha512:} $weights] \
+            [catalogManifest $root library/prepared-bad/latest [list \
+                [string map {{: 3} {: -1}} $weights]]]]
+        set statuses {}
+        foreach bytes $cases {
+            writeCatalogFixture [file join $root manifests library malformed latest] $bytes
+            lappend statuses [dict get [::tclllama::catalog::inspect $store malformed] status]
+        }
+        set statuses
+    } -result {corrupt corrupt corrupt corrupt corrupt corrupt corrupt}
+
+    test catalog-storage-4.9 {wrong-sized text is unresolved even for an existence snapshot} -body {
+        set textRoot [file join $fixtureRoot text]
+        set model [catalogLayer $textRoot model fixture]
+        set config [catalogLayer $textRoot system hello]
+        catalogManifest $textRoot library/m/latest [list $model $config]
+        set path [file join $textRoot blobs \
+            [string map {: -} [::rl_json::json get $config digest]]]
+        writeCatalogFixture $path x
+        set row [::tclllama::catalog::inspect [::tclllama::catalog::openStore $textRoot] m existence]
+        list [dict get $row status] [dict get $row configuration requested system type]
+    } -result {corrupt unresolved}
+
+    test catalog-config-5.1 {configuration copies types and provenance with explicit precedence} -body {
+        set row [::tclllama::catalog::inspect $store model digest]
+        set config [dict get $row configuration]
+        set requested [dict get $config requested]
+        set parameters [dict get $requested parameters value]
+        set stops {}
+        foreach stop [dict get $parameters stop value] {
+            lappend stops [dict get $stop value]
+        }
+        list [dict get $row status] [dict get $requested template value] \
+            [dict get $requested system value] [dict get $parameters temperature value] \
+            [dict get $parameters zero value] [dict get $parameters f type] $stops \
+            [llength [dict get $requested license]] [llength [dict get $requested projector]] \
+            [dict get $config effective status] \
+            [dict get [lindex [dict get $row declaredCapabilities value] 0] value] \
+            [dict get $row binding projectorCompatibility]
+    } -result {valid {} instructions 1 0 boolean {two three} 2 1 deferred vision unknown}
+
+    test catalog-config-5.3 {stored FROM and shard labels are data and never become filesystem paths} \
+        -body {
+        set named $weights
+        ::rl_json::json set named from [::rl_json::json string ../../external.gguf]
+        ::rl_json::json set named name [::rl_json::json string shard.gguf]
+        catalogManifest $root library/provenance/latest [list $named]
+        set result [::tclllama::catalog::inspect $store provenance]
+        set layer [lindex [dict get $result components] 0]
+        list [dict get $result status] [dict get $layer from] [dict get $layer name] \
+            [expr {[dict get $result configuration from] eq [dict get $result weights]}]
+    } -result {valid ../../external.gguf shard.gguf 1}
+
+    test catalog-config-5.2 {bad typed configuration cannot become effective} -body {
+        set params [catalogLayer $root params {[1,2]}]
+        catalogManifest $root library/bad-params/latest [list $weights $params]
+        set row [::tclllama::catalog::inspect $store bad-params]
+        list [dict get $row status] [dict get $row configuration requested parameters type] \
+            [dict get $row configuration effective status]
+    } -result {corrupt unresolved deferred}
+
+    test catalog-package-6.1 {a fresh interpreter needs neither Thread, HTTP, TLS nor the binding} -body {
+        list [package provide tclllama::catalog] [package provide Thread] [package provide http] \
+            [package provide tls] [package provide tclllama] [info commands ::llama::gguf_open]
+    } -result {0.1.0 {} {} {} {} {}}
+
+    ::tcltest::testConstraint ggufFixture [expr {
+        [info exists ::env(TCLLLAMA_TEST_GGUF_FIXTURE)] &&
+        [file executable $::env(TCLLLAMA_TEST_GGUF_FIXTURE)]}]
+
+    test catalog-gguf-7.1 {real binding copies GGUF declarations without inference or leaked handles} \
+        -constraints ggufFixture -setup {
+        set fixture [file join $fixtureRoot metadata.gguf]
+        exec $::env(TCLLLAMA_TEST_GGUF_FIXTURE) $fixture
+        set ggufRoot [file join $fixtureRoot gguf]
+        set layer [catalogLayer $ggufRoot model [::tclllama::catalog::readBytes $fixture 1048576]]
+        set proj [catalogLayer $ggufRoot projector junk]
+        catalogManifest $ggufRoot library/m/latest [list $layer $proj]
+        package require tclllama 0.1.0
+        set original [lsort [info commands ::llama::*]]
+        foreach command {model_load context_create init} {
+            rename ::llama::$command ::llama::catalogTest$command
+            interp alias {} ::llama::$command {} error {inference forbidden in this test}
+        }
+    } -body {
+        set row [::tclllama::catalog::inspect [::tclllama::catalog::openStore $ggufRoot] m digest 1]
+        lassign [dict get $row gguf entries] model projector
+        list [dict get $model status] [dict exists $model info tensor_count] \
+            [dict get $model fields test.scalar.u64 value] \
+            [dict get $model fields test.array.u64 type] \
+            [dict exists $model fields test.array.u64 values] [dict get $projector status] [dict get $row binding ggufReader] \
+            [dict get $row binding inferenceCompatibility] [package provide Thread]
+    } -cleanup {
+        foreach command {model_load context_create init} {
+            rename ::llama::$command {}
+            rename ::llama::catalogTest$command ::llama::$command
+        }
+        if {[lsort [info commands ::llama::*]] ne $original} {
+            error "GGUF inspection leaked a binding command"
+        }
+    } -result {read 1 18446744073709551615 array 0 unreadable available unknown {}}
+    test catalog-legacy-8.1 {legacy commands and catalog read the same flat on-disk entry} -body {
+        set repo [file join [file dirname [info script]] ..]
+        source [file join $repo library ollama_registry.tcl]
+        set ::ollama_registry::models_dir $other
+        ::ollama_registry::silent
+        set legacyNames [::ollama_registry::list_local_models]
+        set legacyPath [::ollama_registry::get_model_path model]
+        ::ollama_registry::show_model_info model
+        set row [::tclllama::catalog::inspect $independent model digest]
+        list $legacyNames [expr {$legacyPath eq [dict get [lindex [dict get $row components] 0] path]}] \
+            [dict get $row status]
+    } -result {model:latest 1 valid}
+} finally {
+    file delete -force -- $fixtureRoot
+}
+set failures $::tcltest::numTests(Failed)
+::tcltest::cleanupTests
+exit [expr {$failures != 0}]

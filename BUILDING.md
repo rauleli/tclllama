@@ -42,6 +42,63 @@ directory and generated `pkgIndex.tcl`. The historic internal value `7.5` is
 not used as current package metadata. Public version `1.0.0` remains reserved
 for the joint tclllama and `tclllama-server` release.
 
+## Local catalog checks
+
+The TEA install and the local development build both place the Tcl catalog
+beside the package index. The catalog requires Tcl 8.6 and `rl_json` 0.15.7
+or a compatible 0.x release. The matrix uses `rl_json` 0.15.7 and 0.17.8
+with native SHA-256 2.0 and Tcllib SHA-256 1.0.4. To exercise the installed
+package with isolated fixture stores,
+point `TCLLIBPATH` at the package directory.
+
+```sh
+TCLLIBPATH=/path/to/lib/tclllama0.1.0 tclsh tests/model_catalog.test
+TCLLIBPATH=/path/to/lib/tclllama0.1.0 tclsh tests/catalog_mutations.test
+TCLLIBPATH=/path/to/lib/tclllama0.1.0 tclsh tests/catalog_pull.test
+TCLLIBPATH=/path/to/lib/tclllama0.1.0 tclsh tests/catalog_push.test
+TCLLIBPATH=/path/to/lib/tclllama0.1.0 tclsh tests/catalog_create.test
+TCLLIBPATH=/path/to/lib/tclllama0.1.0 tclsh tests/catalog_blobs.test
+TCLLIBPATH=/path/to/lib/tclllama0.1.0 tclsh tests/catalog_integration.test
+```
+
+Set `TCLLLAMA_TEST_GGUF_FIXTURE` to the executable produced by the
+`gguf-fixture` target in `Makefile.local` to include the native metadata case.
+The reader test generates a synthetic file and uses the package from
+`TCLLIBPATH`. Run the mutation suite as an unprivileged Linux user with
+util-linux `flock`. The suite uses only temporary stores, including for
+the lock, permission and process-termination cases. The pull suite also
+requires Tcl HTTP 2.9.8 and Python for a fixture registry bound to loopback.
+The push and integration suites use Tcl HTTP 2.9.8, Tcl TLS 1.7.22,
+the `openssl` executable and Python 3.9 or later. They generate disposable
+certificates and use fictitious credentials. The integration suite verifies
+two separate flat store layouts through authenticated push and pull.
+The verified Fedora 43 environment loaded Tcl HTTP 2.9.8 and Tcl TLS 1.7.22.
+Tcl TLS reported OpenSSL 3.4.0, and the certificate identity tool reported
+OpenSSL 3.5.9. The tests use synthetic bytes and make no external registry
+requests. To select a provider and `rl_json` version, require those packages in
+a clean `tclsh` before sourcing the suite. See
+[MODEL_CATALOG.md](MODEL_CATALOG.md#registry-tls-and-authorization) for runtime
+trust settings.
+
+Local GGUF import needs the N5A native GGUF reader from the installed binding,
+the shared catalog SHA-256 provider, and Linux `flock`. Derivation from an
+existing verified manifest uses the Tcl catalog and does not load the binding.
+The creation suite builds a small synthetic GGUF in Tcl and exercises
+process interruption with `SIGKILL`. Run with
+`TCLLLAMA_TEST_CREATE_SHA=0` to select Tcllib instead of the native provider,
+and with `TCLLLAMA_TEST_CREATE_JSON=0.15.7` or `0.17.8` to select a specific
+installed `rl_json` release. A trained inference check requires a separate
+authorized GGUF and an isolated store. See [MODEL_CATALOG.md](MODEL_CATALOG.md)
+for the local creation and inspection examples.
+
+Blob inspection and reception use the catalog and SHA-256 with Linux
+`flock` for writes. The blob suite also uses N5A to check creation from a
+previously received synthetic GGUF. Select Tcllib using
+`TCLLLAMA_TEST_BLOB_SHA=0`, or an installed JSON provider version using
+`TCLLLAMA_TEST_BLOB_JSON`. The standalone receipt example works from a
+clean tclsh with the installed package and a local binary fixture. The
+receiver takes a per-transfer byte limit and owns no input channel.
+
 ## TEA configuration, installation and load check
 
 The TEA configure flow has been verified on Fedora 43 with ActiveTcl 8.6.14

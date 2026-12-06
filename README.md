@@ -192,6 +192,25 @@ diagnostics. `llama::clear_cache $handle` resets inference context and sampler
 history. The full API reference also covers snapshots, constrained generation,
 callbacks and stop behavior.
 
+## Local Model Catalog
+
+Use `package require tclllama::catalog 0.1.0` to list or inspect models in an
+explicit store from an independent Tcl application. The catalog returns Tcl
+records for names, manifest digests, component verification and stored
+configuration in either the `registry` or flat `ollama` store layout. GGUF
+metadata inspection is optional. Local writers can
+copy named manifests, delete references, count shared components and recover
+interrupted operations. `importGGUF` stores a verified local GGUF and
+`createModel` persists supported Modelfile configuration with reusable
+weights. `inspectBlob` checks local blobs by digest and `receiveBlob`
+installs bounded binary input for later use. Pull verifies and publishes
+flat registry manifests. Push publishes verified local models to an explicitly
+selected registry tag and reads it back to confirm the digest. Both offer
+structured Tcl progress and scoped Bearer authentication over verified HTTPS.
+The transfer profile has been tested against controlled loopback fixtures.
+Standalone examples, dependencies and interoperability limits are in
+[MODEL_CATALOG.md](MODEL_CATALOG.md).
+
 ## Tcl Library: `ollama_registry.tcl`
 
 The repository includes `library/ollama_registry.tcl`, a separate Tcl utility
@@ -414,7 +433,19 @@ tclllama/
 │   ├── stream_buffer.h      # UTF-8 and streaming buffer
 │   └── sha256.c             # Standalone Tcl SHA-256 extension backed by OpenSSL EVP
 ├── library/
-│   └── ollama_registry.tcl  # Optional model registry utility
+│   ├── catalog_blobs.tcl          # Digest lookup and binary reception
+│   ├── catalog_create.tcl         # GGUF import and local creation
+│   ├── catalog_modelfile.tcl      # Modelfile data parser
+│   ├── catalog_mutations.tcl      # Local copy, delete and recovery
+│   ├── catalog_pull.tcl           # Verified registry pull
+│   ├── catalog_push.tcl           # Verified registry publication
+│   ├── registry_client.tcl        # Registry policy and Bearer authorization
+│   ├── registry_wire.tcl          # Isolated HTTP transport
+│   ├── registry_tls.tcl           # Verified registry TLS sockets
+│   ├── model_catalog.tcl          # Store identity, listing and inspection
+│   ├── ollama_registry.tcl        # Optional model registry utility
+│   ├── registry_sha256.tcl        # Shared SHA-256 operations
+│   └── registry_transaction.tcl  # Store locking and manifest publication
 ├── scripts/
 │   └── lab/                  # Portable host inspection and lab runner
 ├── tests/                   # Tcl and native regression tests

@@ -894,6 +894,71 @@ Load the package with:
 package require tclllama 0.1.0
 ```
 
+Applications can load `package require tclllama::catalog 0.1.0` in an
+independent Tcl interpreter. The catalog uses explicit stores with
+`registry` or flat `ollama` layouts. Its administration commands use Tcl
+values and structured errors.
+
+```tcl
+::tclllama::catalog::openStore root ?aliases? ?layout?
+::tclllama::catalog::normalize reference
+::tclllama::catalog::listModels store ?check?
+::tclllama::catalog::inspect store reference ?check? ?gguf?
+::tclllama::catalog::referenceCounts store
+::tclllama::catalog::copyModel store source destination
+::tclllama::catalog::deleteModel store reference ?mode? ?protectedDigests?
+::tclllama::catalog::recover store ?protectedDigests?
+```
+
+The [catalog reference](MODEL_CATALOG.md) specifies selector and verification
+rules, named publication and protection of shared components. Pull fetches
+a flat manifest and verifies its prerequisites. Push publishes a verified
+local model.
+
+```tcl
+::tclllama::catalog::pullModel store reference ?options?
+::tclllama::catalog::pushModel store reference destination ?options?
+```
+
+Push requires a fully qualified remote tag and reads the remote manifest
+back to confirm its digest. HTTPS uses verified TLS. Push requires explicit
+repository authorization, and pull takes it when a scoped Bearer exchange is
+needed. Both provide structured progress. Push distinguishes
+confirmed, rejected and uncertain publication and checks remote state
+before sending a manifest on a later call. See
+[MODEL_CATALOG.md](MODEL_CATALOG.md#push-a-verified-model) for the Tcl
+contracts and fixture profile. Local creation uses these Tcl commands:
+
+```tcl
+::tclllama::catalog::importGGUF store source destination ?options?
+::tclllama::catalog::createModel store destination modelfile ?options?
+```
+
+`importGGUF` checks and stores an authorized single-file GGUF. `createModel`
+stores a Modelfile recipe based on a verified local model or explicitly
+authorized GGUF. Both return `status`, manifest `path` and `digest`, and
+`weightsReused`. `inspect` exposes stored settings with per-component
+provenance. The caller selects the model and applies execution options when
+loading native handles. See [MODEL_CATALOG.md](MODEL_CATALOG.md) for source
+authorization, supported directives, integrity and recovery.
+
+The same catalog exposes digest-addressed storage without loading a model:
+
+```tcl
+::tclllama::catalog::inspectBlob store digest ?check? ?expectedSize?
+::tclllama::catalog::receiveBlob store digest maxBytes readCmd ?options?
+```
+
+`inspectBlob` defaults to metadata-only existence checks. The optional
+`size` and `digest` levels validate the requested byte properties.
+`receiveBlob` asks the caller's source prefix for bounded binary chunks
+until explicit EOF, validates the incoming digest and closed stage, and
+publishes or reuses the blob. The return dictionary contains `status`,
+`path`, `digest` and `size`. Input channels remain caller-owned. Use
+`createModel` with `-blob` to authorize a verified local GGUF by digest.
+The [catalog reference](MODEL_CATALOG.md#inspect-and-receive-blobs-by-digest)
+defines the callback protocol, limits and recovery.
+
 The package registers these public commands:
 
 | Command | Purpose |

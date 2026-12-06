@@ -1,0 +1,575 @@
+# ========================================================================
+# catalog_push.test
+# Project: Tcl-Llama
+# Module: Controlled registry publication and authentication tests
+# License: MIT (repository LICENSE).
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Exercise complete transfers, authorization, TLS and recovery in loopback.
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest suite.
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest, Tcllib json::write, indexed catalog, Tcl HTTP/TLS,
+#    OpenSSL CLI, Python 3 and util-linux flock.
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Creates temporary stores, test certificates and fixture logs.
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    Load the desired SHA-256 and rl_json versions before sourcing the suite.
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    TCLLIBPATH=/path/to/prefix/lib tclsh tests/catalog_push.test
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    Starts and stops a fixture per case and deletes its temporary directory.
+#    Exits with code 1 on failures.
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Uses synthetic blobs and fictitious credential markers on loopback.
+# ========================================================================
+
+package require Tcl 8.6
+package require tcltest 2
+package require json::write
+package require tclllama::catalog 0.1.0
+namespace import ::tcltest::test
+set testDirectory [file dirname [file normalize [info script]]]
+source [file join $testDirectory catalog_fixtures.tcl]
+set registryFixture [file join $testDirectory registry_fixture.py]
+set marker [join {fixture private marker} -]
+
+##########
+# ::pushProvider
+#
+# Description: Resolve fixture challenges without logging their credential values.
+# Syntax: ::pushProvider context
+# Arguments: context - Checked registry authorization context.
+# Returns: A fictitious token or Basic credential pair.
+# Errors: Deliberate provider failures exercise error redaction.
+# Side effects: Records safe context metadata.
+proc ::pushProvider {context} {
+    lappend ::contexts $context
+    switch -exact -- $::providerMode {
+        fail {
+            error "$::marker-provider-error" {} [list $::marker]
+        }
+        bad {
+            return [dict create username "$::marker-user" password "$::marker-rejected"]
+        }
+        direct -
+        expired {
+            set delta [expr {$::providerMode eq {direct} ? 60 : -1}]
+            return [dict create token "$::marker-token-direct" \
+                expiresAt [expr {[clock seconds] + $delta}]]
+        }
+        default {
+            return [dict create username "$::marker-user" password "$::marker-password"]
+        }
+    }
+}
+
+##########
+# ::recordPush
+#
+# Description: Collect events and apply directed cancellation or lock probes.
+# Syntax: ::recordPush event
+# Arguments: event - Push or pull event dictionary.
+# Returns: Continue or cancel.
+# Errors: Directed callback error.
+# Side effects: Records events and optionally attempts a competing local mutation.
+proc ::recordPush {event} {
+    lappend ::pushEvents $event
+    switch -exact -- [dict get $event event] {
+        progress {
+            if {[dict get $event attemptBytes] > 0} {
+                switch -exact -- $::eventMode {
+                    cancel {
+                        return cancel
+                    }
+                    fail {
+                        error "$::marker-callback-error" {} [list $::marker]
+                    }
+                    busy {
+                        set ::lockResult [pushError {
+                            ::tclllama::catalog::copyModel $::sourceStore local/model local/copy
+                        }]
+                    }
+                }
+            }
+        }
+        terminal {
+            if {$::eventMode eq {busy}} {
+                set ::terminalLock [dict get [::tclllama::catalog::copyModel \
+                    $::sourceStore local/model local/copy] status]
+            }
+            if {$::eventMode eq {fail}} {
+                error "$::marker-terminal-error"
+            }
+        }
+    }
+    return continue
+}
+
+##########
+# ::pushFixture
+#
+# Description: Start an isolated registry and create a three-component source model.
+# Syntax: ::pushFixture name ?leaf? ?mode?
+# Arguments: name - Case directory. leaf - TLS leaf type or http. mode - Registry behavior.
+# Returns: Store, endpoint, options and expected bytes.
+# Errors: Fixture startup or preparation errors.
+# Side effects: Opens the subprocess channel and creates local test files.
+proc ::pushFixture {name {leaf valid} {mode normal}} {
+    set directory [file join $::fixtureRoot $name]
+    set state [file join $directory registry]
+    set root [file join $directory source]
+    writeCatalogFixture [file join $state mode] $mode
+    # Use every octet and cross upload block boundaries.
+    set weights {}
+    for {set value 0} {$value < 256} {incr value} {
+        append weights [binary format c $value]
+    }
+    set weights [string repeat $weights 300]
+    set model [catalogLayer $root model $weights]
+    set config [catalogLayer $root config {{"model_format":"gguf"}}]
+    set template [catalogLayer $root template {}]
+    set manifest [catalogManifest $root local/model/latest [list $model $template $model] $config]
+    set ::sourceStore [::tclllama::catalog::openStore $root]
+    set flags {}
+    if {$leaf ne {http}} {
+        lappend flags --tls $::certificateDir --leaf $leaf
+    }
+    set command [list python3 $::registryFixture $state {*}$flags]
+    set ::fixtureServer [open |$command r]
+    set port [gets $::fixtureServer]
+    if {![string is integer -strict $port]} {
+        error "test registry did not announce a port"
+    }
+    set ::pushEvents {}
+    set ::contexts {}
+    set ::eventMode {}
+    set ::providerMode {}
+    set options [dict create -progress recordPush -timeout 5000 -retryDelay 0]
+    set authority localhost:$port
+    if {$leaf eq {http}} {
+        set authority 127.0.0.1:$port
+        dict set options -scheme http
+    } else {
+        dict set options -cafile [file join $::certificateDir ca.crt]
+        dict set options -auth [dict create registry $authority repository team/model operation push \
+            realm https://$authority/token service catalog-fixture provider pushProvider]
+    }
+    return [dict create store $::sourceStore authority $authority destination $authority/team/model:latest \
+        root $root state $state options $options manifest $manifest]
+}
+
+##########
+# ::pushStop
+#
+# Description: Stop the active test registry.
+# Syntax: ::pushStop
+# Arguments: None.
+# Returns: Empty string.
+# Errors: None.
+# Side effects: Cleans the fixture subprocess channel.
+proc ::pushStop {} {
+    if {[info exists ::fixtureServer]} {
+        catch {exec kill -TERM {*}[pid $::fixtureServer]}
+        catch {close $::fixtureServer}
+        unset ::fixtureServer
+    }
+    return {}
+}
+
+##########
+# ::runPush
+#
+# Description: Publish the fixture model.
+# Syntax: ::runPush fixture ?overrides?
+# Arguments: fixture - Test fixture dictionary. overrides - Additional options.
+# Returns: Push terminal result.
+# Errors: Catalog errors propagate to Tcltest.
+# Side effects: Publishes to the fixture registry.
+proc ::runPush {fixture {overrides {}}} {
+    return [::tclllama::catalog::pushModel [dict get $fixture store] local/model \
+        [dict get $fixture destination] [dict merge [dict get $fixture options] $overrides]]
+}
+
+##########
+# ::pushError
+#
+# Description: Check that all Tcl error diagnostics redact test credential markers.
+# Syntax: ::pushError script
+# Arguments: script - Test command script.
+# Returns: Structured error code or unexpected-success marker.
+# Errors: Diagnostic disclosure.
+# Side effects: Evaluates the test script in the caller's frame.
+proc ::pushError {script} {
+    if {![catch {uplevel 1 $script} message options]} {
+        return unexpected-success
+    }
+    if {[string first $::marker [list $message $options $::pushEvents]] >= 0} {
+        error "credential marker escaped the public boundary"
+    }
+    return [dict get $options -errorcode]
+}
+
+##########
+# ::pushLog
+#
+# Description: Read a fixture's safe request journal.
+# Syntax: ::pushLog fixture
+# Arguments: fixture - Fixture dictionary.
+# Returns: Journal text, or empty for no requests.
+# Errors: File errors.
+# Side effects: Reads a test-only file.
+proc ::pushLog {fixture} {
+    set path [file join [dict get $fixture state] requests]
+    if {![file isfile $path]} {
+        return {}
+    }
+    set channel [open $path r]
+    try {
+        return [read $channel]
+    } finally {
+        close $channel
+    }
+}
+
+##########
+# ::pushIntegrity
+#
+# Description: Compare local and fixture copies with independent file tools.
+# Syntax: ::pushIntegrity fixture
+# Arguments: fixture - Fixture dictionary.
+# Returns: Number of byte-identical distinct remote blobs.
+# Errors: Byte mismatch, missing blob or manifest.
+# Side effects: Reads test files.
+proc ::pushIntegrity {fixture} {
+    set root [dict get $fixture root]
+    set state [dict get $fixture state]
+    exec cmp -- [file join $root manifests local model latest] [file join $state manifest-latest]
+    set count 0
+    foreach blob [glob -directory [file join $root blobs] sha256-*] {
+        set digest [string map {sha256- sha256:} [file tail $blob]]
+        exec cmp -- $blob [file join $state blob-$digest]
+        incr count
+    }
+    return $count
+}
+
+set reservation [file tempfile fixtureRoot]
+close $reservation
+file delete -- $fixtureRoot
+file mkdir $fixtureRoot
+set certificateDir [file join $fixtureRoot tls]
+try {
+    exec python3 $registryFixture $certificateDir --certificates
+    puts "Tcl [info patchlevel], HTTP [package require http], TLS [package require tls], [tls::version]"
+    puts "SHA-256 [package require sha256], rl_json [package present rl_json]"
+    if {[info exists ::env(TCLLLAMA_TEST_PUSH_MATCH)]} {
+        ::tcltest::configure -match $::env(TCLLLAMA_TEST_PUSH_MATCH)
+    }
+
+    foreach leaf {http valid} {
+        test push-complete-$leaf {multiple exact blobs and an idempotent repeated push} -setup {
+            set f [pushFixture complete-$leaf $leaf]
+            set defaultHttp [::http::config]
+            ::http::config -proxyfilter {apply {{host} {return {127.0.0.1 1}}}}
+            set oldHttp [::http::config]
+            set oldHttps [array get ::http::urlTypes https]
+            set interpreters [interp slaves]
+            set channels [lsort [chan names]]
+        } -body {
+            set first [runPush $f]
+            set second [runPush $f]
+            set log [pushLog $f]
+            set count [pushIntegrity $f]
+            list [dict get $first status] [dict get $second status] $count \
+                [expr {[dict get $first confirmedBytes] == [dict get $first transmittedBytes]}] \
+                [dict get $second transmittedBytes] [dict get $second reusedBlobs] \
+                [regexp -all -line {^PUT /v2/team/model/manifests/latest$} $log] \
+                [expr {$leaf eq {http} || [string first {SNI localhost} $log] >= 0}] \
+                [expr {$oldHttp eq [::http::config] && $oldHttps eq [array get ::http::urlTypes https]}] \
+                [expr {$interpreters eq [interp slaves] && $channels eq [lsort [chan names]]}]
+        } -cleanup {
+            ::http::config {*}$defaultHttp
+            pushStop
+        } -result {published unchanged 3 1 0 3 1 1 1 1}
+    }
+
+    test push-policy {push needs an explicit name and authorizes displacement separately} -setup {
+        set f [pushFixture policy]
+        set root [dict get $f root]
+        set target [file join [dict get $f state] manifest-latest]
+        writeCatalogFixture $target {{}}
+    } -body {
+        set invalid [pushError {::tclllama::catalog::pushModel [dict get $f store] local/model team/model}]
+        set collision [pushError {runPush $f}]
+        set writes [regexp -all -line {^(POST|PUT) } [pushLog $f]]
+        set replaced [runPush $f {-replace 1}]
+        list $invalid $collision $writes [dict get $replaced status] [pushIntegrity $f]
+    } -cleanup {
+        pushStop
+    } -result {{TCLLLAMA PUSH DESTINATION} {TCLLLAMA PUSH COLLISION} 0 published 3}
+
+    test push-integrity-before-network {invalid local blobs fail before opening the registry} -setup {
+        set f [pushFixture integrity]
+        set root [dict get $f root]
+        set blob [lindex [glob -directory [file join $root blobs] sha256-*] 0]
+        writeCatalogFixture $blob corrupt
+    } -body {
+        list [pushError {runPush $f}] [pushLog $f]
+    } -cleanup {
+        pushStop
+    } -result {{TCLLLAMA CATALOG INTEGRITY} {}}
+
+    foreach {mode expected} {
+        malformed {TCLLLAMA REGISTRY AUTH CHALLENGE}
+        scope {TCLLLAMA REGISTRY AUTH CHALLENGE}
+        untrusted-realm {TCLLLAMA REGISTRY AUTH CHALLENGE}
+        rejected {TCLLLAMA REGISTRY AUTH DENIED}
+        stale-issuer {TCLLLAMA REGISTRY AUTH DENIED}
+        forbidden {TCLLLAMA REGISTRY AUTH DENIED}
+        redirect-token {TCLLLAMA REGISTRY AUTH DENIED}
+        cross-location {TCLLLAMA REGISTRY LOCATION}
+        bad-location {TCLLLAMA REGISTRY LOCATION}
+        offset {TCLLLAMA PUSH LOCATION}
+    } {
+        test push-reject-$mode {reject invalid authorization or locations without leaking diagnostics} -setup {
+            set f [pushFixture $mode valid $mode]
+        } -body {
+            set code [pushError {runPush $f}]
+            list $code [regexp -all -line { /outside$} [pushLog $f]] \
+                [file exists [file join [dict get $f state] manifest-latest]]
+        } -cleanup {
+            pushStop
+        } -result [list $expected 0 0]
+    }
+
+    foreach {mode expected} {
+        bad {TCLLLAMA REGISTRY AUTH DENIED}
+        fail {TCLLLAMA REGISTRY AUTH PROVIDER}
+        expired {TCLLLAMA REGISTRY AUTH DENIED}
+    } {
+        test push-provider-$mode {reject provider failures, invalid credentials and expired tokens} -setup {
+            set f [pushFixture provider-$mode]
+            set ::providerMode $mode
+        } -body {
+            pushError {runPush $f}
+        } -cleanup {
+            pushStop
+        } -result $expected
+    }
+
+    test push-auth-authorization {HTTPS requires permission for the selected registry and action} -setup {
+        set f [pushFixture auth-policy]
+    } -body {
+        set auth [dict get $f options -auth]
+        set noAuth [pushError {runPush $f {-auth {}}}]
+        dict set auth operation pull
+        set wrongAction [pushError {runPush $f [dict create -auth $auth]}]
+        dict set auth operation push
+        dict set auth repository team/other
+        set wrongRepo [pushError {runPush $f [dict create -auth $auth]}]
+        list $noAuth $wrongAction $wrongRepo [pushLog $f]
+    } -cleanup {
+        pushStop
+    } -result [list {*}[lrepeat 3 {TCLLLAMA REGISTRY AUTH POLICY}] {}]
+
+    test push-renew {a server-rejected cached token receives one refresh} -setup {
+        set f [pushFixture renewal valid expire]
+    } -body {
+        set event [runPush $f]
+        list [dict get $event status] [llength $::contexts] [dict get $event authRetries] \
+            [dict get [lindex $::contexts 0] scope] \
+            [regexp -all -line {^GET /token$} [pushLog $f]]
+    } -cleanup {
+        pushStop
+    } -result {published 2 2 repository:team/model:pull,push 2}
+
+    test push-authorized-issuer {an explicitly pinned different origin is verified independently} -setup {
+        set f [pushFixture issuer valid separate-issuer]
+        set options [dict get $f options]
+        set realm [string map {localhost 127.0.0.1} [dict get $options -auth realm]]
+        dict set options -auth realm $realm
+        dict set f options $options
+    } -body {
+        list [dict get [runPush $f] status] [regexp -all -line {^GET /token$} [pushLog $f]] \
+            [expr {[string first {SNI none-or-unexpected} [pushLog $f]] >= 0}]
+    } -cleanup {
+        pushStop
+    } -result {published 1 1}
+
+    test push-token-provider {a pre-issued scoped token is accepted without exchanging Basic credentials} -setup {
+        set f [pushFixture direct valid direct]
+        set ::providerMode direct
+    } -body {
+        list [dict get [runPush $f] status] [llength $::contexts] \
+            [regexp -all -line {^GET /token$} [pushLog $f]]
+    } -cleanup {
+        pushStop
+    } -result {published 1 0}
+
+    foreach {leaf ca} {wrong ca expired ca valid unknown} {
+        test push-tls-$leaf-$ca {certificate rejection precedes all HTTP and provider work} -setup {
+            set f [pushFixture tls-$leaf-$ca $leaf]
+        } -body {
+            set code [pushError {runPush $f [dict create -cafile [file join $certificateDir $ca.crt]]}]
+            list $code [llength $::contexts] [regexp -all -line {^(GET|PUT|POST|HEAD) } [pushLog $f]]
+        } -cleanup {
+            pushStop
+        } -result {{TCLLLAMA REGISTRY TLS} 0 0}
+    }
+
+    foreach mode {wrong-size wrong-digest} {
+        test push-remote-$mode {an inconsistent existing blob cannot satisfy prerequisites} -setup {
+            set f [pushFixture remote-$mode]
+            runPush $f
+            writeCatalogFixture [file join [dict get $f state] mode] $mode
+        } -body {
+            pushError {runPush $f}
+        } -cleanup {
+            pushStop
+        } -result {TCLLLAMA PUSH INTEGRITY}
+    }
+
+    foreach mode {retry-post drop-blob-before drop-blob-after} {
+        test push-retry-$mode {retry probes completion first and confirms only full objects} -setup {
+            set f [pushFixture $mode http $mode]
+        } -body {
+            set result [runPush $f]
+            set log [pushLog $f]
+            list [dict get $result status] [dict get $result retries] [pushIntegrity $f] \
+                [regexp -all -line {^PUT /v2/team/model/blobs/uploads/} $log] \
+                [expr {[dict get $result confirmedBytes] <= [dict get $result transmittedBytes]}]
+        } -cleanup {
+            pushStop
+        } -result [list published 1 3 [expr {$mode eq {drop-blob-before} ? 4 : 3}] 1]
+    }
+
+    test push-reject-manifest {manifest rejection retains complete remote blobs and local bytes} -setup {
+        set f [pushFixture rejected-manifest http deny-manifest]
+    } -body {
+        set code [pushError {runPush $f}]
+        set outcome [dict get [lindex $::pushEvents end] publication]
+        writeCatalogFixture [file join [dict get $f state] mode] normal
+        set recovered [runPush $f]
+        list $code $outcome [dict get $recovered reusedBlobs] [pushIntegrity $f]
+    } -cleanup {
+        pushStop
+    } -result {{TCLLLAMA PUSH REJECTED 409} rejected 3 3}
+
+    foreach {mode outcome next puts} {
+        drop-manifest-before {TCLLLAMA PUSH UNCERTAIN} published 2
+        drop-manifest-after published unchanged 1
+        hide-manifest {TCLLLAMA PUSH UNCERTAIN} unchanged 1
+    } {
+        test push-recovery-$mode {readback resolves or preserves uncertainty without blind replay} -setup {
+            set f [pushFixture $mode http $mode]
+        } -body {
+            if {[catch {runPush $f} result options]} {
+                set status [dict get $options -errorcode]
+            } else {
+                set status [dict get $result status]
+            }
+            set repeated [runPush $f]
+            list $status [dict get $repeated status] [dict get $repeated reusedBlobs] \
+                [regexp -all -line {^PUT /v2/team/model/manifests/latest$} [pushLog $f]]
+        } -cleanup {
+            pushStop
+        } -result [list $outcome $next 3 $puts]
+    }
+
+    foreach {mode expected} {cancel CANCELLED fail CALLBACK} {
+        test push-callback-$mode {a mid-stream stop retires all resources and preserves retryability} -setup {
+            set f [pushFixture callback-$mode]
+            set ::eventMode $mode
+            set interpreters [interp slaves]
+            set channels [lsort [chan names]]
+        } -body {
+            set code [pushError {runPush $f}]
+            set closed [expr {$interpreters eq [interp slaves] && $channels eq [lsort [chan names]]}]
+            set terminal [dict get [lindex $::pushEvents end] publication]
+            set ::eventMode {}
+            list $code $closed $terminal [dict get [runPush $f] status]
+        } -cleanup {
+            pushStop
+        } -result [list [list TCLLLAMA PUSH $expected] 1 none published]
+    }
+
+    test push-exclusion {cooperating mutation is blocked until after the terminal boundary} -setup {
+        set f [pushFixture exclusion]
+        set ::eventMode busy
+    } -body {
+        list [dict get [runPush $f] status] $::lockResult $::terminalLock
+    } -cleanup {
+        pushStop
+    } -result {published {TCLLLAMA CATALOG BUSY} published}
+
+    test push-http-authorization {a cleartext request cannot carry even a configured provider} -setup {
+        set f [pushFixture http-auth http]
+    } -body {
+        list [pushError {runPush $f {-auth {operation push}}}] [pushLog $f]
+    } -cleanup {
+        pushStop
+    } -result {{TCLLLAMA REGISTRY AUTH POLICY} {}}
+
+    foreach {mode expected} {
+        auth-pull published
+        redirect-pull published
+        downgrade-pull {TCLLLAMA PULL REDIRECT}
+        cross-pull {TCLLLAMA PULL REDIRECT}
+        callback-pull {TCLLLAMA PULL CANCELLED}
+    } {
+        test push-pull-$mode {pull shares credentials, verified HTTPS and the same-origin boundary} -setup {
+            set f [pushFixture $mode]
+            runPush $f
+            set state [dict get $f state]
+            file copy -- [file join $state manifest-latest] [file join $state manifest-mirror]
+            writeCatalogFixture [file join $state mode] $mode
+            set ::contexts {}
+            if {$mode eq {callback-pull}} {
+                set ::eventMode cancel
+            }
+            set pullOpts [dict get $f options]
+            dict set pullOpts -auth operation pull
+            set defaultHttp [::http::config]
+            ::http::config -proxyfilter {apply {{host} {return {127.0.0.1 1}}}}
+            set root [file join $fixtureRoot pull-$mode]
+            set destination [::tclllama::catalog::openStore $root]
+        } -body {
+            if {[catch {::tclllama::catalog::pullModel $destination [dict get $f destination] $pullOpts} \
+                result options]} {
+                set status [dict get $options -errorcode]
+            } else {
+                set status [dict get $result status]
+                exec cmp -- [file join $root manifests team model latest] [file join $state manifest-latest]
+            }
+            list $status [dict get [lindex $::contexts 0] scope] \
+                [expr {[string first $marker [list $result $options $::pushEvents [pushLog $f]]] < 0}]
+        } -cleanup {
+            ::http::config {*}$defaultHttp
+            pushStop
+        } -result [list $expected repository:team/model:pull 1]
+    }
+} finally {
+    pushStop
+    file delete -force -- $fixtureRoot
+}
+set failed $::tcltest::numTests(Failed)
+::tcltest::cleanupTests
+if {$failed} {
+    exit 1
+}

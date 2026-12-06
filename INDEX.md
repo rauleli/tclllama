@@ -5,6 +5,7 @@
 - [README.md](README.md) — project scope, verified quick start and examples.
 - [BUILDING.md](BUILDING.md) — local Linux build and regression procedure.
 - [API.md](API.md) — current Tcl commands, options, behavior and limits.
+- [MODEL_CATALOG.md](MODEL_CATALOG.md) — Standalone Tcl administration, flat store layouts, verification and recovery, GGUF creation, authenticated transfers and tested registry limits.
 
 ## Technical records
 

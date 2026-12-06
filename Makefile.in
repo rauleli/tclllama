@@ -75,7 +75,15 @@ COMMON_FLAGS = $(CPPFLAGS) $(CFLAGS) $(PKG_CFLAGS) \
 ENGINE_LIBS = -Wl,--start-group $(ENGINE_ARCHIVES) -Wl,--end-group \
 	-fopenmp -ldl -lpthread -lm -lcrypto
 
-all: $(SHLIB) pkgIndex.tcl sha256
+CATALOG_SCRIPTS = model_catalog.tcl catalog_blobs.tcl catalog_mutations.tcl \
+    catalog_pull.tcl catalog_push.tcl catalog_modelfile.tcl catalog_create.tcl \
+    registry_client.tcl registry_wire.tcl registry_tls.tcl registry_sha256.tcl \
+    registry_transaction.tcl ollama_registry.tcl
+
+all: $(SHLIB) pkgIndex.tcl $(CATALOG_SCRIPTS) sha256
+
+$(CATALOG_SCRIPTS): %: $(srcdir)/library/%
+	cp "$<" "$@"
 
 sha256: $(SHA256_SHLIB)
 
@@ -181,7 +189,7 @@ clean:
 		$(SHLIB) $(BUILD_DIR)/sha256.o $(SHA256_SHLIB) $(SHA256_FAULTS)
 
 distclean: clean
-	rm -f Makefile pkgIndex.tcl tclllama_version.h native-build.txt config.status config.log config.cache
+	rm -f Makefile pkgIndex.tcl $(CATALOG_SCRIPTS) tclllama_version.h native-build.txt config.status config.log config.cache
 
 help:
 	@echo "Targets: all, sha256, test-sha256, install, uninstall, clean, distclean"

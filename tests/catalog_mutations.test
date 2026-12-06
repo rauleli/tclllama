@@ -1,0 +1,620 @@
+#!/usr/bin/env tclsh
+# ========================================================================
+# catalog_mutations.test
+# Project: Tcl-Llama
+# Module: Offline store mutation and recovery regression suite
+# License: MIT (repository LICENSE).
+# Description: Test copy, delete, strict reference scanning and journal recovery.
+# Public API: Standalone Tcltest suite. Exits 1 if any assertion fails.
+# Dependencies: Tcl 8.6, Tcltest, Tcllib json::write, indexed tclllama::catalog,
+#    util-linux flock and Linux kill for the abrupt-process test.
+# Files: Builds isolated fixture roots, channels and synthetic blobs under a
+#    temporary directory. Test cleanup removes the fixtures.
+# Configuration: Optional package directory argument or TCLLIBPATH.
+# Usage: tclsh tests/catalog_mutations.test ?package-directory?
+# Lifecycle: Initialize the test interpreter, run cases, close processes and
+#    channels, and remove the temporary store root.
+# ========================================================================
+
+package require Tcl 8.6
+if {$argc > 1} {
+    puts stderr "usage: tclsh catalog_mutations.test ?package-directory?"
+    exit 2
+}
+if {$argc == 1} {
+    lappend auto_path [file normalize [lindex $argv 0]]
+}
+set argv {}
+set argc 0
+package require tcltest 2
+package require json::write
+package require tclllama::catalog 0.1.0
+namespace import ::tcltest::test
+set testDirectory [file dirname [file normalize [info script]]]
+source [file join $testDirectory catalog_fixtures.tcl]
+
+##########
+# ::mutationFixture
+#
+# Description: Write an independent store with one named model and varied components.
+# Syntax: ::mutationFixture fixtureRoot name
+# Arguments: fixtureRoot - Test-owned root. name - Subdirectory for this fixture.
+# Returns: Dictionary with store, manifest path, journal path and digests by layer type.
+# Errors: Filesystem, fixture creation or package errors propagate.
+# Side effects: Creates synthetic blobs and one flat manifest.
+proc ::mutationFixture {fixtureRoot name} {
+    set root [file join $fixtureRoot $name]
+    set layers {}
+    set digests {}
+    set config [catalogLayer $root config {{"model_format":"gguf"}}]
+    dict set digests config [::rl_json::json get $config digest]
+    foreach {type bytes} {
+        model abc template payload-template system instructions params {{"num_ctx":128}}
+        license sample-license projector projector-data adapter adapter-data
+        messages {[]} draft draft-data
+    } {
+        set layer [catalogLayer $root $type $bytes]
+        dict set digests $type [::rl_json::json get $layer digest]
+        lappend layers $layer
+    }
+    set relative [file join library sample latest]
+    catalogManifest $root $relative $layers $config
+    return [dict create root $root store [::tclllama::catalog::openStore $root] \
+        path [file join $root manifests $relative] digests $digests \
+        journal [file join $root .tclllama-catalog journal]]
+}
+
+##########
+# ::mutationErrorCode
+#
+# Description: Evaluate a test expression and extract its structured error code.
+# Syntax: ::mutationErrorCode script
+# Arguments: script - Trusted test body evaluated in the caller's scope.
+# Returns: Error code list or OK on success.
+# Errors: Non-error Tcl completion codes are represented as OK by this helper.
+# Side effects: Those of the supplied test body.
+proc ::mutationErrorCode {script} {
+    if {[catch {uplevel 1 $script} message options] == 1} {
+        return [dict get $options -errorcode]
+    }
+    return OK
+}
+
+##########
+# ::mutationInjector
+#
+# Description: Raise a synthetic error at one named implementation checkpoint.
+# Syntax: ::mutationInjector command operation
+# Arguments: command - Traced command words. operation - Tcl trace action.
+# Returns: Empty string if the phase differs from the requested test phase.
+# Errors: TEST INJECT when the requested phase is reached.
+# Side effects: Stops the test mutation or recovery at a directed boundary.
+# Execution cycle: Tcl invokes the enter trace synchronously within the writer.
+proc ::mutationInjector {command operation} {
+    if {[lindex $command end] eq $::mutationPhase} {
+        throw {TEST INJECT} "injected at $::mutationPhase"
+    }
+}
+
+##########
+# ::mutationNested
+#
+# Description: Attempt a second writer from the current interpreter while the lock is owned.
+# Syntax: ::mutationNested command operation
+# Arguments: command - Traced command words. operation - Tcl trace action.
+# Returns: Empty string.
+# Errors: None expected from the trace. The attempted operation is recorded.
+# Side effects: Updates the test result with the nested error code.
+# Execution cycle: Tcl invokes the enter trace before the publish rename.
+proc ::mutationNested {command operation} {
+    if {[lindex $command end] eq {before_publish}} {
+        set ::nestedStatus [mutationErrorCode {
+            ::tclllama::catalog::deleteModel $::nestedStore sample
+        }]
+    }
+}
+
+set reservation [file tempfile fixtureRoot]
+close $reservation
+file delete -- $fixtureRoot
+file mkdir $fixtureRoot
+
+try {
+    test mutations-copy-1.1 {exact copy preserves bytes, digest and every existing component} -body {
+        set f [mutationFixture $fixtureRoot copy]
+        set store [dict get $f store]
+        set before [::tclllama::catalog::inspect $store sample digest]
+        set result [::tclllama::catalog::copyModel $store sample owner/copy:stable]
+        set after [::tclllama::catalog::inspect $store owner/copy:stable digest]
+        set counts [::tclllama::catalog::referenceCounts $store]
+        set identical [expr {[::tclllama::catalog::readBytes [dict get $f path] 1048576] eq
+            [::tclllama::catalog::readBytes [dict get $result path] 1048576]}]
+        set shared {}
+        foreach digest [dict values [dict get $f digests]] {
+            lappend shared [dict get $counts $digest count]
+        }
+        list [dict get $result status] $identical [lsort -unique $shared] \
+            [expr {[dict get $before identity manifestDigest] eq [dict get $result digest]}] \
+            [expr {[dict get $before components] eq [dict get $after components]}] \
+            [llength [glob -directory [file join [dict get $f root] blobs] -- *]]
+    } -result {published 1 2 1 1 10}
+
+    test mutations-copy-1.2 {successive copies share bytes and named collisions fail} -body {
+        set f [mutationFixture $fixtureRoot collisions]
+        set store [dict get $f store]
+        ::tclllama::catalog::copyModel $store sample one
+        ::tclllama::catalog::copyModel $store one two
+        list [mutationErrorCode {::tclllama::catalog::copyModel $store sample two}] \
+            [mutationErrorCode {::tclllama::catalog::copyModel $store one one}] \
+            [dict get [::tclllama::catalog::referenceCounts $store] \
+                [dict get $f digests model] count]
+    } -result {{TCLLLAMA CATALOG COLLISION} {TCLLLAMA CATALOG COLLISION} 3}
+
+    test mutations-copy-1.3 {aliases and pinned sources are accepted but ambiguous digests are refused} \
+        -body {
+        set f [mutationFixture $fixtureRoot selectors]
+        set store [::tclllama::catalog::openStore [dict get $f root] {alias sample}]
+        set pin [dict get [::tclllama::catalog::inspect $store sample] manifest digest]
+        set first [::tclllama::catalog::copyModel $store @$pin bydigest]
+        set second [::tclllama::catalog::copyModel $store alias@$pin byalias]
+        list [dict get $first status] [dict get $second status] \
+            [mutationErrorCode {::tclllama::catalog::copyModel $store $pin ambiguous}] \
+            [mutationErrorCode {::tclllama::catalog::copyModel $store sample alias}] \
+            [mutationErrorCode {::tclllama::catalog::copyModel $store sample sample2@$pin}]
+    } -result [list published published {TCLLLAMA CATALOG AMBIGUOUS} \
+        {TCLLLAMA CATALOG COLLISION} {TCLLLAMA CATALOG REFERENCE}]
+
+    test mutations-copy-1.4 {integrity failures never publish a destination or intent} -body {
+        set f [mutationFixture $fixtureRoot corrupt-copy]
+        set store [dict get $f store]
+        set file [file join [dict get $f root] blobs \
+            [string map {: -} [dict get $f digests model]]]
+        writeCatalogFixture $file xyz
+        list [mutationErrorCode {::tclllama::catalog::copyModel $store sample copy}] \
+            [mutationErrorCode {::tclllama::catalog::inspect $store copy}] \
+            [file exists [dict get $f journal]]
+    } -result {{TCLLLAMA CATALOG INTEGRITY} {TCLLLAMA CATALOG NOT_FOUND} 0}
+
+    test mutations-copy-1.5 {lookup errors and mismatched pins leave the underlying name intact} -body {
+        set f [mutationFixture $fixtureRoot absent]
+        set store [dict get $f store]
+        set wrong [dict get $f digests model]
+        list [mutationErrorCode {::tclllama::catalog::copyModel $store absent copy}] \
+            [mutationErrorCode {::tclllama::catalog::copyModel $store sample@$wrong copy}] \
+            [mutationErrorCode {::tclllama::catalog::deleteModel $store sample@$wrong collect}] \
+            [file exists [dict get $f path]]
+    } -result [list {TCLLLAMA CATALOG NOT_FOUND} {TCLLLAMA CATALOG DIGEST} \
+        {TCLLLAMA CATALOG DIGEST} 1]
+
+    test mutations-delete-2.1 {first delete retains all shared classes and last delete removes them} \
+        -body {
+        set f [mutationFixture $fixtureRoot delete]
+        set store [dict get $f store]
+        ::tclllama::catalog::copyModel $store sample other
+        set selected [::tclllama::catalog::deleteModel $store sample collect]
+        set live [::tclllama::catalog::inspect $store other digest]
+        set final [::tclllama::catalog::deleteModel $store other collect]
+        list [dict get $selected status] [dict get $selected cleanup] \
+            [dict size [dict get $selected retained]] [dict get $live status] \
+            [llength [dict get $final removed]] [::tclllama::catalog::referenceCounts $store] \
+            [file exists [dict get $f journal]]
+    } -result {deleted complete 10 valid 10 {} 0}
+
+    test mutations-delete-2.2 {shared references count each name once per digest} -body {
+        set f [mutationFixture $fixtureRoot ref-count]
+        set root [dict get $f root]
+        set store [dict get $f store]
+        set layer [catalogLayer $root model abc]
+        catalogManifest $root library/double/latest [list $layer $layer]
+        set record [dict get [::tclllama::catalog::referenceCounts $store] [dict get $f digests model]]
+        list [dict get $record count] [dict get $record size] [dict get $record names]
+    } -result [list 2 3 {registry.ollama.ai/library/double:latest registry.ollama.ai/library/sample:latest}]
+
+    test mutations-delete-2.3 {name removal with a pin preserves explicitly protected digest files} \
+        -body {
+        set f [mutationFixture $fixtureRoot protection]
+        set store [dict get $f store]
+        set active [dict get $f digests projector]
+        set pin [dict get [::tclllama::catalog::inspect $store sample] manifest digest]
+        set result [::tclllama::catalog::deleteModel $store sample@$pin collect [list $active]]
+        set path [file join [dict get $f root] blobs [string map {: -} $active]]
+        list [file exists $path] [file exists [dict get $f path]] \
+            [dict get $result retained $active] [llength [dict get $result removed]]
+    } -result {1 0 protected 9}
+
+    test mutations-delete-2.4 {default retention leaves blobs and aliases are caller-owned} -body {
+        set f [mutationFixture $fixtureRoot retain]
+        set store [::tclllama::catalog::openStore [dict get $f root] {alias sample}]
+        set pin [dict get [::tclllama::catalog::inspect $store sample] manifest digest]
+        set aliasError [mutationErrorCode {::tclllama::catalog::deleteModel $store alias collect}]
+        set digestError [mutationErrorCode {::tclllama::catalog::deleteModel $store $pin collect}]
+        set result [::tclllama::catalog::deleteModel $store sample]
+        list $aliasError $digestError [dict get $result cleanup] \
+            [llength [glob -directory [file join [dict get $f root] blobs] -- *]] \
+            [mutationErrorCode {::tclllama::catalog::deleteModel $store sample}]
+    } -result [list {TCLLLAMA CATALOG ALIAS} {TCLLLAMA CATALOG REFERENCE} skipped 10 \
+        {TCLLLAMA CATALOG NOT_FOUND}]
+
+    test mutations-delete-2.5 {unknown or corrupt unrelated manifests block cleanup only} -body {
+        set outcomes {}
+        set index 0
+        foreach bytes {
+            {{"schemaVersion":2,"layers":{}}}
+            {{"schemaVersion":2,"layers":[],"mystery":"extension"}}
+            {{"schemaVersion":2,"mediaType":"application/vnd.ollama.manifest.list.v2+json","manifests":[]}}
+        } {
+            set f [mutationFixture $fixtureRoot blocker[incr index]]
+            set store [dict get $f store]
+            set foreign [file join [dict get $f root] manifests library foreign latest]
+            writeCatalogFixture $foreign $bytes
+            set result [::tclllama::catalog::deleteModel $store sample collect]
+            lappend outcomes [list [dict get $result status] [dict get $result cleanup] \
+                [llength [dict get $result removed]] [file exists $foreign] \
+                [file exists [dict get $f path]]]
+        }
+        set outcomes
+    } -result {{deleted blocked 0 1 0} {deleted blocked 0 1 0} {deleted blocked 0 1 0}}
+
+    test mutations-delete-2.6 {an invalid target cannot authorize its own deletion} -body {
+        set f [mutationFixture $fixtureRoot corrupt-target]
+        set store [dict get $f store]
+        writeCatalogFixture [dict get $f path] {this is not JSON}
+        list [mutationErrorCode {::tclllama::catalog::deleteModel $store sample collect}] \
+            [file exists [dict get $f path]] [file exists [dict get $f journal]]
+    } -result {{TCLLLAMA CATALOG FORMAT} 1 0}
+
+    test mutations-delete-2.7 {a hidden or v2 manifest tree prevents proof of completeness} -body {
+        set f [mutationFixture $fixtureRoot alternate]
+        set root [dict get $f root]
+        set store [dict get $f store]
+        set hidden [file join $root manifests library sample .external]
+        writeCatalogFixture $hidden {{}}
+        set hiddenCode [mutationErrorCode {::tclllama::catalog::referenceCounts $store}]
+        file delete -- $hidden
+        file mkdir [file join $root manifests-v2]
+        set result [::tclllama::catalog::deleteModel $store sample collect]
+        list $hiddenCode [dict get $result cleanup] [dict get $result removed]
+    } -result {{TCLLLAMA CATALOG REFERENCE} blocked {}}
+
+    test mutations-delete-2.8 {unreadable unrelated manifest blocks collection} -body {
+        set f [mutationFixture $fixtureRoot unreadable]
+        set store [dict get $f store]
+        ::tclllama::catalog::copyModel $store sample foreign
+        set path [file join [dict get $f root] manifests library foreign latest]
+        file attributes $path -permissions 0000
+        try {
+            if {[file readable $path]} {
+                error "fixture must run unprivileged for this permissions assertion"
+            }
+            set result [::tclllama::catalog::deleteModel $store sample collect]
+            list [dict get $result cleanup] [dict get $result removed] \
+                [lrange [dict get $result diagnostic code] 0 1]
+        } finally {
+            file attributes $path -permissions 0600
+        }
+    } -result {blocked {} {POSIX EACCES}}
+
+    test mutations-delete-2.9 {unidentifiable candidate blob and unrelated files are preserved} -body {
+        set f [mutationFixture $fixtureRoot corrupt-blob]
+        set store [dict get $f store]
+        set blobs [file join [dict get $f root] blobs]
+        set digest [dict get $f digests model]
+        set damaged [file join $blobs [string map {: -} $digest]]
+        writeCatalogFixture $damaged xyz
+        writeCatalogFixture [file join $blobs arbitrary] arbitrary
+        set result [::tclllama::catalog::deleteModel $store sample collect]
+        list [dict get $result retained $digest] [file exists $damaged] \
+            [file exists [file join $blobs arbitrary]] [llength [dict get $result removed]]
+    } -result {digest_mismatch 1 1 9}
+
+    test mutations-json-3.1 {decoded duplicate keys at any object depth block mutations} -body {
+        set outcomes {}
+        set index 0
+        foreach bytes [list \
+            {{"schemaVersion":2,"schemaVersion":2,"layers":[]}} \
+            {{"schemaVersion":2,"layers":[],"lay\u0065rs":[]}} \
+            {{"schemaVersion":2,"layers":[{"name":"a","n\u0061me":"b"}]}} \
+            {{"schemaVersion":2,"layers":[],"extension":{"a\"b":1,"a\u0022b":2}}}] {
+            set f [mutationFixture $fixtureRoot duplicate[incr index]]
+            set store [dict get $f store]
+            set suspect [file join [dict get $f root] manifests library suspect latest]
+            writeCatalogFixture $suspect $bytes
+            set error [mutationErrorCode {::tclllama::catalog::copyModel $store suspect copy}]
+            set result [::tclllama::catalog::deleteModel $store sample collect]
+            lappend outcomes [list $error [dict get $result cleanup] \
+                [dict get $result diagnostic code]]
+        }
+        set outcomes
+    } -result [lrepeat 4 [list {TCLLLAMA CATALOG DUPLICATE_KEY} blocked \
+        {TCLLLAMA CATALOG DUPLICATE_KEY}]]
+
+    test mutations-json-3.2 {identical keys in distinct descriptor objects remain valid} -body {
+        set f [mutationFixture $fixtureRoot uniqueness]
+        set store [dict get $f store]
+        dict get [::tclllama::catalog::copyModel $store sample copy] status
+    } -result published
+
+    test mutations-path-4.1 {linked directories, manifest leaves and blob paths fail closed} -body {
+        set f [mutationFixture $fixtureRoot links]
+        set store [dict get $f store]
+        set root [dict get $f root]
+        set manifests [file join $root manifests library]
+        file mkdir [file join $manifests link-file]
+        file link -symbolic [file join $manifests link-dir] [file dirname [dict get $f path]]
+        file link -symbolic [file join $manifests link-file latest] [dict get $f path]
+        set first [mutationErrorCode {::tclllama::catalog::copyModel $store link-dir copy}]
+        set second [mutationErrorCode {::tclllama::catalog::deleteModel $store link-file collect}]
+        set scan [mutationErrorCode {::tclllama::catalog::referenceCounts $store}]
+        file delete -- [file join $manifests link-dir] [file join $manifests link-file latest]
+        set digest [dict get $f digests model]
+        set blob [file join $root blobs [string map {: -} $digest]]
+        set external [file join $fixtureRoot outside]
+        file rename -- $blob $external
+        file link -symbolic $blob $external
+        set result [::tclllama::catalog::deleteModel $store sample collect]
+        list $first $second $scan [dict get $result retained $digest] \
+            [file type $blob] [file exists $external]
+    } -result [list {TCLLLAMA CATALOG PATH} {TCLLLAMA CATALOG PATH} \
+        {TCLLLAMA CATALOG PATH} unreadable link 1]
+
+    test mutations-path-4.2 {lock bookkeeping symlinks never authorize writes} -body {
+        set f [mutationFixture $fixtureRoot lock-link]
+        set root [dict get $f root]
+        set target [file join $fixtureRoot alien]
+        file mkdir $target
+        file link -symbolic [file join $root .tclllama-catalog] $target
+        list [mutationErrorCode {::tclllama::catalog::copyModel [dict get $f store] sample copy}] \
+            [glob -nocomplain -directory $target -- *]
+    } -result {{TCLLLAMA CATALOG PATH} {}}
+
+    foreach phase {journal_write publish_write before_publish after_publish} {
+        test mutations-copy-recovery-$phase {recover an injected copy interruption at its commit boundary} \
+            -setup {
+            set f [mutationFixture $fixtureRoot fail-$phase]
+            set store [dict get $f store]
+            set ::mutationPhase $phase
+            trace add execution ::tclllamaStoreTxn::checkpoint enter ::mutationInjector
+        } -body {
+            set interrupted [mutationErrorCode {::tclllama::catalog::copyModel $store sample copy}]
+            set pending [mutationErrorCode {::tclllama::catalog::copyModel $store sample another}]
+            set before [file exists [file join [dict get $f root] manifests library copy latest]]
+            set recovery [::tclllama::catalog::recover $store]
+            set after [file exists [file join [dict get $f root] manifests library copy latest]]
+            list $interrupted $pending $before [dict get $recovery status] $after \
+                [dict get [::tclllama::catalog::recover $store] status] \
+                [dict get [::tclllama::catalog::inspect $store sample digest] status]
+        } -cleanup {
+            trace remove execution ::tclllamaStoreTxn::checkpoint enter ::mutationInjector
+        } -result [expr {$phase eq {after_publish} ?
+            {{TEST INJECT} {TCLLLAMA CATALOG PENDING} 1 published 1 idle valid} :
+            {{TEST INJECT} {TCLLLAMA CATALOG PENDING} 0 aborted 0 idle valid}}]
+    }
+
+    foreach phase {before_delete after_delete before_collect before_blob after_blob after_tombstone} {
+        test mutations-delete-recovery-$phase {interrupted deletes reconcile names and remaining candidates} \
+            -setup {
+            set f [mutationFixture $fixtureRoot fail-$phase]
+            set store [dict get $f store]
+            set root [dict get $f root]
+            set foreign [catalogLayer $root model unrelated]
+            catalogManifest $root library/foreign/latest [list $foreign]
+            set ::mutationPhase $phase
+            trace add execution ::tclllamaStoreTxn::checkpoint enter ::mutationInjector
+        } -body {
+            set interrupted [mutationErrorCode {::tclllama::catalog::deleteModel $store sample collect}]
+            set before [file exists [dict get $f path]]
+            set ::mutationPhase recover
+            set recoveryInterrupted [mutationErrorCode {::tclllama::catalog::recover $store}]
+            set ::mutationPhase none
+            set recovery [::tclllama::catalog::recover $store]
+            list $interrupted $before $recoveryInterrupted [dict get $recovery status] \
+                [dict get $recovery cleanup] [dict get [::tclllama::catalog::recover $store] status] \
+                [dict get [::tclllama::catalog::inspect $store foreign digest] status] \
+                [llength [glob -directory [file join $root blobs] -- *]]
+        } -cleanup {
+            trace remove execution ::tclllamaStoreTxn::checkpoint enter ::mutationInjector
+        } -result [expr {$phase eq {before_delete} ?
+            {{TEST INJECT} 1 {TEST INJECT} aborted skipped idle valid 11} :
+            [list {TEST INJECT} 0 {TEST INJECT} deleted \
+                [expr {$phase eq {after_tombstone} ? {retired} : {complete}}] idle valid 1]}]
+    }
+
+    test mutations-recovery-5.1 {recovery unions persisted and newly supplied active protection} -setup {
+        set f [mutationFixture $fixtureRoot protected-recovery]
+        set store [dict get $f store]
+        set ::mutationPhase after_delete
+        trace add execution ::tclllamaStoreTxn::checkpoint enter ::mutationInjector
+    } -body {
+        set original [dict get $f digests projector]
+        set additional [dict get $f digests adapter]
+        set initial [mutationErrorCode {
+            ::tclllama::catalog::deleteModel $store sample collect [list $original]
+        }]
+        set recovered [::tclllama::catalog::recover $store [list $additional]]
+        list $initial [dict get $recovered retained $original] \
+            [dict get $recovered retained $additional] [llength [dict get $recovered removed]]
+    } -cleanup {
+        trace remove execution ::tclllamaStoreTxn::checkpoint enter ::mutationInjector
+    } -result {{TEST INJECT} protected protected 8}
+
+    test mutations-recovery-5.3 {a second interruption during recovery keeps the delete resumable} \
+        -setup {
+        set f [mutationFixture $fixtureRoot double-recovery]
+        set store [dict get $f store]
+        set root [dict get $f root]
+        set ::mutationPhase after_delete
+        trace add execution ::tclllamaStoreTxn::checkpoint enter ::mutationInjector
+    } -body {
+        set interrupted [mutationErrorCode {::tclllama::catalog::deleteModel $store sample collect}]
+        set ::mutationPhase after_blob
+        set stopped [mutationErrorCode {::tclllama::catalog::recover $store}]
+        set count [llength [glob -directory [file join $root blobs] -- *]]
+        set ::mutationPhase none
+        set recovered [::tclllama::catalog::recover $store]
+        list $interrupted $stopped $count [dict get $recovered status] \
+            [llength [dict get $recovered removed]] \
+            [dict get [::tclllama::catalog::recover $store] status]
+    } -cleanup {
+        trace remove execution ::tclllamaStoreTxn::checkpoint enter ::mutationInjector
+    } -result {{TEST INJECT} {TEST INJECT} 9 deleted 9 idle}
+
+    test mutations-recovery-5.2 {invalid journal is retained without acting on its paths} -body {
+        set f [mutationFixture $fixtureRoot unknown-intent]
+        set store [dict get $f store]
+        writeCatalogFixture [dict get $f journal] {version 99 operation delete parts {.. outside}}
+        list [mutationErrorCode {::tclllama::catalog::recover $store}] \
+            [file exists [dict get $f journal]] [file exists [dict get $f path]]
+    } -result {{TCLLLAMA CATALOG RECOVERY} 1 1}
+
+    test mutations-lock-6.1 {a callback cannot reenter a writer in the owning interpreter} -setup {
+        set f [mutationFixture $fixtureRoot nested]
+        set ::nestedStore [dict get $f store]
+        trace add execution ::tclllamaStoreTxn::checkpoint enter ::mutationNested
+    } -body {
+        set result [::tclllama::catalog::copyModel $::nestedStore sample copy]
+        list $::nestedStatus [dict get $result status]
+    } -cleanup {
+        trace remove execution ::tclllamaStoreTxn::checkpoint enter ::mutationNested
+    } -result {{TCLLLAMA CATALOG BUSY} published}
+
+    test mutations-lock-6.2 {a distinct interpreter in the same process cannot acquire the lock} -setup {
+        set f [mutationFixture $fixtureRoot interpreters]
+        set root [dict get $f root]
+        set store [dict get $f store]
+        set child [interp create]
+        $child eval [list set auto_path $auto_path]
+        $child eval {package require tclllama::catalog 0.1.0}
+        set lock [::tclllamaStoreTxn::acquire $root 0 0]
+    } -body {
+        set childStore [$child eval [list ::tclllama::catalog::openStore $root]]
+        list [mutationErrorCode {$child eval [list ::tclllama::catalog::copyModel $childStore sample copy]}] \
+            [dict get [::tclllama::catalog::inspect $store sample] status]
+    } -cleanup {
+        close $lock
+        interp delete $child
+    } -result {{TCLLLAMA CATALOG BUSY} valid}
+
+    test mutations-lock-6.3 {abrupt worker exit releases the kernel lock and preserves recovery intent} \
+        -setup {
+        set f [mutationFixture $fixtureRoot processes]
+        set root [dict get $f root]
+        set store [dict get $f store]
+        set worker [file join $fixtureRoot process.tcl]
+        set script "[list set auto_path $auto_path]\n[list set root $root]\n"
+        append script {
+            package require tclllama::catalog 0.1.0
+            # A test-only command trace stops the worker immediately after committing the rename.
+            trace add execution ::tclllamaStoreTxn::checkpoint enter {apply {{command operation} {
+                if {[lindex $command end] eq {after_delete}} {
+                    puts ready
+                    flush stdout
+                    vwait ::never
+                }
+            }}}
+            ::tclllama::catalog::deleteModel [::tclllama::catalog::openStore $root] sample collect
+        }
+        writeCatalogFixture $worker [encoding convertto utf-8 $script]
+        set child [open |[list [info nameofexecutable] $worker] r]
+    } -body {
+        if {[gets $child] ne {ready}} {
+            error "worker exited before it committed the delete"
+        }
+        set denied [mutationErrorCode {::tclllama::catalog::recover $store}]
+        set observed [mutationErrorCode {::tclllama::catalog::inspect $store sample}]
+        exec kill -KILL {*}[pid $child]
+        set closeResult [catch {close $child} message options]
+        unset child
+        set recovery [::tclllama::catalog::recover $store]
+        list $denied $observed $closeResult [lindex [dict get $options -errorcode] 0] \
+            [dict get $recovery status] [llength [dict get $recovery removed]]
+    } -cleanup {
+        if {[info exists child]} {
+            catch {exec kill -KILL {*}[pid $child]}
+            catch {close $child}
+            unset child
+        }
+    } -result [list {TCLLLAMA CATALOG BUSY} {TCLLLAMA CATALOG NOT_FOUND} 1 CHILDKILLED deleted 10]
+
+    test mutations-legacy-7.1 {legacy writers and catalog mutations share exclusion and persisted bytes} \
+        -setup {
+        set f [mutationFixture $fixtureRoot legacy]
+        set store [dict get $f store]
+        set root [dict get $f root]
+        source [file join $testDirectory .. library ollama_registry.tcl]
+        set ::ollama_registry::models_dir $root
+        ::ollama_registry::silent
+        set bytes [::tclllama::catalog::readBytes [dict get $f path] 1048576]
+        set lock [::tclllamaStoreTxn::acquire $root 0 0]
+    } -body {
+        set busyDelete [mutationErrorCode {::ollama_registry::delete_model sample}]
+        set busyPublish [mutationErrorCode {::ollama_registry::publish_manifest copy latest $bytes}]
+        set busyDownload [mutationErrorCode {::ollama_registry::download_model sample}]
+        close $lock
+        unset lock
+        ::ollama_registry::publish_manifest copy latest $bytes
+        set legacy [::ollama_registry::delete_model sample]
+        list $busyDelete $busyPublish $busyDownload $legacy \
+            [dict get [::tclllama::catalog::inspect $store copy digest] status]
+    } -cleanup {
+        if {[info exists lock]} {
+            close $lock
+            unset lock
+        }
+    } -result [list {TCLLLAMA CATALOG BUSY} {TCLLLAMA CATALOG BUSY} {TCLLLAMA CATALOG BUSY} 1 valid]
+    test mutations-legacy-7.2 {legacy replacement recovers the old or new complete bytes} -body {
+        set outcomes {}
+        foreach phase {before_publish after_publish} {
+            set f [mutationFixture $fixtureRoot legacy-$phase]
+            set store [dict get $f store]
+            set ::ollama_registry::models_dir [dict get $f root]
+            set original [::tclllama::catalog::readBytes [dict get $f path] 1048576]
+            set ::mutationPhase $phase
+            trace add execution ::tclllamaStoreTxn::checkpoint enter ::mutationInjector
+            try {
+                set interrupted [mutationErrorCode {
+                    ::ollama_registry::publish_manifest sample latest " $original"
+                }]
+            } finally {
+                trace remove execution ::tclllamaStoreTxn::checkpoint enter ::mutationInjector
+            }
+            set recovered [::tclllama::catalog::recover $store]
+            set final [::tclllama::catalog::readBytes [dict get $f path] 1048576]
+            lappend outcomes [list $interrupted [dict get $recovered status] \
+                [expr {$original eq $final}] [dict get [::tclllama::catalog::inspect $store sample digest] status]]
+        }
+        set outcomes
+    } -result {{{TEST INJECT} aborted 1 valid} {{TEST INJECT} published 0 valid}}
+    test mutations-legacy-7.3 {legacy publication applies the same strict and blob closure checks} \
+        -body {
+        set f [mutationFixture $fixtureRoot legacy-strict]
+        set ::ollama_registry::models_dir [dict get $f root]
+        set duplicate [mutationErrorCode {
+            ::ollama_registry::publish_manifest copy latest \
+                {{"schemaVersion":2,"layers":[],"lay\u0065rs":[]}}
+        }]
+        set bytes [::tclllama::catalog::readBytes [dict get $f path] 1048576]
+        set model [dict get $f digests model]
+        file delete -- [file join [dict get $f root] blobs [string map {: -} $model]]
+        set incomplete [mutationErrorCode {::ollama_registry::publish_manifest copy latest $bytes}]
+        list $duplicate $incomplete [file exists [dict get $f journal]]
+    } -result [list {TCLLLAMA CATALOG DUPLICATE_KEY} {TCLLLAMA CATALOG INTEGRITY} 0]
+
+    test mutations-layout-8.1 {the legacy Ollama host layout shares and collects within its own tree} \
+        -body {
+        set root [file join $fixtureRoot host-layout]
+        set layer [catalogLayer $root model xyz]
+        catalogManifest $root example.net/team/model/latest [list $layer]
+        set store [::tclllama::catalog::openStore $root {} ollama]
+        set original example.net/team/model
+        set destination example.org/team/copy
+        set copy [::tclllama::catalog::copyModel $store $original $destination]
+        set one [::tclllama::catalog::deleteModel $store $original collect]
+        set two [::tclllama::catalog::deleteModel $store $destination collect]
+        list [dict get $copy status] [dict get $one removed] [llength [dict get $two removed]]
+    } -result {published {} 1}
+} finally {
+    file delete -force -- $fixtureRoot
+}
+set failures $::tcltest::numTests(Failed)
+::tcltest::cleanupTests
+exit [expr {$failures != 0}]

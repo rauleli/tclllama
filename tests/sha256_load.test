@@ -219,7 +219,9 @@ test sha256-load-1.4 {Package conflict rolls back registrations in a preexisting
 test sha256-consumer-1.1 {Ollama discovers the sibling provider and consumes its digest handles offline} \
     -setup {
     set directory [::tcltest::makeDirectory sha256-consumer-[pid]]
-    file copy $implementation $directory
+    set sourceDir [file dirname $implementation]
+    file copy $implementation [file join $sourceDir registry_sha256.tcl] \
+        [file join $sourceDir registry_transaction.tcl] [file join $sourceDir registry_tls.tcl] $directory
     file link -symbolic [file join $directory sha256[info sharedlibextension]] $module
     set path [file join $directory payload]
     set fd [open $path wb]
@@ -294,7 +296,9 @@ test sha256-consumer-1.4 {A broken sibling falls back to a usable Tcllib package
     set fd [open $invalid wb]
     puts $fd {invalid library}
     close $fd
-    file copy $implementation $directory
+    set sourceDir [file dirname $implementation]
+    file copy $implementation [file join $sourceDir registry_sha256.tcl] \
+        [file join $sourceDir registry_transaction.tcl] [file join $sourceDir registry_tls.tcl] $directory
     set child [interp create]
 } -body {
     # Exclude the development package directory so the broken sibling really fails.

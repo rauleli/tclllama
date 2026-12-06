@@ -112,7 +112,7 @@ set ::ollama_registry::verbose 0
 #    model - Bare name or owner/name.
 #    tag - Fixture tag used as a filename.
 #    digest - Bare hex SHA-256 for both config and model layer.
-#    size - Integer layer size in bytes. The config size in the fixture is fixed at one.
+#    size - Declared byte size shared by both descriptors of the same fixture blob.
 #
 # Returns:
 #    Empty string after writing and closing.
@@ -134,8 +134,8 @@ proc registryTestWriteManifest {model tag digest size} {
     set directory \
         [file join $::ollama_registry::models_dir manifests [::ollama_registry::repository_path $model]]
     file mkdir $directory
-    set manifest [format {"schemaVersion":2,"config":{"digest":"sha256:%s","size":1},"layers":[{"mediaType":"application/vnd.ollama.image.model","digest":"sha256:%s","size":%d}]} \
-        $digest $digest $size]
+    set manifest [format {"schemaVersion":2,"config":{"digest":"sha256:%s","size":%d},"layers":[{"mediaType":"application/vnd.ollama.image.model","digest":"sha256:%s","size":%d}]} \
+        $digest $size $digest $size]
     set channel [open [file join $directory $tag] w]
     try {
         puts $channel "\{$manifest\}"

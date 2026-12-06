@@ -20,9 +20,11 @@
 # ------------------------------------------------------------------------
 # Dependencies:
 # ------------------------------------------------------------------------
-#    Tcl 8.6, http and tls. SHA-256 uses the native 2.0 package or Tcllib 1.x. Manifest
-#    operations require ::json::json2dict from Tcllib json. The utility is loaded independently
-#    of the native inference binding.
+#    Tcl 8.6, Tcl HTTP, Tcl TLS 1.7.22 and OpenSSL CLI. registry_tls.tcl validates TLS.
+#    registry_sha256.tcl selects native SHA-256 2.0 or Tcllib 1.x.
+#    Store writers share registry_transaction.tcl and require util-linux flock. Manifest writers
+#    and deletion load the catalog and rl_json on demand. Legacy manifest transport and display
+#    require ::json::json2dict from Tcllib json. The native inference binding is optional.
 #
 # ------------------------------------------------------------------------
 # Files:
@@ -49,7 +51,7 @@
 # ------------------------------------------------------------------------
 # Lifecycle:
 # ------------------------------------------------------------------------
-#    Sourcing selects the digest provider, registers HTTPS in the interpreter and prints a
+#    Sourcing selects the digest provider, registers verified HTTPS in the interpreter and prints a
 #    startup banner. Listing and downloading initialize the store on demand. Downloads run
 #    synchronously, atomically publish verified blobs, and publish each manifest after all its
 #    referenced blobs are ready.
@@ -57,8 +59,8 @@
 # ------------------------------------------------------------------------
 # Restrictions:
 # ------------------------------------------------------------------------
-#    Use a trusted local store and registry. Serialize operations on the same store, keep
-#    configuration stable during callbacks. A failed operation can leave verified, unreferenced
+#    Use a trusted local store and registry. Cooperating writers lock the store. Keep
+#    configuration stable during callbacks and coordinate readers requiring a stable view. A failed operation can leave verified, unreferenced
 #    blobs from earlier completed layers; it does not publish an incomplete model manifest.
 #
 # ------------------------------------------------------------------------
@@ -68,51 +70,15 @@
 #
 # ========================================================================
 
-package require http
+package require http 2
 
-# Select a usable SHA-256 command set at source time.
-# Argument: directory of this script, used to locate the sibling module.
-# Returns: 1 for native SHA-256 2.0; 0 for Tcllib SHA-256 1.x.
-# Errors: SHA256 PROVIDER if neither compatible command set is available.
-# Side effects: May load the sibling or a package into the current interpreter.
-# Processing flow:
-# P1. If no provider is active, probe the sibling and then the native index.
-# P2. Verify native 2.0 against the commands the registry actually calls.
-# P3. Require Tcllib 1.x and verify its streaming commands or report failure.
-set _sha256_fast [apply {{directory} {
-    # --- P1. Discover the native package if the interpreter has no provider
-    if {[package provide sha256] eq {}} {
-        set sibling [file join $directory sha256[info sharedlibextension]]
-        if {[file isfile $sibling]} {
-            catch {load $sibling Sha256}
-        }
-        if {[package provide sha256] eq {}} {
-            catch {package require -exact sha256 2.0}
-        }
-    }
+source [file join [file dirname [info script]] registry_sha256.tcl]
+source [file join [file dirname [info script]] registry_transaction.tcl]
+set ::_sha256_fast [::tclllamaRegistryHash::provider]
 
-    # --- P2. Honor an available native provider, including a provider preloaded from elsewhere
-    if {[package provide sha256] eq "2.0" &&
-        [namespace which -command ::sha256::init] ne {} &&
-        [namespace which -command ::sha256::update] ne {} &&
-        [namespace which -command ::sha256::final] ne {} &&
-        [namespace which -command ::sha256::file] ne {}} {
-        return 1
-    }
-
-    # --- P3. Require the Tcllib API before selecting fallback
-    if {![catch {package require sha256 1} diagnostic] &&
-        [namespace which -command ::sha2::SHA256Init] ne {} &&
-        [namespace which -command ::sha2::SHA256Update] ne {} &&
-        [namespace which -command ::sha2::SHA256Final] ne {}} {
-        return 0
-    }
-    return -code error -errorcode {SHA256 PROVIDER} \
-        "No usable SHA-256 provider (native 2.0 or Tcllib 1.x): $diagnostic"
-}} [file dirname [info script]]]
-
+source [file join [file dirname [info script]] registry_tls.tcl]
 # Fail at source time if TLS is unavailable, including for offline callers.
-if {[catch {package require tls}]} {
+if {[catch {package require tls 1.7.22}]} {
     puts "❌ Error: El paquete 'tls' no está disponible"
     puts "   Instala tcl-tls:"
     puts "   • Debian/Ubuntu: sudo apt-get install tcl-tls"
@@ -121,10 +87,8 @@ if {[catch {package require tls}]} {
     error "TLS package required for HTTPS"
 }
 
-# Tcl http invokes this TLS socket constructor for each new HTTPS connection.
-# The prefix requests automatic server-name selection and forwards socket arguments.
-# The http package owns the connection and handles socket creation failures.
-::http::register https 443 [list ::tls::socket -autoservername true]
+# Explicit legacy loading retains its interpreter-level HTTPS registration.
+::http::register https 443 [list ::tclllamaRegistryTls::secureSocket {}]
 
 ##########
 ##########
@@ -135,7 +99,8 @@ if {[catch {package require tls}]} {
 ## Internal groups: References, storage layout, HTTP, download state and handlers,
 ##    JSON manifests, and blob integrity.
 ## State: Interpreter-local configuration and a dictionary keyed by attempt ID.
-## Dependencies: Tcl core, http, tls, JSON and the selected SHA-256 provider.
+## Dependencies: Tcl core, http, tls, JSON, the selected SHA-256 provider and shared
+##    writer locking. Manifest writers load the strict catalog helpers on demand.
 ## Lifecycle: Initialized at source time. Transfer state is allocated per attempt
 ##    and retired by the download wrapper. There is no namespace teardown command.
 ## Restrictions: Source at global scope in the owning interpreter. Keep per-attempt
@@ -149,6 +114,7 @@ namespace eval ollama_registry {
     variable registry_port 443
     variable registry_scheme "https"
     variable models_dir "./modelos"
+    variable SCRIPT_DIR [file dirname [file normalize [info script]]]
     variable verbose 1
     variable catalog_cache {}
     variable use_fast_sha256 $::_sha256_fast
@@ -208,7 +174,9 @@ proc ollama_registry::create_download_state {output_path} {
         bytes 0 \
         output_path $output_path \
         fast_sha $use_fast_sha256 \
-        last_progress -1]
+        last_progress -1 \
+        pullPolicy {} \
+        pullFailure {}]
 
     return $state_id
 }
@@ -339,10 +307,7 @@ proc ollama_registry::finish_download_digest {state_id} {
     }
     set fast [get_download_state $state_id fast_sha]
     set_download_state $state_id sha_ctx ""
-    if {$fast} {
-        return [::sha256::final $context]
-    }
-    return [binary encode hex [::sha2::SHA256Final $context]]
+    return [::tclllamaRegistryHash::streamFinal $fast $context]
 }
 
 ##########
@@ -562,6 +527,26 @@ proc ollama_registry::init_storage {} {
 # ---------- HTTP requests and retries ----------
 
 ##########
+# ::ollama_registry::legacyTransportPolicy
+#
+# Description: Check the allowed scheme for an anonymous legacy registry request.
+# Syntax: ::ollama_registry::legacyTransportPolicy scheme authority headers
+# Arguments: scheme, authority - Selected registry. headers - Caller-supplied header pairs.
+# Returns: Empty string.
+# Errors: TCLLLAMA REGISTRY URL for unsupported transport or HTTP credentials.
+# Side effects: None.
+proc ::ollama_registry::legacyTransportPolicy {scheme authority headers} {
+    if {$scheme eq {https}} {
+        return {}
+    }
+    if {$scheme ne {http} || ![regexp {^127\.0\.0\.1(:[1-9][0-9]{0,4})?$} $authority] ||
+        $headers ne {}} {
+        throw {TCLLLAMA REGISTRY URL} "legacy HTTP requires anonymous loopback"
+    }
+    return {}
+}
+
+##########
 # ::ollama_registry::http_get
 #
 # Description:
@@ -604,6 +589,7 @@ proc ollama_registry::http_get {path {headers {}}} {
     variable request_timeout
 
     # --- P1. Build the URL and request headers
+    legacyTransportPolicy $registry_scheme $registry_host $headers
     set url "${registry_scheme}://${registry_host}${path}"
     set header_list [list "Accept" "application/vnd.docker.distribution.manifest.v2+json"]
     foreach {key value} $headers {
@@ -704,6 +690,7 @@ proc ollama_registry::http_download_file {path output_path {progress_callback {}
     variable retry_delay
 
     # --- P1. Assemble the registry URL
+    legacyTransportPolicy $registry_scheme $registry_host {}
     set url "${registry_scheme}://${registry_host}${path}"
 
     # --- P2. Allocate state, attempt transfer and clean up before returning or retrying
@@ -743,6 +730,112 @@ proc ollama_registry::http_download_file {path output_path {progress_callback {}
 }
 
 ##########
+# ::ollama_registry::pullBodyLimit
+#
+# Description: Validate HTTP framing metadata for a bounded pull response.
+# Syntax: ::ollama_registry::pullBodyLimit policy code meta
+# Arguments: policy - Dictionary with limit, exact and timeout. code - HTTP status. meta - Header pairs.
+# Returns: Pair of allowed read bytes and announced Content-Length, or an empty announced value.
+# Errors: TCLLLAMA PULL LENGTH or FRAMING for incompatible response metadata.
+# Side effects: None.
+proc ::ollama_registry::pullBodyLimit {policy code meta} {
+    set limit [dict get $policy limit]
+    if {$code != 200} {
+        return [list 65536 {}]
+    }
+    set length {}
+    foreach {key value} $meta {
+        switch -exact -- [string tolower $key] {
+            content-length {
+                if {$length ne {} || ![regexp {^(0|[1-9][0-9]{0,18})$} $value]} {
+                    throw {TCLLLAMA PULL FRAMING} "invalid or duplicate Content-Length"
+                }
+                set length $value
+            }
+            content-encoding {
+                if {![string equal -nocase $value identity]} {
+                    throw {TCLLLAMA PULL FRAMING} "pull requires identity content encoding"
+                }
+            }
+            content-range -
+            transfer-encoding {
+                throw {TCLLLAMA PULL FRAMING} "pull requires a complete, unencoded response"
+            }
+        }
+    }
+    if {$length ne {} && ($length > $limit || ([dict get $policy exact] && $length != $limit))} {
+        throw {TCLLLAMA PULL LENGTH} "response Content-Length does not match the byte policy"
+    }
+    return [list $limit $length]
+}
+
+##########
+# ::ollama_registry::pullDownloadHandler
+#
+# Description: Preserve strict body and callback errors across Tcl HTTP event dispatch.
+# Syntax: ::ollama_registry::pullDownloadHandler stateId progressCmd socket token
+# Arguments: stateId - Attempt identifier. progressCmd - Progress prefix. socket and token - HTTP input.
+# Returns: Number of response bytes consumed.
+# Errors: Propagates and records a handler error with its options.
+# Side effects: Consumes input and may write the attempt stage.
+# Execution cycle: Tcl HTTP invokes this prefix for a pull response body.
+proc ::ollama_registry::pullDownloadHandler {stateId progressCmd socket token} {
+    try {
+        return [download_handler $stateId $progressCmd $socket $token]
+    } on error {message options} {
+        set_download_state $stateId pullFailure [list $message $options]
+        return -options $options $message
+    }
+}
+
+##########
+# ::ollama_registry::pullAttempt
+#
+# Description: Run one bounded, shared HTTP transfer attempt.
+# Syntax: ::ollama_registry::pullAttempt url path policy provider progressCmd
+# Arguments: url - Registry resource URL. path - Exclusive stage. policy - Limits and headers.
+#    provider - SHA-256 selection. progressCmd - Optional streaming prefix.
+# Returns: Pair of byte count and hexadecimal stream digest.
+# Errors: Transport, framing, callback or provider errors.
+# Side effects: Owns and retires the attempt state. The caller owns the stage.
+proc ::ollama_registry::pullAttempt {url path policy provider progressCmd} {
+    set stateId [create_download_state $path]
+    set_download_state $stateId pullPolicy $policy
+    set_download_state $stateId fast_sha $provider
+    try {
+        set result [download_file_attempt $url $stateId $progressCmd]
+    } on error {message options} {
+        catch {cleanup_download_state $stateId}
+        return -options $options $message
+    }
+    cleanup_download_state $stateId
+    return $result
+}
+
+##########
+# ::ollama_registry::pullRedirect
+#
+# Description: Apply the shared redirect resolver and constrain the resulting authority.
+# Syntax: ::ollama_registry::pullRedirect url location
+# Arguments: url - Current absolute transport URL. location - HTTP Location value.
+# Returns: An allowed absolute request URL.
+# Errors: TCLLLAMA PULL REDIRECT for an unsafe redirect.
+# Side effects: None.
+proc ::ollama_registry::pullRedirect {url location} {
+    if {[catch {resolve_redirect_url $url $location} next] ||
+        ![regexp -nocase {^(https?)://([A-Za-z0-9][A-Za-z0-9.-]*)(:[0-9]{1,5})?(/|\?|$)} \
+            $next -> scheme host] ||
+        [regexp {[\x00-\x20\x7f\\#]} $next] ||
+        ([string equal -nocase $scheme http] &&
+            ($host ne {127.0.0.1} || [string match -nocase https://* $url])) ||
+        ([string match -nocase http://* $url] &&
+        (![string equal -nocase $scheme http] || $host ne {127.0.0.1}))} {
+        throw {TCLLLAMA PULL REDIRECT} "unsupported redirect authority or URL"
+    }
+    return $next
+}
+
+##########
 # ::ollama_registry::download_file_attempt
 #
 # Description:
@@ -771,6 +864,7 @@ proc ollama_registry::http_download_file {path output_path {progress_callback {}
 #
 # Dependencies:
 #    http, selected SHA-256 provider, download_handler and attempt state.
+#    An optional pull policy supplies bounded full-response checks and request settings.
 #
 # Preconditions:
 #    Keep the provider stable and the destination exclusive to this attempt.
@@ -783,31 +877,39 @@ proc ollama_registry::http_download_file {path output_path {progress_callback {}
 proc ollama_registry::download_file_attempt {url state_id progress_callback} {
     # --- P1. Initialize the URL and five-request loop bound
     set output_path [get_download_state $state_id output_path]
+    set policy [get_download_state $state_id pullPolicy]
     set max_redirects 5
     set redirect_count 0
     set current_url $url
 
     while {$redirect_count < $max_redirects} {
         # --- P2. Open and initialize output and digest, then start a request with the body handler
-        set fd [open $output_path w]
+        if {$policy eq {}} {
+            set fd [open $output_path w]
+        } else {
+            set fd [open $output_path {WRONLY CREAT TRUNC} 0600]
+        }
         set_download_state $state_id fd $fd
         fconfigure $fd -translation binary -buffering full
 
-        if {[get_download_state $state_id fast_sha]} {
-            set_download_state $state_id sha_ctx [sha256::init]
-        } else {
-            set_download_state $state_id sha_ctx [::sha2::SHA256Init]
-        }
+        set fast [get_download_state $state_id fast_sha]
+        set_download_state $state_id sha_ctx [::tclllamaRegistryHash::streamInit $fast]
         set_download_state $state_id bytes 0
 
         set handler_cmd [list ::ollama_registry::download_handler $state_id $progress_callback]
+        set requestFlags {}
+        if {$policy ne {}} {
+            set handler_cmd [list ::ollama_registry::pullDownloadHandler $state_id $progress_callback]
+            set requestFlags [list -timeout [dict get $policy timeout] -keepalive 0 \
+                -headers [dict get $policy headers]]
+        }
 
         set token ""
         set request_code [catch {
             set token [::http::geturl $current_url \
                 -binary 1 \
                 -blocksize 65536 \
-                -handler $handler_cmd]
+                -handler $handler_cmd {*}$requestFlags]
             list [::http::status $token] [::http::ncode $token] [::http::meta $token]
         } response request_options]
 
@@ -823,6 +925,16 @@ proc ollama_registry::download_file_attempt {url state_id progress_callback} {
             set close_code [catch {close $fd} close_message close_options]
         }
 
+        if {$policy ne {}} {
+            set failure [get_download_state $state_id pullFailure]
+            if {$failure ne {}} {
+                lassign $failure message options
+                return -options $options $message
+            }
+            if {$request_code != 0} {
+                throw {TCLLLAMA PULL TRANSPORT} "registry request did not complete"
+            }
+        }
         if {$request_code != 0} {
             return -options $request_options $response
         }
@@ -837,8 +949,15 @@ proc ollama_registry::download_file_attempt {url state_id progress_callback} {
 
         # --- P3. Finalize the digest only after response and output closure
         if {$status eq "ok" && $ncode == 200} {
-            set hex_hash [finish_download_digest $state_id]
             set file_size [get_download_state $state_id bytes]
+            if {$policy ne {}} {
+                lassign [pullBodyLimit $policy $ncode $meta] limit length
+                if {($length ne {} && $file_size != $length)
+                    || ([dict get $policy exact] && $file_size != $limit)} {
+                    throw {TCLLLAMA PULL TRANSPORT} "registry returned a truncated body"
+                }
+            }
+            set hex_hash [finish_download_digest $state_id]
             return [list $file_size $hex_hash]
         }
 
@@ -854,18 +973,30 @@ proc ollama_registry::download_file_attempt {url state_id progress_callback} {
             }
 
             if {$location eq ""} {
+                if {$policy ne {}} {
+                    throw {TCLLLAMA PULL REDIRECT} "redirect is missing its Location"
+                }
                 error "Redirect without Location header (code: $ncode)"
             }
 
-            set current_url [resolve_redirect_url $current_url $location]
+            set current_url [pullRedirect $current_url $location]
             finish_download_digest $state_id
             incr redirect_count
             continue
         }
 
+        if {$policy ne {}} {
+            if {$status ne {ok}} {
+                throw {TCLLLAMA PULL TRANSPORT} "registry response did not complete"
+            }
+            throw [list TCLLLAMA PULL HTTP $ncode] "registry returned HTTP $ncode"
+        }
         error "Download failed: $status (code: $ncode)"
     }
 
+    if {$policy ne {}} {
+        throw {TCLLLAMA PULL REDIRECT} "registry redirect limit reached"
+    }
     error "Too many redirects (>$max_redirects)"
 }
 
@@ -1009,27 +1140,53 @@ proc ollama_registry::download_handler {state_id progress_callback socket token}
 
     set last_data_time [clock milliseconds]
     set total_bytes_read 0
+    set policy [get_download_state $state_id pullPolicy]
+    set discard 0
+    set blockSize $chunk_blocksize
+    set idleTimeout $chunk_timeout
+    if {$policy ne {}} {
+        set httpCode [::http::ncode $token]
+        set discard [expr {$httpCode != 200}]
+        lassign [pullBodyLimit $policy $httpCode [::http::meta $token]] limit length
+        set deadline [expr {$last_data_time + [dict get $policy timeout]}]
+        set blockSize 65536
+        set idleTimeout [expr {min(30000, [dict get $policy timeout])}]
+        set readBefore [get_download_state $state_id bytes]
+        if {$discard} {
+            set readBefore 0
+        } elseif {$length ne {}} {
+            set limit $length
+        }
+    }
 
     # --- P2. Read until EOF using the configured byte count
     while {![eof $socket]} {
-        set data [read $socket $chunk_blocksize]
+        if {$policy ne {} && $length ne {} && $readBefore + $total_bytes_read == $length} {
+            break
+        }
+        if {$policy ne {} && [clock milliseconds] >= $deadline} {
+            throw {TCLLLAMA PULL TRANSPORT} "registry body request deadline expired"
+        }
+        set data [read $socket $blockSize]
         set bytes_read [string length $data]
 
         if {$bytes_read > 0} {
             # --- P3. Write positive reads, update digest and report progress
             set total_bytes_read [expr {$total_bytes_read + $bytes_read}]
             set last_data_time [clock milliseconds]
+            if {$policy ne {} && $readBefore + $total_bytes_read > $limit} {
+                throw {TCLLLAMA PULL LENGTH} "registry exceeded the allowed body size"
+            }
+            if {$discard} {
+                continue
+            }
 
             set fd [get_download_state $state_id fd]
             puts -nonewline $fd $data
 
             set sha_ctx [get_download_state $state_id sha_ctx]
             set fast_sha [get_download_state $state_id fast_sha]
-            if {$fast_sha} {
-                sha256::update $sha_ctx $data
-            } else {
-                ::sha2::SHA256Update $sha_ctx $data
-            }
+            ::tclllamaRegistryHash::streamUpdate $fast_sha $sha_ctx $data
 
             set bytes [get_download_state $state_id bytes]
             set bytes [expr {$bytes + $bytes_read}]
@@ -1047,7 +1204,10 @@ proc ollama_registry::download_handler {state_id progress_callback socket token}
         } else {
             # --- P4. Check idle timeout on an empty read and pause before polling again
             set idle_time [expr {[clock milliseconds] - $last_data_time}]
-            if {$idle_time > $chunk_timeout} {
+            if {$idle_time > $idleTimeout} {
+                if {$policy ne {}} {
+                    throw {TCLLLAMA PULL TRANSPORT} "registry response was idle"
+                }
                 return -code error \
                     "Network timeout: no data received in [expr {$chunk_timeout/1000}] seconds"
             }
@@ -1086,50 +1246,14 @@ proc ollama_registry::download_handler {state_id progress_callback socket token}
 #        latter case.
 #
 # Dependencies:
-#    use_fast_sha256 and the selected SHA-256 provider.
+#    use_fast_sha256 and registry_sha256.tcl.
 #
 # Preconditions:
 #    Supply a readable file.
 #
-# Processing flow:
-#    P1. Delegate to the native provider when selected.
-#    P2. Open binary input and update the Tcllib digest in 65536-byte reads.
-#    P3. Close input and encode the finalized digest as hex.
 proc ollama_registry::sha256_file {filepath} {
     variable use_fast_sha256
-
-    # --- P1. Delegate to the native provider when selected
-    if {$use_fast_sha256} {
-        return [sha256::file $filepath]
-    }
-
-    # --- P2. Open binary input and update the Tcllib digest in 65536-byte reads
-    set fd [open $filepath r]
-    set ctx ""
-    set read_code [catch {
-        fconfigure $fd -translation binary
-        set ctx [::sha2::SHA256Init]
-        while {![eof $fd]} {
-            set chunk [read $fd 65536]
-            ::sha2::SHA256Update $ctx $chunk
-        }
-    } result options]
-    set close_code [catch {close $fd} close_result close_options]
-    set digest_code 0
-    if {$ctx ne ""} {
-        set digest_code [catch {::sha2::SHA256Final $ctx} hash digest_options]
-    }
-    # --- P3. Encode the finalized digest as hex after closing input
-    if {$read_code != 0} {
-        return -options $options $result
-    }
-    if {$close_code != 0} {
-        return -options $close_options $close_result
-    }
-    if {$digest_code != 0} {
-        return -options $digest_options $hash
-    }
-    return [binary encode hex $hash]
+    return [::tclllamaRegistryHash::hashFile $filepath $use_fast_sha256]
 }
 
 ##########
@@ -1329,63 +1453,91 @@ proc ollama_registry::fetch_manifest_data {model tag} {
 }
 
 ##########
+# ::ollama_registry::loadCatalog
+#
+# Description: Make the shared strict catalog storage helpers available.
+# Syntax: ::ollama_registry::loadCatalog
+# Arguments: None.
+# Returns: Empty string.
+# Errors: Catalog dependency or source errors.
+# Side effects: May source the companion catalog and its modules into the current interpreter.
+proc ::ollama_registry::loadCatalog {} {
+    variable SCRIPT_DIR
+    if {[namespace which -command ::tclllama::catalog::strictManifest] eq {}} {
+        source [file join $SCRIPT_DIR model_catalog.tcl]
+    }
+    return {}
+}
+
+##########
+# ::ollama_registry::verifiedManifestText
+#
+# Description: Validate legacy manifest response text with the common strict storage contract.
+# Syntax: ::ollama_registry::verifiedManifestText root text
+# Arguments: root - Locked absolute registry store. text - Original manifest response text.
+# Returns: Two-element list of exact UTF-8 publication bytes and the decoded manifest.
+# Errors: Catalog format, limit, dependency or validation errors.
+# Side effects: May load the catalog. Does not read or publish blobs.
+proc ::ollama_registry::verifiedManifestText {root text} {
+    loadCatalog
+    set bytes [encoding convertto utf-8 "$text\n"]
+    if {[string length $bytes] > $::tclllama::catalog::MANIFEST_LIMIT} {
+        throw {TCLLLAMA CATALOG LIMIT} "registry manifest exceeds the catalog input limit"
+    }
+    set store [::tclllama::catalog::openStore $root]
+    return [list $bytes [::tclllama::catalog::strictManifest $store $bytes]]
+}
+
+##########
 # ::ollama_registry::publish_manifest
 #
-# Description:
-#    Atomically publish a decoded manifest after the model's blobs are ready.
-#
-# Syntax:
-#    ::ollama_registry::publish_manifest model tag manifest_json
-#
-# Arguments:
-#    model - Bare name or owner/name without a tag.
-#    tag - Validated registry tag.
-#    manifest_json - Original response text.
-#
-# Returns:
-#    The final manifest path.
-#
-# Errors:
-#    Filesystem, write, close and rename errors propagate with Tcl options.
-#
-# Side effects:
-#    Writes a temporary manifest beside the destination, closes it, then atomically replaces the
-#        selected manifest path. Removes the temporary file after a failed publication.
-#
-# Dependencies:
-#    models_dir, repository_path and create_temporary_path.
-#
-# Preconditions:
-#    Required blob transfers and verification have completed; operations on this store are
-#        serialized.
-proc ollama_registry::publish_manifest {model tag manifest_json} {
+# Description: Verify and publish a registry manifest under the store lock.
+# Syntax: ::ollama_registry::publish_manifest model tag manifest_json
+# Arguments: model - Bare or owner-qualified name. tag - Tag. manifest_json - Response text.
+# Returns: Final manifest path in the legacy spelling.
+# Errors: Reference, lock, journal or filesystem errors propagate.
+# Side effects: Atomically replaces the name using the shared journaled publisher.
+proc ::ollama_registry::publish_manifest {model tag manifest_json} {
     variable models_dir
-
-    set repository [repository_path $model]
-    set manifest_dir [file join $models_dir manifests $repository]
-    ensure_dir $manifest_dir
-    set manifest_path [file join $manifest_dir $tag]
-    set temporary_path [create_temporary_path $manifest_dir .manifest-]
-
-    set code [catch {
-        set channel [open $temporary_path w]
-        set write_code [catch {
-            puts $channel $manifest_json
-            close $channel
-        } result options]
-        if {$write_code != 0} {
-            catch {close $channel}
-            return -options $options $result
-        }
-        file rename -force $temporary_path $manifest_path
-        set manifest_path
-    } result options]
-
-    if {$code != 0} {
-        catch {file delete $temporary_path}
-        return -options $options $result
+    variable use_fast_sha256
+    set storePath $models_dir
+    set root [::tclllamaStoreTxn::absoluteRoot $storePath]
+    set lock [::tclllamaStoreTxn::acquire $root 1 0]
+    try {
+        lassign [verifiedManifestText $root $manifest_json] bytes decoded
+        ::tclllama::catalog::verifyManifestBlobs $decoded $use_fast_sha256 0
+        return [publishManifestLocked $root $storePath $model $tag $bytes]
+    } finally {
+        close $lock
     }
-    return $result
+}
+
+##########
+# ::ollama_registry::publishManifestLocked
+#
+# Description: Publish legacy text with its original trailing newline and path spelling.
+# Syntax: ::ollama_registry::publishManifestLocked root storePath model tag bytes
+# Arguments: root - Locked root. storePath - Original configured path. model and tag - Reference fields.
+#    bytes - Verified UTF-8 manifest bytes.
+# Returns: Final legacy manifest path.
+# Errors: Reference, journal or publication errors.
+# Side effects: Publishes bytes using the shared transaction protocol.
+# Preconditions: Caller owns the lock and has verified all the referenced blobs.
+proc ::ollama_registry::publishManifestLocked {root storePath model tag bytes} {
+    variable use_fast_sha256
+    set repository [repository_path $model]
+    lassign [parse_reference "$model:$tag"] checkedModel checkedTag
+    if {$model ne $checkedModel || $tag ne $checkedTag} {
+        error "Invalid model reference"
+    }
+    foreach part [concat [split $repository /] [list $tag]] {
+        if {[string length $part] > 80} {
+            throw {TCLLLAMA CATALOG REFERENCE} "manifest name component exceeds 80 characters"
+        }
+    }
+    set target [file join $root manifests $repository $tag]
+    ::tclllamaStoreTxn::publish $root $target $bytes $use_fast_sha256 1
+    return [file join $storePath manifests $repository $tag]
 }
 
 ##########
@@ -1428,13 +1580,37 @@ proc ollama_registry::fetch_manifest {model tag} {
 ##########
 # ::ollama_registry::download_blob
 #
+# Description: Transfer or verify a blob under the shared store lock.
+# Syntax: ::ollama_registry::download_blob model digest expected_size ?progress_callback?
+# Arguments: model - Repository name. digest - Canonical SHA-256 digest. expected_size - Byte count.
+#    progress_callback - Optional Tcl command prefix.
+# Returns: Path in the original configured store spelling.
+# Errors: Transfer, validation, lock and pending-recovery errors propagate.
+# Side effects: Verifies or publishes a single blob and closes the lock channel.
+proc ::ollama_registry::download_blob {model digest expected_size {progress_callback {}}} {
+    variable models_dir
+    set storePath $models_dir
+    set root [::tclllamaStoreTxn::absoluteRoot $storePath]
+    set lock [::tclllamaStoreTxn::acquire $root 0 0]
+    try {
+        downloadBlobLocked $root $model $digest $expected_size $progress_callback
+        return "$storePath/blobs/[::tclllamaRegistryHash::blobFilename $digest]"
+    } finally {
+        close $lock
+    }
+}
+
+##########
+# ::ollama_registry::downloadBlobLocked
+#
 # Description:
 #    Resolve a verified cached blob or download and validate a missing blob.
 #
 # Syntax:
-#    ::ollama_registry::download_blob model digest expected_size ?progress_callback?
+#    ::ollama_registry::downloadBlobLocked root model digest expected_size ?progress_callback?
 #
 # Arguments:
+#    root - Locked absolute store root.
 #    model - Bare name or owner/name without a tag.
 #    digest - sha256: and exactly 64 lowercase hex digits.
 #    expected_size - Nonnegative Tcl integer in bytes.
@@ -1458,24 +1634,24 @@ proc ollama_registry::fetch_manifest {model tag} {
 #    repository_path, verify_blob, http_download_file and the optional progress callback.
 #
 # Preconditions:
-#    Initialize the blobs directory and serialize access to the destination.
+#    Initialize the blobs directory and hold the shared lock for root.
 #
 # Processing flow:
 #    P1. Validate the repository, digest and byte count.
 #    P2. Check size and hash before reusing a cached blob.
 #    P3. Select the progress prefix and stream a missing blob to a temporary path.
 #    P4. Verify the closed file and atomically publish it.
-proc ollama_registry::download_blob {model digest expected_size {progress_callback {}}} {
+proc ::ollama_registry::downloadBlobLocked {root model digest expected_size {progress_callback {}}} {
     variable verbose
-    variable models_dir
 
     # --- P1. Validate the repository, digest and byte count
     set repository [repository_path $model]
     if {![regexp {^sha256:[0-9a-f]{64}$} $digest] || ![string is entier -strict $expected_size] || $expected_size < 0} {
         error "Invalid blob digest or size"
     }
-    set blob_filename [string map {: -} $digest]
-    set blob_path "$models_dir/blobs/$blob_filename"
+    set blob_filename [::tclllamaRegistryHash::blobFilename $digest]
+    set blob_path "$root/blobs/$blob_filename"
+    ::tclllamaStoreTxn::pathStat $blob_path file
 
     # --- P2. Check size and hash before reusing a cached blob
     if {[file exists $blob_path]} {
@@ -1559,15 +1735,36 @@ proc ollama_registry::download_blob {model digest expected_size {progress_callba
 ##########
 # ::ollama_registry::download_model
 #
+# Description: Hold the shared lock across the legacy blob transfers and manifest publication.
+# Syntax: ::ollama_registry::download_model model_name ?arg ...?
+# Arguments: model_name - Legacy model reference. args - Extra words accepted and ignored.
+# Returns: Two-element legacy model and tag list.
+# Errors: Lock, transfer, pending-recovery and publication errors propagate.
+# Side effects: Initializes and populates a local store under the shared lock.
+proc ::ollama_registry::download_model {model_name args} {
+    variable models_dir
+    set storePath $models_dir
+    set root [::tclllamaStoreTxn::absoluteRoot $storePath]
+    set lock [::tclllamaStoreTxn::acquire $root 1 0]
+    try {
+        return [downloadModelLocked $root $storePath $model_name]
+    } finally {
+        close $lock
+    }
+}
+
+##########
+# ::ollama_registry::downloadModelLocked
+#
 # Description:
 #    Populate the store with a manifest and its config and layer blobs.
 #
 # Syntax:
-#    ::ollama_registry::download_model model_name ?arg ...?
+#    ::ollama_registry::downloadModelLocked root storePath model_name
 #
 # Arguments:
 #    model_name - Bare name or owner/name, optionally followed by :tag (default latest).
-#    args - Additional words accepted and ignored.
+#    root - Locked absolute store root. storePath - Original configured store spelling.
 #
 # Returns:
 #    Two-element list of model and tag, without an added library prefix.
@@ -1582,10 +1779,10 @@ proc ollama_registry::download_blob {model digest expected_size {progress_callba
 #        output, including blank lines in quiet mode.
 #
 # Dependencies:
-#    init_storage, reference helpers, fetch_manifest_data, publish_manifest and download_blob.
+#    init_storage, reference helpers, fetch_manifest_data, publishManifestLocked and downloadBlobLocked.
 #
 # Preconditions:
-#    Use a writable store and a registry with compatible manifests.
+#    Hold the shared store lock. Use a writable store and compatible registry.
 #
 # Processing flow:
 #    P1. Initialize the store and interpret the reference.
@@ -1594,13 +1791,13 @@ proc ollama_registry::download_blob {model digest expected_size {progress_callba
 #    P4. Download or reuse layers in manifest order.
 #    P5. Atomically publish the manifest, report completion and return the resolved reference.
 #
-# Example:
-#    ::ollama_registry::download_model owner/model:stable
-proc ollama_registry::download_model {model_name args} {
+proc ::ollama_registry::downloadModelLocked {root storePath model_name} {
     variable verbose
-    variable models_dir
 
     # --- P1. Initialize the store and interpret the reference
+    ::tclllamaStoreTxn::pathStat [file join $root manifests library] directory
+    ::tclllamaStoreTxn::pathStat [file join $root blobs] directory
+    ::tclllamaStoreTxn::pathStat [file join $root README.md] file
     init_storage
 
     lassign [parse_reference $model_name] model tag
@@ -1610,55 +1807,46 @@ proc ollama_registry::download_model {model_name args} {
         puts "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
         puts "🚀 Descargando modelo: $model:$tag"
         puts "   Registry: registry.ollama.ai"
-        puts "   Destino: $models_dir"
+        puts "   Destino: $storePath"
         puts "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
         puts ""
     }
 
     # --- P2. Fetch and decode the manifest without publishing it
     set start_time [clock milliseconds]
-    lassign [fetch_manifest_data $model $tag] manifest manifest_json
+    set manifest_json [lindex [fetch_manifest_data $model $tag] 1]
+    lassign [verifiedManifestText $root $manifest_json] bytes decoded
+    set components [dict get $decoded descriptors]
 
     puts ""
 
     # --- P3. Download or reuse the optional config blob
-    if {[dict exists $manifest config]} {
-        set config [dict get $manifest config]
-        set config_digest [dict get $config digest]
-        set config_size [dict get $config size]
-
+    if {[llength $components] && [dict get [lindex $components 0] role] eq {config}} {
+        set config [lindex $components 0]
+        set components [lrange $components 1 end]
         if {$verbose} {
             puts "📄 Descargando configuración..."
         }
 
-        download_blob $model $config_digest $config_size
+        downloadBlobLocked $root $model [dict get $config digest] [dict get $config size]
         puts ""
     }
 
-    # --- P4. Download or reuse layers in manifest order
-    if {[dict exists $manifest layers]} {
-        set layers [dict get $manifest layers]
-        set total_layers [llength $layers]
-        set current 1
-
-        foreach layer $layers {
-            set layer_digest [dict get $layer digest]
-            set layer_size [dict get $layer size]
-            set layer_type [dict get $layer mediaType]
-
-            if {$verbose} {
-                puts "📦 Layer $current/$total_layers - $layer_type"
-            }
-
-            download_blob $model $layer_digest $layer_size
-            puts ""
-
-            incr current
+    # --- P4. Download or reuse layers from the validated descriptor sequence
+    set total_layers [llength $components]
+    set current 1
+    foreach layer $components {
+        set layer_type [dict get $layer mediaType]
+        if {$verbose} {
+            puts "📦 Layer $current/$total_layers - $layer_type"
         }
+        downloadBlobLocked $root $model [dict get $layer digest] [dict get $layer size]
+        puts ""
+        incr current
     }
 
     # --- P5. Atomically publish the manifest, report completion and return the resolved reference
-    set manifest_path [publish_manifest $model $tag $manifest_json]
+    set manifest_path [publishManifestLocked $root $storePath $model $tag $bytes]
 
     if {$verbose} {
         puts "✅ Manifest guardado: $manifest_path"
@@ -1739,134 +1927,37 @@ proc ollama_registry::list_local_models {} {
 ##########
 # ::ollama_registry::delete_model
 #
-# Description:
-#    Remove a local reference and any of its blobs unreferenced by the remaining listed manifests.
-#
-# Syntax:
-#    ::ollama_registry::delete_model model_name
-#
-# Arguments:
-#    model_name - Bare name or owner/name, optionally followed by :tag (default latest).
-#
-# Returns:
-#    1 after completing the deletion pass.
-#
-# Errors:
-#    TCL_ERROR for an invalid reference or missing manifest. I/O, JSON and missing dictionary keys
-#        can propagate errors with their original options. An error during the scan or blob deletion
-#        can occur after removing the target manifest.
-#
-# Side effects:
-#    Deletes the manifest, attempts to remove its model directory if the glob is empty, then deletes
-#        existing unreferenced blobs. Listing may initialize store metadata. Prints when verbose.
-#
-# Dependencies:
-#    Tcl filesystem and channel commands, parse_reference, repository_path and parse_json. Uses
-#        list_local_models for the reference scan.
-#
-# Preconditions:
-#    Use a trusted, consistent store and serialize the whole deletion against other store
-#        operations.
-#
-# Processing flow:
-#    P1. Resolve and load the target manifest.
-#    P2. Collect its config and layer digests.
-#    P3. Delete the reference and prune its model directory if empty.
-#    P4. Collect digests from the remaining listed manifests.
-#    P5. Remove existing blobs no longer referenced and report completion.
-proc ollama_registry::delete_model {model_name} {
+# Description: Remove a legacy name with the shared catalog collector.
+# Syntax: ::ollama_registry::delete_model model_name
+# Arguments: model_name - Legacy bare or owner-qualified name with optional tag.
+# Returns: 1 after the name is removed, even if the collector conservatively retained blobs.
+# Errors: Legacy missing-model diagnostic, or strict reference, lock, journal and filesystem errors.
+# Side effects: Loads the catalog on demand. Journals deletion and reports removed blobs when verbose.
+# Dependencies: model_catalog.tcl, rl_json, shared locking and the configured store.
+# Preconditions: Coordinate external readers before calling this legacy collector.
+#    Use catalog deleteModel with explicit protection for externally active digests.
+proc ::ollama_registry::delete_model {model_name} {
     variable verbose
     variable models_dir
 
-    # --- P1. Resolve and load the target manifest
     lassign [parse_reference $model_name] model tag
-    set repository [repository_path $model]
-
-    set manifest_file [file join $models_dir manifests $repository $tag]
-
-    if {![file exists $manifest_file]} {
-        return -code error "Modelo no encontrado: $model:$tag"
-    }
-
+    loadCatalog
+    set store [::tclllama::catalog::openStore $models_dir]
+    set reference "[repository_path $model]:$tag"
     if {$verbose} {
         puts "🗑️  Eliminando modelo: $model:$tag"
     }
-
-    set fd [open $manifest_file r]
-    set manifest_json [read $fd]
-    close $fd
-
-    # --- P2. Collect its config and layer digests
-    set manifest [parse_json $manifest_json]
-    set blobs_to_check {}
-
-    if {[dict exists $manifest config]} {
-        lappend blobs_to_check [dict get $manifest config digest]
+    try {
+        set result [::tclllama::catalog::deleteModel $store $reference collect]
+    } trap {TCLLLAMA CATALOG NOT_FOUND} {} {
+        return -code error "Modelo no encontrado: $model:$tag"
     }
-
-    if {[dict exists $manifest layers]} {
-        foreach layer [dict get $manifest layers] {
-            lappend blobs_to_check [dict get $layer digest]
-        }
-    }
-
-    # --- P3. Delete the reference and prune its model directory if empty
-    file delete $manifest_file
-
-    set model_dir [file join $models_dir manifests $repository]
-    if {[llength [glob -nocomplain -directory $model_dir *]] == 0} {
-        file delete $model_dir
-    }
-
-    # --- P4. Collect digests from the remaining listed manifests
-    set other_models [list_local_models]
-    set used_blobs {}
-
-    foreach other_model $other_models {
-        set parts [split $other_model ":"]
-        set other_name [lindex $parts 0]
-        set other_tag [lindex $parts 1]
-
-        set other_repository [repository_path $other_name]
-        set other_manifest_file [file join $models_dir manifests $other_repository $other_tag]
-
-        if {[file exists $other_manifest_file]} {
-            set fd [open $other_manifest_file r]
-            set other_json [read $fd]
-            close $fd
-
-            set other_manifest [parse_json $other_json]
-
-            if {[dict exists $other_manifest config]} {
-                lappend used_blobs [dict get $other_manifest config digest]
-            }
-
-            if {[dict exists $other_manifest layers]} {
-                foreach layer [dict get $other_manifest layers] {
-                    lappend used_blobs [dict get $layer digest]
-                }
-            }
-        }
-    }
-
-    # --- P5. Remove existing blobs no longer referenced and report completion
-    set deleted_count 0
-    foreach blob_digest $blobs_to_check {
-        if {$blob_digest ni $used_blobs} {
-            set blob_filename [string map {: -} $blob_digest]
-            set blob_path "$models_dir/blobs/$blob_filename"
-
-            if {[file exists $blob_path]} {
-                file delete $blob_path
-                incr deleted_count
-            }
-        }
-    }
-
     if {$verbose} {
-        puts "✅ Modelo eliminado ($deleted_count blobs eliminados)"
+        if {[dict get $result cleanup] eq {blocked}} {
+            puts "⚠️  Limpieza de blobs bloqueada: [dict get $result diagnostic message]"
+        }
+        puts "✅ Modelo eliminado ([llength [dict get $result removed]] blobs eliminados)"
     }
-
     return 1
 }
 
@@ -1931,7 +2022,7 @@ proc ollama_registry::get_model_path {model_name} {
 
             if {$media_type eq "application/vnd.ollama.image.model"} {
                 set digest [dict get $layer digest]
-                set blob_filename [string map {: -} $digest]
+                set blob_filename [::tclllamaRegistryHash::blobFilename $digest]
                 set blob_path "$models_dir/blobs/$blob_filename"
 
                 if {[file exists $blob_path]} {
@@ -2110,14 +2201,16 @@ proc ollama_registry::show_model_info {model_name} {
 
 # ---------- Load-time status ----------
 
-puts "✅ ollama_registry.tcl v2.1 cargado"
-puts "   Mejora: Timeout por chunk (30s sin datos), no timeout global"
-puts ""
-puts "   Comandos principales:"
-puts "   • ollama_registry::download_model <modelo:tag>"
-puts "   • ollama_registry::list_local_models"
-puts "   • ollama_registry::delete_model <modelo:tag>"
-puts "   • ollama_registry::get_model_path <modelo:tag>"
-puts "   • ollama_registry::show_model_info <modelo:tag>"
-puts "   • ollama_registry::show_config"
-puts ""
+if {![info exists registryQuietLoad] || !$registryQuietLoad} {
+    puts "✅ ollama_registry.tcl v2.1 cargado"
+    puts "   Mejora: Timeout por chunk (30s sin datos), no timeout global"
+    puts ""
+    puts "   Comandos principales:"
+    puts "   • ollama_registry::download_model <modelo:tag>"
+    puts "   • ollama_registry::list_local_models"
+    puts "   • ollama_registry::delete_model <modelo:tag>"
+    puts "   • ollama_registry::get_model_path <modelo:tag>"
+    puts "   • ollama_registry::show_model_info <modelo:tag>"
+    puts "   • ollama_registry::show_config"
+    puts ""
+}
