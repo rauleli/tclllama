@@ -1,0 +1,593 @@
+# ========================================================================
+# resident_policy.test
+# Project: Tcl-Llama
+# Module: Resident policy regression tests
+# Description: Exercise resource accounting and the supervisor with scripted owners.
+# Public API: Standalone Tcltest suite with nonzero exit on failure.
+# Dependencies: Tcl 8.6, Tcltest 2 and tclllama::execution.
+# Usage: tclsh tests/resident_policy.test ?package-directory?
+# Lifecycle: Each case resets the clock and its own synthetic resources.
+# Restrictions: Run in a dedicated interpreter. No native models are opened.
+# ========================================================================
+
+if {$argc == 1} {
+    lappend auto_path [file normalize [lindex $argv 0]]
+} elseif {$argc != 0} {
+    error "usage: tclsh resident_policy.test ?package-directory?"
+}
+set argv {}
+package require Tcl 8.6
+package require tcltest 2
+package require -exact tclllama::execution 0.1.0
+namespace import ::tcltest::test
+
+
+##########
+##########
+## Namespace: ::policyTest
+## Description: Controlled receipts and monotonic time for synthetic owners.
+## Public API: None.
+## Internal groups: Fixture lifecycle, transport and test commands.
+## State: One fixture executor, timestamp and mailbox per owner.
+## Dependencies: Execution supervisor and Tcltest.
+## Lifecycle: Reset before each test and delete after it.
+## Restrictions: No Thread or native resources.
+namespace eval ::policyTest {
+    namespace export
+    variable stamp
+    variable snapshots
+    variable alive
+    variable batches
+    variable unloads
+    variable receipts
+    variable events
+    variable log
+    variable executor
+}
+
+##########
+# ::policyTest::open
+#
+# Description: Create synthetic owners with known resource estimates.
+# Syntax: open ?limits? ?policy? ?options?
+# Arguments: limits, policy, options - Override dicts for the fixture.
+# Returns: Executor command.
+# Errors: Supervisor configuration errors propagate.
+# Side effects: Resets the injected clock and every synthetic mailbox.
+proc ::policyTest::open {{limits {}} {policy {}} {options {}}} {
+    variable stamp 100
+    variable snapshots {}
+    variable alive {}
+    variable batches {}
+    variable unloads {}
+    variable receipts {}
+    variable events {}
+    variable log {}
+    variable executor
+    set profiles {}
+    set ownerKinds {}
+    set generation 0
+    foreach {owner digest mode mapping} {
+        z same 1 fileA
+        a same 1 fileA
+        b other 1 {}
+        c same 0 {}
+        d same 0 {}
+    } {
+        set identity [list cpu $digest 100 [dict create load_mode $mode]]
+        dict set profiles $owner [dict create identity $identity mapping $mapping privateBytes 20 \
+            contextBytes 10 kvBytes 5 scratchBytes 5 acquireBytes 30 threads 1]
+        dict set ownerKinds $owner $owner
+        dict set snapshots $owner [dict create identity $identity owner $owner generation [incr generation] \
+            state unloaded lease {} lastLease {} object {} modelCreates 0 modelFrees 0 \
+            contextCreates 0 contextFrees 0]
+        dict set alive $owner 1
+    }
+    set limits [dict merge {memoryBytes 1000 threads 5 residents 5 acquisitions 5} $limits]
+    if {[dict exists $policy ttlOverrides]} {
+        dict for {owner ttl} [dict get $policy ttlOverrides] {
+            dict set profiles $owner ttl $ttl
+        }
+        dict unset policy ttlOverrides
+    }
+    set config [dict merge [dict create limits $limits profiles $profiles ttl forever \
+        waitMilliseconds 30 unloadMilliseconds 20] $policy]
+    set executor [::tclllama::execution::create [list ::policyTest::transport] $ownerKinds \
+        [dict merge [dict create clock {set ::policyTest::stamp} monitorOwners 1 \
+            ownerControls 1 resourcePolicy $config] $options]]
+    return $executor
+}
+
+##########
+# ::policyTest::transport
+#
+# Description: Implement the adapter's copied channels for deterministic tests.
+# Syntax: transport operation ?arg ...?
+# Arguments: operation, args - Supervisor adapter call.
+# Returns: Synthetic state or one deliverable mailbox message.
+# Errors: Unexpected calls are fixture errors.
+# Side effects: Records acquisition and unload requests for explicit tests to complete.
+proc ::policyTest::transport {operation args} {
+    variable snapshots
+    variable alive
+    variable batches
+    variable unloads
+    variable receipts
+    variable log
+    set owner [lindex $args 0]
+    switch -- $operation {
+        assign {
+            lassign $args owner epoch request
+            set token [dict create owner $owner generation [dict get $snapshots $owner generation] \
+                epoch $epoch id [dict get $request id]]
+            dict set snapshots $owner state acquiring
+            dict set snapshots $owner lease $token
+        }
+        poll {
+            set response [dict create frames {} release {} gone [expr {![dict get $alive $owner]}]]
+            if {[dict exists $batches $owner]} {
+                set response [dict merge $response [dict get $batches $owner]]
+                dict unset batches $owner
+            }
+            return $response
+        }
+        cancel - confirm {}
+        alive {return [dict get $alive $owner]}
+        stop {return 1}
+        ownerControl {
+            lassign $args owner action token
+            switch -- $action {
+                status {return [dict get $snapshots $owner]}
+                unload {
+                    lappend log [list unload $owner]
+                    dict set unloads $owner $token
+                }
+                reconcile {
+                    if {[dict exists $receipts $owner]} {
+                        set response [dict get $receipts $owner]
+                        dict unset receipts $owner
+                        return $response
+                    }
+                    return 0
+                }
+            }
+        }
+        default {error "unexpected synthetic operation $operation"}
+    }
+}
+
+##########
+# ::policyTest::activate
+#
+# Description: Publish availability of an acquired or reused model.
+# Syntax: activate owner
+# Arguments: owner - Assigned synthetic owner.
+# Returns: Unspecified.
+# Errors: Fixture dict errors propagate.
+# Side effects: Publishes the active lease without completing work.
+proc ::policyTest::activate {owner} {
+    variable snapshots
+    set snapshot [dict get $snapshots $owner]
+    if {[dict get $snapshot object] eq {}} {
+        dict incr snapshot modelCreates
+        dict set snapshot object [dict get $snapshot modelCreates]
+    }
+    dict set snapshot state active
+    dict set snapshots $owner $snapshot
+}
+
+##########
+# ::policyTest::complete
+#
+# Description: Publish settled or deliberately uncertain job results.
+# Syntax: complete owner ?outcome?
+# Arguments: owner - Assigned slot. outcome - ok, failed, cancelled or unsafe.
+# Returns: Unspecified.
+# Errors: Fixture dict errors propagate.
+# Side effects: Sets the copied worker metadata and one wire batch.
+proc ::policyTest::complete {owner {outcome ok}} {
+    variable stamp
+    variable snapshots
+    variable batches
+    if {$outcome eq "ok"} {
+        activate $owner
+    }
+    set snapshot [dict get $snapshots $owner]
+    set token [dict get $snapshot lease]
+    set receipt [dict merge [dict filter $token key epoch id] [dict create at $stamp]]
+    set frame [dict merge $receipt {version 1 seq 1 type started}]
+    set frames [list $frame]
+    set seq 2
+    set reason producerError
+    if {$outcome eq "ok"} {
+        lappend frames [dict merge $frame {seq 2 type result data value}]
+        incr seq
+        set reason {}
+    } elseif {$outcome eq "cancelled"} {
+        lappend frames [dict merge $frame {seq 2 type cancelSeen reason test}]
+        incr seq
+        set reason test
+    }
+    if {$outcome eq "unsafe"} {
+        set outcome failed
+        dict set snapshot state uncertain
+    } else {
+        dict set snapshot lastLease $token
+        dict set snapshot lease {}
+        dict set snapshot state [expr {[dict get $snapshot object] eq {} ? "unloaded" : "idle"}]
+    }
+    dict set snapshots $owner $snapshot
+    lappend frames [dict merge $frame [dict create seq $seq type terminal outcome $outcome \
+        reason $reason returnedAt $stamp]]
+    dict set batches $owner [dict create frames $frames release $receipt]
+}
+
+##########
+# ::policyTest::unloaded
+#
+# Description: Publish a valid or intentionally incompatible unload receipt.
+# Syntax: unloaded owner ?kind?
+# Arguments: owner - Pending slot. kind - valid, stale or incompatible.
+# Returns: Copied receipt.
+# Errors: Fixture dict errors propagate.
+# Side effects: Queues a receipt and updates the synthetic model only on valid cleanup.
+proc ::policyTest::unloaded {owner {kind valid}} {
+    variable snapshots
+    variable unloads
+    variable receipts
+    set token [dict get $unloads $owner]
+    set snapshot [dict get $snapshots $owner]
+    if {$kind eq "stale"} {
+        dict set token generation 0
+    } elseif {$kind eq "valid"} {
+        dict incr snapshot modelFrees
+        dict set snapshot object {}
+        dict set snapshot state unloaded
+        dict set snapshots $owner $snapshot
+    }
+    set receipt [dict create token $token snapshot $snapshot]
+    dict set receipts $owner $receipt
+    return $receipt
+}
+
+##########
+# ::policyTest::submit
+#
+# Description: Submit work for a fixture owner and capture protocol events.
+# Syntax: submit id kind
+# Arguments: id - Monotonically increasing integer. kind - Routed owner capability.
+# Returns: State, or rejection code if rejected.
+# Errors: Supervisor errors propagate.
+# Side effects: May reserve resources or a bounded queue slot.
+proc ::policyTest::submit {id kind} {
+    variable executor
+    set admission [$executor submit [dict create id $id kind $kind data {}] \
+        {lappend ::policyTest::events}]
+    if {[dict get $admission state] eq "rejected"} {
+        return [dict get $admission code]
+    }
+    return [dict get $admission state]
+}
+
+##########
+# ::policyTest::pulse
+#
+# Description: Process supervisor turns while preserving the injected time.
+# Syntax: pulse ?milliseconds?
+# Arguments: milliseconds - Real time to allow scheduled Tcl work.
+# Returns: Unspecified.
+# Errors: Background errors use Tcl's event-loop reporting.
+# Side effects: Runs the event loop.
+proc ::policyTest::pulse {{milliseconds 15}} {
+    after $milliseconds [list set ::policyTest::wake 1]
+    vwait ::policyTest::wake
+    unset ::policyTest::wake
+}
+
+##########
+# ::policyTest::load
+#
+# Description: Run and settle one synthetic model job.
+# Syntax: load id owner
+# Arguments: id, owner - Assignment to load.
+# Returns: Admission state.
+# Errors: Unexpected synthetic state is a fixture error.
+# Side effects: Settles the model as idle.
+proc ::policyTest::load {id owner} {
+    set answer [submit $id $owner]
+    pulse
+    complete $owner
+    pulse
+    return $answer
+}
+
+##########
+# ::policyTest::get
+#
+# Description: Read one field of the resource snapshot.
+# Syntax: get key ?key ...?
+# Arguments: key - Nested resource snapshot key.
+# Returns: Copied field.
+# Errors: Dict lookup failures propagate.
+# Side effects: None.
+proc ::policyTest::get {args} {
+    variable executor
+    return [dict get [$executor resources] {*}$args]
+}
+
+test resident-policy-1.1 {Impossible cold work and repeated rejects leave no charges} -body {
+    policyTest::open {memoryBytes 169}
+    set result {}
+    for {set i 1} {$i <= 5} {incr i} {
+        lappend result [policyTest::submit $i a]
+    }
+    list $result [policyTest::get counters budgetRejected] [policyTest::get charges residents]
+} -cleanup {
+    rename $::policyTest::executor {}
+} -result {{budget budget budget budget budget} 5 0}
+
+test resident-policy-1.2 {Two cold jobs reserve acquisition and context before dispatch} -body {
+    policyTest::open {memoryBytes 340 acquisitions 2 threads 2 residents 2}
+    list [policyTest::submit 1 a] [policyTest::submit 2 b] [policyTest::submit 3 z] \
+        [policyTest::get charges memoryBytes] [policyTest::get charges acquisitions] \
+        [policyTest::get charges contextBytes] [policyTest::get charges mappedBytes] \
+        [policyTest::get charges threads]
+} -cleanup {
+    rename $::policyTest::executor {}
+} -result {accepted accepted queued 340 2 20 200 2}
+
+test resident-policy-1.3 {Warm reuse and mapped or read replicas charge their correct categories} -body {
+    policyTest::open
+    policyTest::load 1 a
+    policyTest::load 2 z
+    policyTest::load 3 c
+    policyTest::load 4 d
+    policyTest::load 5 a
+    list [policyTest::get charges mappedBytes] [policyTest::get charges readBytes] \
+        [policyTest::get charges privateBytes] [policyTest::get charges replicas] \
+        [policyTest::get counters loads] [policyTest::get counters reuses]
+} -cleanup {
+    rename $::policyTest::executor {}
+} -result {100 200 80 2 4 1}
+
+test resident-policy-1.4 {Active load proof returns peak but retains context and model charges} -body {
+    policyTest::open
+    policyTest::submit 1 a
+    policyTest::pulse
+    policyTest::activate a
+    policyTest::pulse
+    set before [list [policyTest::get charges acquisitions] [policyTest::get charges memoryBytes]]
+    policyTest::complete a
+    policyTest::pulse
+    list $before [policyTest::get charges memoryBytes] [policyTest::get peaks acquireBytes]
+} -cleanup {
+    rename $::policyTest::executor {}
+} -result {{0 140} 120 30}
+
+test resident-policy-1.5 {Reset cold reservation on acquisition failure and cancellation} -body {
+    set executor [policyTest::open]
+    policyTest::submit 1 a
+    policyTest::pulse
+    policyTest::complete a failed
+    policyTest::pulse
+    set empty [policyTest::get charges residents]
+    policyTest::submit 2 a
+    policyTest::pulse
+    $executor cancel 2 test
+    policyTest::complete a cancelled
+    policyTest::pulse
+    list $empty [policyTest::get charges memoryBytes] \
+        [dict get [$executor status 2] outcome]
+} -cleanup {
+    rename $::policyTest::executor {}
+} -result {0 0 cancelled}
+
+test resident-policy-1.6 {Renew on lease return and expire on the exact boundary} -body {
+    policyTest::open {} {ttl 10}
+    policyTest::load 1 a
+    set ::policyTest::stamp 109
+    policyTest::load 2 a
+    set expires [policyTest::get residents a expiresAt]
+    set ::policyTest::stamp 118
+    policyTest::pulse
+    set before $::policyTest::log
+    set ::policyTest::stamp 119
+    set admission [policyTest::submit 3 a]
+    policyTest::pulse
+    set pending [policyTest::get charges mappedBytes]
+    policyTest::unloaded a
+    policyTest::pulse
+    list $expires $before $admission $::policyTest::log $pending \
+        [policyTest::get counters ttlEvictions] [policyTest::get charges acquisitions]
+} -cleanup {
+    rename $::policyTest::executor {}
+} -result {119 {} queued {{unload a}} 100 1 1}
+
+test resident-policy-1.7 {Zero TTL expires after release, while a lease ignores any elapsed time} -body {
+    policyTest::open {} {ttl 0}
+    policyTest::submit 1 a
+    policyTest::pulse
+    policyTest::activate a
+    set ::policyTest::stamp 180
+    policyTest::pulse
+    set before $::policyTest::log
+    policyTest::complete a
+    policyTest::pulse
+    list $before $::policyTest::log
+} -cleanup {
+    rename $::policyTest::executor {}
+} -result {{} {{unload a}}}
+
+test resident-policy-1.8 {LRU ties use owner name and exclude active leases} -body {
+    policyTest::open {residents 3}
+    policyTest::load 1 z
+    policyTest::load 2 a
+    policyTest::submit 3 b
+    policyTest::pulse
+    policyTest::activate b
+    set answer [policyTest::submit 4 c]
+    policyTest::pulse
+    set current [policyTest::get charges residents]
+    policyTest::unloaded a
+    policyTest::pulse
+    list $answer $::policyTest::log $current [policyTest::get counters pressureEvictions] \
+        [policyTest::get native b state] [policyTest::get charges readBytes]
+} -cleanup {
+    rename $::policyTest::executor {}
+} -result {queued {{unload a}} 3 1 active 100}
+
+test resident-policy-1.9 {Stale receipts hold budget, valid proof admits work, duplicates do not} -body {
+    set executor [policyTest::open {residents 1}]
+    policyTest::load 1 a
+    policyTest::submit 2 b
+    policyTest::pulse
+    policyTest::unloaded a stale
+    policyTest::pulse
+    set waiting [dict get [$executor info] queueCount]
+    set duplicate [policyTest::unloaded a]
+    policyTest::pulse
+    dict set ::policyTest::receipts a $duplicate
+    policyTest::complete b
+    policyTest::pulse
+    policyTest::submit 3 a
+    policyTest::pulse
+    policyTest::unloaded b
+    policyTest::pulse
+    policyTest::complete a
+    policyTest::pulse
+    $executor ownerControl a unload
+    policyTest::pulse
+    list $waiting [policyTest::get charges residents] \
+        [policyTest::get residents a state] [policyTest::get counters loads]
+} -cleanup {
+    rename $::policyTest::executor {}
+} -result {1 1 unloading 3}
+
+test resident-policy-1.10 {Incompatible current proof escalates with retained weights} -body {
+    set executor [policyTest::open]
+    policyTest::load 1 a
+    $executor ownerControl a unload
+    policyTest::unloaded a incompatible
+    policyTest::pulse
+    list [dict get [$executor info] state] [policyTest::get uncertain] \
+        [policyTest::get charges mappedBytes]
+} -cleanup {
+    rename $::policyTest::executor {}
+} -result {escalated 1 100}
+
+test resident-policy-1.11 {Uncertain work and lost idle owner retain affected charges} -body {
+    set executor [policyTest::open]
+    policyTest::load 1 a
+    dict set ::policyTest::alive a 0
+    policyTest::pulse
+    set loss [dict get [$executor info] escalation reason]
+    set retained [policyTest::get charges mappedBytes]
+    rename $executor {}
+    set executor [policyTest::open]
+    policyTest::submit 1 b
+    policyTest::pulse
+    policyTest::complete b unsafe
+    policyTest::pulse
+    list $loss $retained [dict get [$executor info] escalation reason] \
+        [policyTest::get charges contextBytes] [policyTest::get charges acquireBytes]
+} -cleanup {
+    rename $::policyTest::executor {}
+} -result {ownerLost 100 releaseFailure 10 30}
+
+test resident-policy-1.12 {Observed pressure waits or rejects and queue cancellation has no charge} -body {
+    set executor [policyTest::open {observedPrivateBytes 100} {} {queueCount 1}]
+    set first [policyTest::submit 1 a]
+    set second [policyTest::submit 2 b]
+    $executor cancel 1 test
+    policyTest::pulse
+    $executor observeResources {rssBytes 500 pssBytes 300 privateBytes 100}
+    list $first $second [policyTest::get counters pressureRejected] \
+        [policyTest::submit 3 b] [policyTest::get charges residents]
+} -cleanup {
+    rename $::policyTest::executor {}
+} -result {queued pressure 1 accepted 1}
+
+test resident-policy-1.13 {A blocked FIFO head expires without evicting active owners} -body {
+    set executor [policyTest::open {residents 1}]
+    policyTest::submit 1 a
+    policyTest::pulse
+    policyTest::activate a
+    policyTest::submit 2 b
+    set ::policyTest::stamp 130
+    policyTest::pulse
+    list [dict get [$executor status 2] reason] $::policyTest::log \
+        [policyTest::get charges residents]
+} -cleanup {
+    rename $::policyTest::executor {}
+} -result {queueDeadline {} 1}
+
+test resident-policy-1.14 {Close reconciles idle residents on adapter stop proof} -body {
+    set executor [policyTest::open]
+    policyTest::load 1 a
+    policyTest::load 2 b
+    $executor close drain 0
+    policyTest::pulse
+    list [dict get [$executor info] state] [policyTest::get charges residents] \
+        [policyTest::get peaks residents]
+} -cleanup {
+    rename $::policyTest::executor {}
+} -result {closed 0 2}
+
+test resident-policy-1.15 {Acquiring and reserved assignments are protected from pressure} -body {
+    policyTest::open {residents 1}
+    policyTest::submit 1 a
+    set answer [policyTest::submit 2 b]
+    policyTest::pulse
+    list $answer $::policyTest::log [policyTest::get charges acquisitions] \
+        [policyTest::get charges residents]
+} -cleanup {
+    rename $::policyTest::executor {}
+} -result {queued {} 1 1}
+
+test resident-policy-1.16 {Unacknowledged unload escalates at the declared watchdog boundary} -body {
+    set executor [policyTest::open {residents 1}]
+    policyTest::load 1 a
+    policyTest::submit 2 b
+    policyTest::pulse
+    set ::policyTest::stamp 119
+    policyTest::pulse
+    set previous [dict get [$executor info] state]
+    set ::policyTest::stamp 120
+    policyTest::pulse
+    list $previous [dict get [$executor info] escalation reason] \
+        [policyTest::get charges memoryBytes] [dict get [$executor info] queueCount]
+} -cleanup {
+    rename $::policyTest::executor {}
+} -result {open ownerControlDeadline 120 0}
+
+test resident-policy-1.17 {Status reads preserve TTL and an owner can override forever} -body {
+    policyTest::open {} {ttlOverrides {a 10}}
+    policyTest::load 1 a
+    policyTest::load 2 b
+    set ::policyTest::stamp 110
+    set before [policyTest::get residents a expiresAt]
+    set unchanged $::policyTest::log
+    policyTest::pulse
+    list $before $unchanged $::policyTest::log [policyTest::get residents b expiresAt]
+} -cleanup {
+    rename $::policyTest::executor {}
+} -result {110 {} {{unload a}} {}}
+
+test resident-policy-1.18 {A stale lease observation alone cannot renew the live deadline} -body {
+    policyTest::open {} {ttl 10}
+    policyTest::load 1 a
+    set previous [dict get $::policyTest::snapshots a lastLease]
+    set ::policyTest::stamp 107
+    policyTest::submit 2 a
+    policyTest::pulse
+    policyTest::complete a failed
+    dict set ::policyTest::snapshots a lastLease [dict replace $previous generation 0]
+    policyTest::pulse
+    policyTest::get residents a expiresAt
+} -cleanup {
+    rename $::policyTest::executor {}
+} -result 110
+
+set failed $::tcltest::numTests(Failed)
+::tcltest::cleanupTests
+exit [expr {$failed != 0}]

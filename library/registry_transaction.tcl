@@ -5,7 +5,8 @@
 # License: MIT (repository LICENSE).
 # Description: Hold a filesystem lock and journal a single manifest mutation.
 # Dependencies: Tcl 8.6, util-linux flock and registry_sha256.tcl.
-# Files: .tclllama-catalog/lock, journal and journal.tmp under the store root.
+# Files: .tclllama-catalog/lock, journal, journal.tmp and deferred collection markers.
+#    Both layouts also lock the content-addressed blob inode.
 #    A publish stage or delete tombstone lives beside the manifest.
 # Lifecycle: Close the lock channel on every exit. Leave a published intent
 #    for catalog recovery when a mutation fails after journaling.
@@ -82,6 +83,32 @@ proc ::tclllamaStoreTxn::absoluteRoot {root} {
 }
 
 ##########
+# ::tclllamaStoreTxn::tryFlock
+#
+# Description: Apply a nonblocking flock to a Tcl channel's open file description.
+# Syntax: ::tclllamaStoreTxn::tryFlock channel mode
+# Arguments: channel - Open regular file channel. mode - -s (shared) or -x (exclusive).
+# Returns: 1 on success or 0 on lock conflict.
+# Errors: TCLLLAMA CATALOG LOCK on tool absence or failure.
+# Side effects: Passes the descriptor to a short-lived flock command via stdin.
+# Dependencies: Linux and util-linux flock on PATH.
+proc ::tclllamaStoreTxn::tryFlock {channel mode} {
+    set flock [auto_execok flock]
+    if {$flock eq {}} {
+        throw {TCLLLAMA CATALOG LOCK} "store coordination requires util-linux flock"
+    }
+    if {[catch {exec {*}$flock $mode -n -E 75 0 <@ $channel} message options]} {
+        set code [dict get $options -errorcode]
+        if {[lindex $code 0] eq {CHILDSTATUS} && [lindex $code 2] eq {75}} {
+            return 0
+        }
+        throw {TCLLLAMA CATALOG LOCK} "could not acquire file lock: $message"
+    }
+    return 1
+}
+
+
+##########
 # ::tclllamaStoreTxn::acquire
 #
 # Description: Acquire the shared nonblocking writer lock.
@@ -98,10 +125,6 @@ proc ::tclllamaStoreTxn::absoluteRoot {root} {
 #    P3. Check pending recovery state while locked.
 proc ::tclllamaStoreTxn::acquire {root create allowPending} {
     # --- P1. Prepare and validate stable lock paths
-    set flock [auto_execok flock]
-    if {$flock eq {}} {
-        throw {TCLLLAMA CATALOG LOCK} "store writers require util-linux flock"
-    }
     if {[pathStat $root directory] eq {}} {
         if {!$create} {
             throw {TCLLLAMA CATALOG NOT_FOUND} "no such store: $root"
@@ -118,12 +141,8 @@ proc ::tclllamaStoreTxn::acquire {root create allowPending} {
     # --- P2. Lock the Tcl channel's open file description through an inherited fd
     set channel [open $lock {RDWR CREAT} 0600]
     try {
-        if {[catch {exec {*}$flock -n -E 75 0 <@ $channel} message options]} {
-            set code [dict get $options -errorcode]
-            if {[lindex $code 0] eq {CHILDSTATUS} && [lindex $code 2] eq {75}} {
-                throw {TCLLLAMA CATALOG BUSY} "store already has a writer: $root"
-            }
-            throw {TCLLLAMA CATALOG LOCK} "could not lock store: $message"
+        if {![tryFlock $channel -x]} {
+            throw {TCLLLAMA CATALOG BUSY} "store already has a writer: $root"
         }
 
         # --- P3. Refuse new work while an intent or incomplete journal remains
@@ -223,19 +242,21 @@ proc ::tclllamaStoreTxn::relativeTarget {root target} {
 # ::tclllamaStoreTxn::publish
 #
 # Description: Publish an exact manifest snapshot under the lock.
-# Syntax: ::tclllamaStoreTxn::publish root target bytes provider replace
+# Syntax: ::tclllamaStoreTxn::publish root target bytes provider replace components
 # Arguments: root - Locked absolute root. target - Validated absolute manifest path.
 #    bytes - Verified manifest bytes. provider - SHA-256 flag. replace - Boolean.
+#    components - The verified manifest descriptor sequence.
 # Returns: Dictionary with path and SHA-256 digest of the published bytes.
 # Errors: TCLLLAMA CATALOG COLLISION or RECOVERY, provider or I/O errors.
-# Side effects: Stages and atomically renames the manifest. Keeps intent on interruption.
+# Side effects: Stages and atomically renames the manifest. Revokes deferred collection
+#    for its components before rename. Keeps the intent on interruption.
 # Dependencies: Shared SHA-256 and same-directory rename.
 # Preconditions: Caller owns the store lock and has verified all referenced bytes.
 # Processing flow:
 #    P1. Check the destination and prepare the publication intent.
 #    P2. Close the staged bytes and atomically publish the name.
 #    P3. Retire the committed intent.
-proc ::tclllamaStoreTxn::publish {root target bytes provider replace} {
+proc ::tclllamaStoreTxn::publish {root target bytes provider replace components} {
     # --- P1. Check the destination and prepare the publication intent
     set parts [relativeTarget $root $target]
     set before {}
@@ -258,6 +279,10 @@ proc ::tclllamaStoreTxn::publish {root target bytes provider replace} {
     file mkdir $parent
     writeStage $stage $bytes publish_write
     checkpoint before_publish
+    foreach component $components {
+        set marker [deferredPath $root [dict get $component digest]]
+        revokeDeferred $marker
+    }
     if {$replace} {
         file rename -force -- $stage $target
     } else {
@@ -268,6 +293,39 @@ proc ::tclllamaStoreTxn::publish {root target bytes provider replace} {
     # --- P3. Retire the committed intent
     file delete -- $journal
     return [dict create path $target digest $digest]
+}
+
+
+##########
+# ::tclllamaStoreTxn::deferredPath
+#
+# Description: Derive the reserved retry marker path for a verified component.
+# Syntax: ::tclllamaStoreTxn::deferredPath root digest
+# Arguments: root - Store root. digest - Canonical SHA-256 blob digest.
+# Returns: Absolute path in the reserved deferred directory.
+# Errors: Invalid digest errors propagate.
+# Side effects: None.
+proc ::tclllamaStoreTxn::deferredPath {root digest} {
+    set filename [::tclllamaRegistryHash::blobFilename $digest]
+    return [file join $root .tclllama-catalog deferred $filename]
+}
+
+
+##########
+# ::tclllamaStoreTxn::revokeDeferred
+#
+# Description: Revoke collection authorization for one publication candidate.
+# Syntax: ::tclllamaStoreTxn::revokeDeferred marker
+# Arguments: marker - Path returned by deferredPath.
+# Returns: Empty string.
+# Errors: Path or filesystem errors propagate.
+# Side effects: Removes a reserved regular zero-byte marker if present.
+# Preconditions: The caller holds the store writer lock.
+proc ::tclllamaStoreTxn::revokeDeferred {marker} {
+    set stat [pathStat $marker file]
+    if {$stat ne {} && [dict get $stat size] == 0} {
+        file delete -- $marker
+    }
 }
 
 
@@ -366,7 +424,8 @@ proc ::tclllamaStoreTxn::discardBlobStage {stage} {
 # Arguments: stage and target - Absolute paths in the same blob directory.
 # Returns: Empty string on success.
 # Errors: TCLLLAMA CATALOG PATH, COLLISION or a filesystem error.
-# Side effects: Renames the stage into its digest-addressed location.
+# Side effects: Revokes a retry marker for an earlier incarnation, then renames the
+#    stage into its digest-addressed location.
 # Preconditions: Caller holds the writer lock and has verified the stage's size and digest.
 proc ::tclllamaStoreTxn::commitBlobStage {stage target} {
     if {[file dirname $stage] ne [file dirname $target] || [pathStat $stage file] eq {}} {
@@ -375,5 +434,8 @@ proc ::tclllamaStoreTxn::commitBlobStage {stage target} {
     if {[pathStat $target file] ne {}} {
         throw {TCLLLAMA CATALOG COLLISION} "blob destination appeared before commit"
     }
+    set root [file dirname [file dirname $target]]
+    set marker [file join $root .tclllama-catalog deferred [file tail $target]]
+    revokeDeferred $marker
     file rename -- $stage $target
 }

@@ -3,9 +3,11 @@
 # Project: Tcl-Llama
 # Module: Installed and development Tcl package index
 # Description: Register deferred native and Tcl loaders for the current package directory.
-# Public API: tclllama, tclllama::catalog and sha256 (2.0).
+# Public API: tclllama, tclllama::catalog, tclllama::execution,
+#     tclllama::execution::thread, tclllama::execution::native,
+#     tclllama::resident and sha256 (2.0).
 # Dependencies: Tcl 8.6 and the indexed scripts and libraries beside this file.
-# Files: The registered scripts load the binding, native SHA-256 module and catalog.
+# Files: The registered scripts load the binding, native SHA-256 module and Tcl libraries.
 # Lifecycle: Tcl reads the index during package discovery and loads on demand.
 # Restrictions: This template is expanded by configure or Makefile.local.
 # ========================================================================
@@ -18,3 +20,25 @@ package ifneeded tclllama::catalog @PACKAGE_VERSION@ \
         source $script
         package provide tclllama::catalog $version
     }} [file join $dir model_catalog.tcl] @PACKAGE_VERSION@]
+package ifneeded tclllama::execution @PACKAGE_VERSION@ \
+    [list apply {{script version} {
+        source $script
+        source [file join [file dirname $script] resident_policy.tcl]
+        package provide tclllama::execution $version
+    }} [file join $dir execution.tcl] @PACKAGE_VERSION@]
+package ifneeded tclllama::execution::thread @PACKAGE_VERSION@ \
+    [list apply {{script version} {
+        package require -exact tclllama::execution $version
+        source $script
+        package provide tclllama::execution::thread $version
+    }} [file join $dir execution_thread.tcl] @PACKAGE_VERSION@]
+package ifneeded tclllama::execution::native @PACKAGE_VERSION@ \
+    [list apply {{script version} {
+        source $script
+        package provide tclllama::execution::native $version
+    }} [file join $dir execution_native.tcl] @PACKAGE_VERSION@]
+package ifneeded tclllama::resident @PACKAGE_VERSION@ \
+    [list apply {{script version} {
+        source $script
+        package provide tclllama::resident $version
+    }} [file join $dir model_resident.tcl] @PACKAGE_VERSION@]

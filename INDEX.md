@@ -7,6 +7,8 @@
 - [API.md](API.md) — current Tcl commands, options, behavior and limits.
 - [MODEL_CATALOG.md](MODEL_CATALOG.md) — Standalone Tcl administration, flat store layouts, verification and recovery, GGUF creation, authenticated transfers and tested registry limits.
 
+- [EXECUTION.md](EXECUTION.md) — asynchronous executor, Thread adapter, native producer, resident leases and direct Tcl examples.
+
 ## Technical records
 
 - [DECISIONS.md](DECISIONS.md) — current contracts and open decisions.

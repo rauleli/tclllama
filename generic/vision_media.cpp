@@ -1202,9 +1202,18 @@ int tclllama_vision_prefill(Tcl_Interp *interp, VisionExecution &execution,
             return code;
         }
         if (entry.slot >= 0) {
+            if (!tclllama_execution_checkpoint(interp, "visionEncodeEnter")) {
+                progress.reason = "cancelled";
+                return TCL_OK;
+            }
             const auto start = ggml_time_us();
             const int encoded = mtmd_encode_chunk(projector, entry.chunk);
+            const bool keep_encoding = tclllama_execution_checkpoint(interp, "visionEncodeReturn");
             progress.encode_us += ggml_time_us() - start;
+            if (!keep_encoding) {
+                progress.reason = "cancelled";
+                return TCL_OK;
+            }
             if (encoded != 0 || tclllama_vision_fault(interp, "vision_after_encode")) {
                 return prepare_error(interp, "ENCODE", "visual projection failed", execution.stage);
             }

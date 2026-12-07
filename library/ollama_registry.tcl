@@ -1506,7 +1506,8 @@ proc ::ollama_registry::publish_manifest {model tag manifest_json} {
     try {
         lassign [verifiedManifestText $root $manifest_json] bytes decoded
         ::tclllama::catalog::verifyManifestBlobs $decoded $use_fast_sha256 0
-        return [publishManifestLocked $root $storePath $model $tag $bytes]
+        return [publishManifestLocked $root $storePath $model $tag $bytes \
+            [dict get $decoded descriptors]]
     } finally {
         close $lock
     }
@@ -1516,14 +1517,14 @@ proc ::ollama_registry::publish_manifest {model tag manifest_json} {
 # ::ollama_registry::publishManifestLocked
 #
 # Description: Publish legacy text with its original trailing newline and path spelling.
-# Syntax: ::ollama_registry::publishManifestLocked root storePath model tag bytes
+# Syntax: ::ollama_registry::publishManifestLocked root storePath model tag bytes components
 # Arguments: root - Locked root. storePath - Original configured path. model and tag - Reference fields.
-#    bytes - Verified UTF-8 manifest bytes.
+#    bytes - Verified UTF-8 manifest bytes. components - Verified descriptors.
 # Returns: Final legacy manifest path.
 # Errors: Reference, journal or publication errors.
 # Side effects: Publishes bytes using the shared transaction protocol.
 # Preconditions: Caller owns the lock and has verified all the referenced blobs.
-proc ::ollama_registry::publishManifestLocked {root storePath model tag bytes} {
+proc ::ollama_registry::publishManifestLocked {root storePath model tag bytes components} {
     variable use_fast_sha256
     set repository [repository_path $model]
     lassign [parse_reference "$model:$tag"] checkedModel checkedTag
@@ -1536,7 +1537,7 @@ proc ::ollama_registry::publishManifestLocked {root storePath model tag bytes} {
         }
     }
     set target [file join $root manifests $repository $tag]
-    ::tclllamaStoreTxn::publish $root $target $bytes $use_fast_sha256 1
+    ::tclllamaStoreTxn::publish $root $target $bytes $use_fast_sha256 1 $components
     return [file join $storePath manifests $repository $tag]
 }
 
@@ -1705,7 +1706,7 @@ proc ::ollama_registry::downloadBlobLocked {root model digest expected_size {pro
             error "Downloaded stream checksum mismatch: expected [string range $digest 7 end], got $calculated_hash"
         }
 
-        file rename -force $temporary_path $blob_path
+        ::tclllamaStoreTxn::commitBlobStage $temporary_path $blob_path
         set temporary_path ""
         set blob_path
     } error options]
@@ -1846,7 +1847,8 @@ proc ::ollama_registry::downloadModelLocked {root storePath model_name} {
     }
 
     # --- P5. Atomically publish the manifest, report completion and return the resolved reference
-    set manifest_path [publishManifestLocked $root $storePath $model $tag $bytes]
+    set manifest_path [publishManifestLocked $root $storePath $model $tag $bytes \
+        [dict get $decoded descriptors]]
 
     if {$verbose} {
         puts "✅ Manifest guardado: $manifest_path"

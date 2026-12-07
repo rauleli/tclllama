@@ -433,7 +433,7 @@ proc ::tclllama::catalog::publishRecipe {store target source layers options stag
     if {[string length $bytes] > $MANIFEST_LIMIT} {
         throw {TCLLLAMA CATALOG LIMIT} "created manifest exceeds the byte limit"
     }
-    strictManifest $store $bytes
+    set manifest [strictManifest $store $bytes]
 
     # --- P3. Enforce collisions before installing new blobs and commit last
     set replace [dict get $options -replace]
@@ -461,7 +461,8 @@ proc ::tclllama::catalog::publishRecipe {store target source layers options stag
         set digest "sha256:[::tclllamaRegistryHash::hashBytes $bytes $provider]"
         return [dict create status unchanged path $target digest $digest weightsReused $weightsReused]
     }
-    set publication [::tclllamaStoreTxn::publish $root $target $bytes $provider $replace]
+    set publication [::tclllamaStoreTxn::publish $root $target $bytes $provider $replace \
+        [dict get $manifest descriptors]]
     return [dict merge [dict create status published weightsReused $weightsReused] $publication]
 }
 

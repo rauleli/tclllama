@@ -409,7 +409,8 @@ proc ::tclllama::catalog::pullLocked {clientName id store location options} {
     }
     pullEvent $id publish [dict create path $target]
     dict set PULLS $id publication pending
-    ::tclllamaStoreTxn::publish $root $target $bytes $provider [dict get $options -replace]
+    ::tclllamaStoreTxn::publish $root $target $bytes $provider [dict get $options -replace] \
+        [dict get $manifest descriptors]
     dict set PULLS $id publication published
     return published
 }

@@ -276,9 +276,32 @@ puts [llama::version]
 TCL
 ```
 
+## Asynchronous execution smoke test
+
+The installed package directory provides `tclllama::execution` (Tcl only)
+and `tclllama::execution::thread` (Thread 2.8). It also provides
+`tclllama::execution::native`, which runs directly with the binding or as a
+producer for a Thread owner. From the source checkout use
+an installed or relocated package directory to run the example and tests:
+
+```sh
+TCLLIBPATH="/path/to/tclllama0.1.0" tclsh examples/execution_demo.tcl
+tclsh tests/execution.test /path/to/tclllama0.1.0
+tclsh tests/execution_native.tcl /path/to/tclllama0.1.0 /path/to/SmolVLM-256M-Instruct-Q8_0.gguf
+tclsh tests/model_resident.test /path/to/tclllama0.1.0 /path/to/text.gguf /path/to/minilm.gguf
+```
+
+The native integration probe uses the static-common profile and the small
+SmolVLM fixture. To exercise the image encode checkpoint, use static-MTMD
+and supply the matching projector filename as the third argument.
+The resident test uses CPU text and 384-component embedding fixtures,
+a temporary catalog and Linux procfs. It works with the base profile.
+
+See [EXECUTION.md](EXECUTION.md) for the runtime contract and configuration.
+
 ## Tests
 
-The Tcl regression suites use an existing GGUF path. No model is downloaded by
+The inference regression suites use an existing GGUF path. No model is downloaded by
 the tests. `TCLLLAMA_TEST_CHAT=1` enables chat-specific checks for models with a
 supported chat template.
 
@@ -290,7 +313,7 @@ for model in llama qwen; do
     esac
     for suite in tests/*.test; do
         case "$suite" in
-            tests/failure_injection.test|tests/native_boundary.test|tests/input_validation.test)
+            tests/failure_injection.test|tests/native_boundary.test|tests/input_validation.test|tests/execution.test|tests/model_resident.test)
                 continue ;;
         esac
         TCLLLAMA_TEST_MODEL="$model_path" TCLLLAMA_TEST_CHAT=1 \

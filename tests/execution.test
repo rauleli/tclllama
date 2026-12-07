@@ -1,0 +1,680 @@
+#!/usr/bin/env tclsh
+# ========================================================================
+# execution.test
+# Project: Tcl-Llama
+# Module: Common execution and Thread transport regression suite
+# License: See LICENSE.
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Exercise the common wire protocol and the installed Thread transport
+#    using synthetic producers. Print concurrency and memory observations.
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest suite, with a nonzero exit on failure.
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest 2, Thread 2.8 and a built or installed Tcl-Llama
+#    package directory. Resource checks use Linux procfs.
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Sources execution_fixture.tcl in job interpreters and owns one temporary
+#    file for the descriptor-release case.
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh tests/execution.test ?package-directory?
+#    Without a directory, select the package through TCLLIBPATH.
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    Probe the supervisor with scripted transport receipts, then start and
+#    close real Thread executors. Print timings and exit with the test status.
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Run in a fresh Tcl interpreter without preloaded Thread or native binding.
+# ========================================================================
+
+if {$argc > 1} {
+    error "usage: tclsh execution.test ?package-directory?"
+}
+if {$argc == 1} {
+    lappend auto_path [file normalize [lindex $argv 0]]
+}
+set argc 0
+set argv {}
+package require tcltest 2
+namespace import ::tcltest::test
+
+##########
+##########
+## Namespace: ::executionTest
+## Description: Synthetic fixtures, event recorder and bounded test wait helpers.
+## Public API: None.
+## Internal groups: Common adapter, Thread callbacks and observation helpers.
+## State: Current executor, events and mock mailbox state.
+## Dependencies: Tcltest and the tested packages.
+## Lifecycle: Each case owns its executor and closes it during cleanup.
+## Restrictions: Run one case at a time in the dedicated interpreter.
+##########
+namespace eval ::executionTest {
+    variable fixture [file join [file dirname [file normalize [info script]]] execution_fixture.tcl]
+    variable records {}
+    variable chunks {}
+    variable nested 0
+    variable hook {}
+    variable serial 0
+    variable batch {frames {} release {}}
+    variable sent {}
+    variable signals {}
+    variable grants {}
+}
+
+##########
+# ::executionTest::await
+#
+# Description: Run the supervisor event loop until a test expression is true.
+# Syntax: await condition
+# Arguments: condition - Tcl expression in the caller scope.
+# Returns: Empty string when satisfied.
+# Errors: Timeout or expression error.
+# Side effects: Periodically runs other Tcl events for up to six seconds.
+##########
+proc ::executionTest::await {condition} {
+    variable serial
+    set deadline [expr {[::tclllama::execution::now] + 6000}]
+    set pulse ::executionTest::pulse[incr serial]
+    try {
+        while {![uplevel 1 [list expr $condition]]} {
+            if {[::tclllama::execution::now] >= $deadline} {
+                error "timed out waiting for $condition"
+            }
+            after 1 [list set $pulse 1]
+            vwait $pulse
+        }
+    } finally {
+        unset -nocomplain $pulse
+    }
+}
+
+##########
+# ::executionTest::consume
+#
+# Description: Record events and invoke the selected test hook.
+# Syntax: consume event
+# Arguments: event - Protocol frame supplied by the supervisor.
+# Returns: Empty string on normal delivery.
+# Errors: Recursive delivery or a hook failure.
+# Side effects: Stores envelope fields and optionally records payloads.
+# Execution cycle: Invoked via the supervisor's deferred callback.
+##########
+proc ::executionTest::consume {event} {
+    variable nested
+    variable hook
+    variable records
+    if {$nested} {
+        error "recursive consumer invocation"
+    }
+    set nested 1
+    try {
+        dict lappend records [dict get $event id] [dict remove $event data]
+        if {$hook ne {}} {
+            {*}$hook $event
+        }
+    } finally {
+        set nested 0
+    }
+}
+
+##########
+# ::executionTest::types
+#
+# Description: List the event types observed so far for a job.
+# Syntax: types id
+# Arguments: id - Job ID.
+# Returns: A possibly empty list of event type names.
+# Errors: None expected.
+# Side effects: None.
+##########
+proc ::executionTest::types {id} {
+    variable records
+    if {![dict exists $records $id]} {
+        return {}
+    }
+    lmap frame [dict get $records $id] {dict get $frame type}
+}
+
+##########
+# ::executionTest::open
+#
+# Description: Start a Thread executor with the specified synthetic owners.
+# Syntax: open map ?limits?
+# Arguments: map - Dict of owner names to kind lists. limits - Option dict.
+# Returns: An executor command.
+# Errors: Thread and factory errors propagate.
+# Side effects: Clears previous observation state and starts owners.
+##########
+proc ::executionTest::open {map {limits {}}} {
+    variable fixture
+    variable records {}
+    variable chunks {}
+    variable hook {}
+    set owners {}
+    dict for {name kinds} $map {
+        dict set owners $name [dict create file $fixture kinds $kinds]
+    }
+    ::tclllama::execution::thread::create $owners $limits
+}
+
+##########
+# ::executionTest::finish
+#
+# Description: Request close, process remaining events and destroy the executor.
+# Syntax: finish executor ?mode?
+# Arguments: executor - Live command. mode - cancel by default, or drain.
+# Returns: Final info snapshot.
+# Errors: Test timeout or an executor close or destroy error.
+# Side effects: Stops the owners and deletes the executor command.
+##########
+proc ::executionTest::finish {executor {mode cancel}} {
+    $executor close $mode 0
+    await {[dict get [$executor info] state] eq "closed"}
+    set snapshot [$executor info]
+    $executor destroy
+    return $snapshot
+}
+
+##########
+# ::executionTest::submit
+#
+# Description: Submit one fixture job and register the event recorder.
+# Syntax: submit executor id kind ?data? ?fields?
+# Arguments: executor, id, kind - Job identity. data - Binary payload.
+#    fields - Optional request fields. Both optional values default to empty.
+# Returns: The admission state.
+# Errors: Executor errors propagate.
+# Side effects: May reserve work.
+##########
+proc ::executionTest::submit {executor id kind {data {}} {fields {}}} {
+    dict get [$executor submit [dict merge [dict create id $id kind $kind data $data] $fields] \
+        ::executionTest::consume] state
+}
+
+##########
+# ::executionTest::mock
+#
+# Description: Inject bounded batches and release receipts into the common core.
+# Syntax: mock operation ?arg ...?
+# Arguments: operation, args - Adapter subcommand and its arguments.
+# Returns: Adapter response for the operation.
+# Errors: Unknown fixture command.
+# Side effects: Records assignment, cancellation and grant. Takes each batch once.
+##########
+proc ::executionTest::mock {operation args} {
+    variable batch
+    variable sent
+    variable signals
+    variable grants
+    switch -- $operation {
+        assign {set sent $args}
+        cancel {lappend signals $args}
+        credit {lappend grants $args}
+        poll {
+            set snapshot $batch
+            set batch {frames {} release {}}
+            return $snapshot
+        }
+        stop {return 1}
+        default {error "unexpected adapter operation"}
+    }
+}
+
+##########
+# ::executionTest::wire
+#
+# Description: Construct a versioned common wire frame for fault injection.
+# Syntax: wire epoch id seq type ?fields?
+# Arguments: epoch, id, seq, type - Frame identity. fields - Optional extra values.
+# Returns: A frame dict with a current monotonic timestamp.
+# Errors: Clock errors propagate.
+# Side effects: Reads the monotonic clock.
+##########
+proc ::executionTest::wire {epoch id seq type {fields {}}} {
+    dict merge [dict create version 1 epoch $epoch id $id seq $seq type $type \
+        at [::tclllama::execution::now]] $fields
+}
+
+##########
+# ::executionTest::creditHook
+#
+# Description: Acknowledge each delta and record binary bytes or simulate slowness.
+# Syntax: creditHook executor slow event
+# Arguments: executor - Active command. slow - Delay in ms. event - Delivered frame.
+# Returns: Empty string.
+# Errors: ACK or binary encoding failure.
+# Side effects: May sleep during delivery or save small fixture payloads.
+# Execution cycle: Runs inside the consumer callback.
+##########
+proc ::executionTest::creditHook {executor slow event} {
+    variable chunks
+    set type [dict get $event type]
+    if {!$slow && $type in {delta result}} {
+        lappend chunks [binary encode hex [dict get $event data]]
+    }
+    if {$type eq "delta"} {
+        if {$slow} {
+            after $slow
+        }
+        $executor credit [dict get $event id] [dict get $event seq] \
+            [string length [dict get $event data]] 1
+    }
+}
+
+##########
+# ::executionTest::reenter
+#
+# Description: Cancel from a callback, close and run a nested event loop.
+# Syntax: reenter executor event
+# Arguments: executor - Active command. event - Delivered frame.
+# Returns: Empty string.
+# Errors: Deliberate consumer failure on started.
+# Side effects: Requests close and exercises nested event processing.
+# Execution cycle: Called inside the supervisor callback.
+##########
+proc ::executionTest::reenter {executor event} {
+    if {[dict get $event type] eq "started"} {
+        $executor close drain 0
+        update
+        error "injected consumer failure"
+    }
+}
+
+##########
+# ::executionTest::cancelAfterResult
+#
+# Description: Request cancellation after result publication and before terminal delivery.
+# Syntax: cancelAfterResult executor event
+# Arguments: executor - Active command. event - Delivered frame.
+# Returns: Unspecified.
+# Errors: Executor control errors propagate.
+# Side effects: Records the cancellation response and tests reentrant admission.
+# Execution cycle: Runs inside the consumer callback on the result event.
+##########
+proc ::executionTest::cancelAfterResult {executor event} {
+    variable race
+    if {[dict get $event type] eq "result"} {
+        set id [dict get $event id]
+        lappend race [$executor cancel $id late]
+        if {$id == 1} {
+            lappend race [submit $executor 2 copy]
+        }
+    }
+}
+
+##########
+# ::executionTest::hasDescriptor
+#
+# Description: Detect an open process descriptor for a synthetic fixture file.
+# Syntax: hasDescriptor path
+# Arguments: path - Absolute temporary path unique to the test.
+# Returns: Boolean.
+# Errors: Transient procfs link failures are skipped.
+# Side effects: Reads Linux procfs.
+##########
+proc ::executionTest::hasDescriptor {path} {
+    foreach link [glob -nocomplain -directory /proc/[pid]/fd *] {
+        if {![catch {file readlink $link} result] && $result eq $path} {
+            return 1
+        }
+    }
+    return 0
+}
+
+##########
+# ::executionTest::memory
+#
+# Description: Read current and high-water process resident memory.
+# Syntax: memory
+# Arguments: None.
+# Returns: Dict of VmRSS and VmHWM in KiB.
+# Errors: Tcl channel errors propagate.
+# Side effects: Reads and closes a procfs channel.
+##########
+proc ::executionTest::memory {} {
+    set channel [::open /proc/[pid]/status r]
+    try {
+        set contents [read $channel]
+    } finally {
+        close $channel
+    }
+    set values {}
+    foreach {line key amount} [regexp -all -inline -line {^(VmRSS|VmHWM):\s+([0-9]+) kB$} $contents] {
+        dict set values $key $amount
+    }
+    return $values
+}
+
+##########
+# ::executionTest::timing
+#
+# Description: Print monotonic job phase intervals when both endpoints exist.
+# Syntax: timing label status
+# Arguments: label - Case name. status - Released job snapshot.
+# Returns: Empty string.
+# Errors: I/O errors propagate.
+# Side effects: Prints evidence to stdout.
+##########
+proc ::executionTest::timing {label status} {
+    set intervals {}
+    foreach {name from to} {
+        toStart acceptedAt startedAt
+        toObserve cancelAt cancelSeenAt
+        toReturn startedAt returnedAt
+        observeToReturn cancelSeenAt returnedAt
+        toRelease returnedAt releasedAt
+    } {
+        set first [dict get $status $from]
+        set last [dict get $status $to]
+        if {$first ne {} && $last ne {}} {
+            dict set intervals $name [expr {$last - $first}]
+        }
+    }
+    puts [list timings_ms $label $intervals]
+}
+
+namespace eval ::executionTest {
+    test execution-common-1.1 {core and unrelated package loaders leave Thread unloaded} -body {
+        set common [package require tclllama::execution 0.1.0]
+        set coreOnly [package provide Thread]
+        package require tclllama 0.1.0
+        package require tclllama::catalog 0.1.0
+        list $common $coreOnly [package provide Thread] [info commands ::thread::id]
+    } -result {0.1.0 {} {} {}}
+
+    test execution-common-1.2 {ignore old and duplicate frames; fail gap; wait for proof} -body {
+        set e [::tclllama::execution::create ::executionTest::mock {io copy}]
+        set reply [$e submit {id 1 kind copy data a} ::executionTest::consume]
+        set epoch [dict get $reply epoch]
+        set start [wire $epoch 1 1 started]
+        set batch [dict create frames [list [wire stale 1 1 nonsense] \
+            [wire $epoch 99 1 nonsense] $start $start \
+            [wire $epoch 1 3 result {data a}]] release [dict create epoch stale id 1 at 0]]
+        await {[types 1] eq {started terminal}}
+        set before [$e info]
+        set batch [dict create frames {} release [dict create epoch $epoch id 1 \
+            at [::tclllama::execution::now]]]
+        await {"released" in [types 1]}
+        list [dict get $before owners io id] [dict get [$e status 1] terminalReason] \
+            [types 1] [dict get [$e info] owners io id] $signals
+    } -cleanup {
+        finish $e
+        set records {}
+    } -result {1 protocol {started terminal released} {} {{io protocol}}}
+
+    test execution-common-1.3 {reject unsupported versions and successful terminal without result} -body {
+        set frames {}
+        foreach first {{progress {data busy version 2}} {terminal {outcome ok reason {} returnedAt 0}}} {
+            set records {}
+            set e [::tclllama::execution::create ::executionTest::mock {io copy}]
+            set epoch [dict get [$e submit {id 1 kind copy data a} ::executionTest::consume] epoch]
+            lassign $first type fields
+            set batch [dict create frames [list [wire $epoch 1 1 started] \
+                [wire $epoch 1 2 $type $fields]] \
+                release [dict create epoch $epoch id 1 at [::tclllama::execution::now]]]
+            await {"released" in [types 1]}
+            lappend frames [list [types 1] [dict get [$e status 1] terminalReason]]
+            finish $e
+        }
+        set frames
+    } -result {{{started terminal released} protocol} {{started terminal released} protocol}}
+
+    package require tclllama::execution::thread 0.1.0
+
+    test execution-thread-2.1 {accept, queue, reject count, FIFO and queued cancellation} -setup {
+        set e [open {io {stream copy}} {queueCount 2}]
+    } -body {
+        set outcome [list [submit $e 1 stream payload] [submit $e 2 copy] \
+            [submit $e 3 copy] [submit $e 4 copy]]
+        lappend outcome [$e cancel 2 withdrawn]
+        await {"released" in [types 2] && "delta" in [types 1]}
+        lappend outcome [types 2] [dict get [$e info] queueCount] [types 3]
+        $e cancel 1 unblock
+        await {"released" in [types 3]}
+        lappend outcome [dict get [$e status 3] outcome] [dict get [$e info] queueCount]
+    } -cleanup {
+        finish $e
+    } -result {accepted queued queued rejected removed {terminal released} 1 {} ok 0}
+
+    test execution-thread-2.2 {byte saturation before count, oversize requests and retired IDs} -setup {
+        set e [open {io copy} {queueCount 9 queueBytes 130 tombstones 1}]
+    } -body {
+        set data [string repeat a 50]
+        set one [submit $e 1 copy]
+        set two [submit $e 2 copy $data]
+        set over [$e submit [dict create id 3 kind copy data $data] ::executionTest::consume]
+        set huge [$e submit [dict create id 3 kind copy data [string repeat x 16385]] ::executionTest::consume]
+        await {"released" in [types 2]}
+        set stale [$e submit {id 1 kind copy data x} ::executionTest::consume]
+        list $one $two [dict get $over code] [dict get $huge code] \
+            [dict get $stale code] [$e status 1] [dict get [$e info] queueBytes]
+    } -cleanup {
+        finish $e
+    } -result {accepted queued queueFull requestBytes staleId {} 0}
+
+    test execution-thread-2.3 {credit depletion, malformed/future/excess ACK, duplicate and late ACK} -setup {
+        set e [open {io stream}]
+    } -body {
+        submit $e 1 stream abc
+        await {[types 1] eq {started delta}}
+        set chunkSeq 2
+        after 30
+        update
+        set before [types 1]
+        catch {$e credit 1 9 1 1} result opts
+        set future [dict get $opts -errorcode]
+        catch {$e credit 1 $chunkSeq 4 1} result opts
+        set excess [dict get $opts -errorcode]
+        catch {$e credit 1 $chunkSeq 3 2} result opts
+        set excessEvents [dict get $opts -errorcode]
+        catch {$e credit 1 $chunkSeq NaN 1} result opts
+        set malformed [dict get $opts -errorcode]
+        set good [$e credit 1 $chunkSeq 3 1]
+        set duplicate [$e credit 1 $chunkSeq 3 1]
+        set backward [$e credit 1 1 3 1]
+        await {"released" in [types 1]}
+        list $before $future $excess $excessEvents $malformed $good $duplicate $backward \
+            [types 1] [$e credit 1 3 3 1]
+    } -cleanup {
+        finish $e
+    } -result [list {started delta} {EXECUTION CREDIT} {EXECUTION CREDIT} {EXECUTION CREDIT} \
+        {EXECUTION CREDIT} granted ignored ignored {started delta delta result terminal released} ignored]
+
+    test execution-thread-2.4 {independent owners, busy-loop and zero-window cancellation} -setup {
+        set e [open {streaming stream cpu delay short copy}]
+    } -body {
+        submit $e 1 stream abc {initialEvents 0}
+        submit $e 2 delay
+        await {"started" in [types 1] && "started" in [types 2]}
+        set stamp [clock microseconds]
+        submit $e 3 copy
+        set admissionUs [expr {[clock microseconds] - $stamp}]
+        await {"released" in [types 3]}
+        set concurrent [list [types 1] [types 2]]
+        set pending [$e cancel 1 noCredit]
+        set running [$e cancel 2 stop]
+        await {"released" in [types 1] && "released" in [types 2]}
+        puts [list admission_us $admissionUs]
+        timing zeroCredit [$e status 1]
+        timing busyCheckpoint [$e status 2]
+        timing independent [$e status 3]
+        list $concurrent $pending $running [types 1] [types 2] \
+            [dict get [$e info] peaks owners]
+    } -cleanup {
+        finish $e
+    } -result [list {started started} requested requested {started cancelSeen terminal released} \
+        {started cancelSeen terminal released} 3]
+
+    test execution-thread-2.5 {physical descriptor cleanup and one release across cancellation race} -setup {
+        set fd [file tempfile path]
+        close $fd
+        set e [open {io hold}]
+    } -body {
+        submit $e 1 hold $path {initialEvents 0}
+        await {"progress" in [types 1]}
+        set owned [hasDescriptor $path]
+        set cancel [$e cancel 1 stop]
+        set again [$e cancel 1 ignored]
+        await {"released" in [types 1]}
+        timing descriptor [$e status 1]
+        list $owned [hasDescriptor $path] $cancel $again [$e cancel 1 done] \
+            [types 1] [dict get [$e info] owners io id]
+    } -cleanup {
+        finish $e
+        file delete -- $path
+    } -result {1 0 requested requested alreadyTerminal {started progress cancelSeen terminal released} {}}
+
+    test execution-thread-2.6 {producer errors do not replay deltas; result and delta size limits} -setup {
+        set e [open {io {failure oversized copy}} {deltaBytes 4}]
+    } -body {
+        submit $e 1 failure ok
+        submit $e 2 oversized
+        submit $e 3 failure longerThanFour
+        submit $e 4 copy
+        await {"released" in [types 4]}
+        list [types 1] [dict get [$e status 1] terminalReason] \
+            [dict get [$e status 2] terminalReason] [dict get [$e status 3] terminalReason] \
+            [dict get [$e status 4] outcome]
+    } -cleanup {
+        finish $e
+    } -result {{started delta terminal released} producerError resultBytes producerLimit ok}
+
+    test execution-thread-2.7 {consumer error, reentry, update and drain} -setup {
+        set e [open {io delay}]
+        set hook [list ::executionTest::reenter $e]
+    } -body {
+        submit $e 1 delay
+        await {[dict get [$e info] state] eq "closed"}
+        list [types 1] [dict get [$e info] peaks callbackFailures] \
+            [dict get [$e status 1] terminalReason] [submit $e 2 delay]
+    } -cleanup {
+        $e destroy
+    } -result {{started cancelSeen terminal released} 1 consumerError rejected}
+
+    test execution-thread-2.8 {queued deadline, run deadline and close deadlines retain active owner} -setup {
+        set e [open {io {pause copy}}]
+    } -body {
+        set now [::tclllama::execution::now]
+        submit $e 1 pause {} {runTimeout 80}
+        submit $e 2 copy {} [dict create queueDeadline [expr {$now + 80}]]
+        await {"started" in [types 1]}
+        $e close drain [expr {$now + 170}]
+        await {[dict get [$e info] timedOut]}
+        set active [dict get [$e info] owners io id]
+        set still [dict get [$e info] state]
+        await {[dict get [$e info] state] eq "closed"}
+        timing deadline [$e status 1]
+        list $active $still [dict get [$e status 1] terminalReason] \
+            [dict get [$e status 2] terminalReason] [types 2] [types 1]
+    } -cleanup {
+        $e destroy
+    } -result {1 closing runDeadline queueDeadline {terminal released} {started cancelSeen terminal released}}
+
+    test execution-thread-2.9 {binary octets and ordinary drain} -setup {
+        set e [open {io stream}]
+        set hook [list ::executionTest::creditHook $e 0]
+    } -body {
+        set binary [binary format H* 00ff80c3eda080]
+        submit $e 1 stream $binary
+        submit $e 2 stream $binary
+        $e close drain 0
+        await {[dict get [$e info] state] eq "closed"}
+        list [types 1] [types 2] $chunks [dict get [$e info] queueCount] [dict get [$e info] jobs]
+    } -cleanup {
+        $e destroy
+    } -result [list {started delta delta result terminal released} {started delta delta result terminal released} \
+        {00ff80c3eda080 00ff80c3eda080 00ff80c3eda080 00ff80c3eda080 00ff80c3eda080 00ff80c3eda080} 0 0]
+
+    test execution-thread-2.10 {slow consumer and bounded mailbox and credit under load} -setup {
+        set e [open {io stress 2io stress} {queueCount 2}]
+        set hook [list ::executionTest::creditHook $e 3]
+    } -body {
+        set baseline [memory]
+        set payload [string repeat a 2048]
+        foreach id {1 2 3 4} {
+            submit $e $id stress $payload
+        }
+        foreach id {1 2 3 4} {
+            await {"released" in [types $id]}
+        }
+        set final [$e info]
+        set peaks [dict get $final peaks]
+        puts [list memory_kib before $baseline after [memory]]
+        puts [list observed_peaks $peaks]
+        timing slowConsumer [$e status 4]
+        set settled {}
+        foreach id {1 2 3 4} {
+            set events [types $id]
+            lappend settled [list [llength [lsearch -all -exact $events terminal]] \
+                [llength [lsearch -all -exact $events released]] \
+                [dict get [$e status $id] deltaBytes]]
+        }
+        list [dict get $peaks owners] [dict get $peaks queueCount] \
+            [expr {[dict get $peaks batchEvents] <= 4}] \
+            [expr {[dict get $peaks batchPayloadBytes] <= 18432}] \
+            [dict get $peaks unackedEvents] [dict get $peaks unackedBytes] \
+            [dict get [$e status 4] deltaBytes] [dict get $final queueBytes] [dict get $final jobs] $settled
+    } -cleanup {
+        finish $e
+    } -result {2 2 1 1 1 2048 393216 0 0 {{1 1 393216} {1 1 393216} {1 1 393216} {1 1 393216}}}
+
+    test execution-thread-2.11 {repeat creation and explicit cancel without thread or TSV leaks} -body {
+        set before [lsort [thread::names]]
+        set shared [lsort [tsv::names]]
+        set outcomes {}
+        for {set i 0} {$i < 20} {incr i} {
+            set e [open {io stream}]
+            submit $e 1 stream ab {initialBytes 0}
+            await {"started" in [types 1]}
+            $e close cancel [expr {[::tclllama::execution::now] + 2000}]
+            await {[dict get [$e info] state] eq "closed"}
+            lappend outcomes [dict get [$e status 1] outcome]
+            $e destroy
+        }
+        list [lsort -unique $outcomes] [expr {$before eq [lsort [thread::names]]}] \
+            [expr {$shared eq [lsort [tsv::names]]}]
+    } -result {cancelled 1 1}
+
+    test execution-thread-2.12 {cancel an accepted dispatch before producer starts} -setup {
+        set e [open {io copy} {queueCount 0}]
+    } -body {
+        set result [list [submit $e 1 copy] [$e cancel 1 early] [submit $e 2 copy]]
+        await {"released" in [types 1]}
+        lappend result [types 1] [submit $e 2 copy]
+        await {"released" in [types 2]}
+        lappend result [dict get [$e status 2] outcome]
+    } -cleanup {
+        finish $e
+    } -result {accepted requested rejected {terminal released} accepted ok}
+
+    test execution-thread-2.13 {published result wins cancellation race; reentrant admission waits release} -setup {
+        set e [open {io copy}]
+        set hook [list ::executionTest::cancelAfterResult $e]
+        set race {}
+    } -body {
+        submit $e 1 copy
+        await {"released" in [types 2]}
+        list $race [types 1] [types 2] [dict get [$e status 1] outcome] \
+            [dict get [$e info] peaks owners] [dict get [$e info] jobs]
+    } -cleanup {
+        finish $e
+    } -result {{requested queued requested} {started result terminal released} {started result terminal released} ok 1 0}
+
+}
+
+set failures $::tcltest::numTests(Failed)
+::tcltest::cleanupTests
+exit [expr {$failures != 0}]

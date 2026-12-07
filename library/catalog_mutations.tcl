@@ -5,7 +5,7 @@
 # License: MIT (repository LICENSE).
 # Description: Mutate named manifests under the shared store writer lock and
 #    collect only verified blobs whose complete reference set is known.
-# Public API: ::tclllama::catalog::copyModel, deleteModel, referenceCounts, recover.
+# Public API: ::tclllama::catalog::copyModel, deleteModel, referenceCounts, recover, collectDeferred.
 # Dependencies: Tcl 8.6, rl_json 0.15.7 or compatible 0.x, registry_transaction.tcl,
 #    and the catalog's storage and hashing helpers.
 # Files: The configured store's manifests, blobs and reserved transaction state.
@@ -18,14 +18,14 @@
 ##########
 ## Namespace: ::tclllama::catalog
 ## Description: Mutation group for the catalog defined in model_catalog.tcl.
-## Public API: copyModel, deleteModel, referenceCounts, recover.
+## Public API: copyModel, deleteModel, referenceCounts, recover, collectDeferred.
 ## Internal groups: Strict manifest validation, reference scan and recovery.
 ## State: None beyond caller values and the shared on-disk journal.
 ## Dependencies: Catalog readers, rl_json, registry transaction and hashing helpers.
 ## Lifecycle: Loaded with the catalog and owns channels only during each operation.
 ## Restrictions: The shared writer lock is required for each filesystem change.
 namespace eval ::tclllama::catalog {
-    namespace export copyModel deleteModel referenceCounts recover
+    namespace export copyModel deleteModel referenceCounts recover collectDeferred
 }
 
 # ---------- Strict manifest validation ----------
@@ -404,7 +404,8 @@ proc ::tclllama::catalog::copyModel {store source destination} {
         verifyManifestBlobs $manifest $provider 1
 
         # --- P3. Stage and commit the exact source bytes
-        set published [::tclllamaStoreTxn::publish $root $target $bytes $provider 0]
+        set published [::tclllamaStoreTxn::publish $root $target $bytes $provider 0 \
+            [dict get $manifest descriptors]]
         return [dict merge [dict create status published] $published]
     } finally {
         close $lock
@@ -475,14 +476,123 @@ proc ::tclllama::catalog::collectDeleted {store tombstone manifest provider prot
                 dict set retained $digest $status
                 continue
             }
-            ::tclllamaStoreTxn::checkpoint before_blob
-            file delete -- [dict get $component path]
-            lappend removed $digest
-            ::tclllamaStoreTxn::checkpoint after_blob
+            set status [unlinkBlob $component]
+            if {$status eq "protected"} {
+                set marker [::tclllamaStoreTxn::deferredPath [dict get $store root] $digest]
+                if {[pathStat $marker file] eq {}} {
+                    file mkdir [file dirname $marker]
+                    close [open $marker {WRONLY CREAT EXCL} 0600]
+                }
+                dict set retained $digest protected
+            } else {
+                lappend removed $digest
+            }
         }
     }
     return [dict create cleanup complete removed $removed retained $retained]
 }
+
+##########
+# ::tclllama::catalog::unlinkBlob
+#
+# Description: Remove one authenticated candidate under exclusive blob protection.
+# Syntax: ::tclllama::catalog::unlinkBlob component
+# Arguments: component - Verified digest and path of an unreferenced blob.
+# Returns: removed or protected (a shared lock is live).
+# Errors: Storage, flock or test checkpoint errors propagate.
+# Side effects: Holds an exclusive flock through unlink and closes it on exit.
+# Preconditions: The writer lock remains held from verification through this call.
+proc ::tclllama::catalog::unlinkBlob {component} {
+    set path [dict get $component path]
+    set channel [open $path rb]
+    try {
+        if {![::tclllamaStoreTxn::tryFlock $channel -x]} {
+            return protected
+        }
+        ::tclllamaStoreTxn::checkpoint before_blob
+        file delete -- $path
+        ::tclllamaStoreTxn::checkpoint after_blob
+    } finally {
+        close $channel
+    }
+    return removed
+}
+
+##########
+# ::tclllama::catalog::collectDeferred
+#
+# Description: Retry only the verified candidates deferred by a live blob lock.
+# Syntax: ::tclllama::catalog::collectDeferred store ?protectedDigests?
+# Arguments: store - Value from openStore. protectedDigests - Additional active digest list.
+# Returns: Dict with cleanup (complete or blocked), removed list and retained dict.
+#    A blocked reference scan includes a diagnostic and removes nothing.
+# Errors: Writer lock and storage errors propagate.
+# Side effects: Rechecks reference completeness and bytes before exclusive unlink.
+#    Retires markers for missing, re-referenced or successfully removed files.
+# Preconditions: Caller has authorized collection in this trusted local store.
+# Processing flow:
+#    P1. Validate the retry directory and take a complete reference snapshot.
+#    P2. Verify and retry reserved candidates while holding the writer lock.
+# Example: set result [::tclllama::catalog::collectDeferred $store]
+proc ::tclllama::catalog::collectDeferred {store {protectedDigests {}}} {
+    # --- P1. Take the writer lock and establish the reference set
+    set protected [protectedList $protectedDigests]
+    set root [dict get $store root]
+    set writer [::tclllamaStoreTxn::acquire $root 0 0]
+    try {
+        set directory [file join $root .tclllama-catalog deferred]
+        set result [dict create cleanup complete removed {} retained {}]
+        if {[pathStat $directory directory] eq {}} {
+            return $result
+        }
+        set provider [::tclllamaRegistryHash::provider]
+        if {[catch {scanReferences $store $provider {}} references options]} {
+            dict set result cleanup blocked
+            dict set result diagnostic [dict create code [dict get $options -errorcode] \
+                message $references]
+            return $result
+        }
+
+        # --- P2. Retry only reserved markers from a completed candidate check
+        set cache {}
+        foreach name [lsort -ascii [glob -nocomplain -tails -directory $directory sha256-*]] {
+            if {![regexp {^sha256-([0-9a-f]{64})$} $name -> hex]} {
+                continue
+            }
+            set marker [file join $directory $name]
+            if {[dict get [pathStat $marker file] size] != 0} {
+                continue
+            }
+            set digest sha256:$hex
+            if {[dict exists $references $digest]} {
+                file delete -- $marker
+                dict set result retained $digest referenced
+                continue
+            }
+            if {$digest in $protected} {
+                dict set result retained $digest protected
+                continue
+            }
+            set component [checkBlob [blobComponent $store $digest {}] digest $provider cache]
+            set status [dict get $component verification]
+            if {$status eq "digest"} {
+                set status [unlinkBlob $component]
+            }
+            if {$status in {removed missing}} {
+                file delete -- $marker
+            }
+            if {$status eq "removed"} {
+                dict lappend result removed $digest
+            } else {
+                dict set result retained $digest $status
+            }
+        }
+        return $result
+    } finally {
+        close $writer
+    }
+}
+
 
 ##########
 # ::tclllama::catalog::finishDelete

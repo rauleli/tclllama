@@ -65,6 +65,25 @@ proc ::mutationFixture {fixtureRoot name} {
 }
 
 ##########
+# ::mutationRead
+#
+# Description: Read the matching component fixture as a bounded binary source.
+# Syntax: mutationRead channel limit
+# Arguments: channel - Open binary fixture. limit - Maximum byte count.
+# Returns: A chunk and its bytes, or the one-element eof marker.
+# Errors: Read errors propagate.
+# Side effects: Advances the input channel.
+# Execution cycle: Called by receiveBlob until completion.
+proc ::mutationRead {channel limit} {
+    set bytes [read $channel $limit]
+    if {$bytes eq {} && [eof $channel]} {
+        return {eof}
+    }
+    return [list chunk $bytes]
+}
+
+
+##########
 # ::mutationErrorCode
 #
 # Description: Evaluate a test expression and extract its structured error code.
@@ -612,6 +631,120 @@ try {
         set two [::tclllama::catalog::deleteModel $store $destination collect]
         list [dict get $copy status] [dict get $one removed] [llength [dict get $two removed]]
     } -result {published {} 1}
+    foreach layout {registry ollama} {
+        test mutations-protection-9.$layout {deferred collection needs every replica to release} \
+            -body {
+            set root [file join $fixtureRoot protect-$layout]
+            set prefix [expr {$layout eq "registry" ? {} : "registry.ollama.ai/"}]
+            set layer [catalogLayer $root model "protected weights"]
+            set orphan [catalogLayer $root model "unrelated orphan"]
+            set digest [::rl_json::json get $layer digest]
+            set unrelated [::rl_json::json get $orphan digest]
+            catalogManifest $root ${prefix}team/model/stable [list $layer]
+            set store [::tclllama::catalog::openStore $root {} $layout]
+            set name ${prefix}team/model:stable
+            set copy ${prefix}team/model:backup
+            ::tclllama::catalog::copyModel $store $name $copy
+            set one [::tclllama::catalog::protectBlob $store $digest]
+            set two [::tclllama::catalog::protectBlob $store $digest]
+            try {
+                set removedName [::tclllama::catalog::deleteModel $store $name collect]
+                set lastName [::tclllama::catalog::deleteModel $store $copy collect]
+            } finally {
+                close $one
+            }
+            try {
+                set retry [::tclllama::catalog::collectDeferred $store]
+            } finally {
+                close $two
+            }
+            set explicitlyProtected [::tclllama::catalog::collectDeferred $store [list $digest]]
+            set collected [::tclllama::catalog::collectDeferred $store]
+            set repeated [::tclllama::catalog::collectDeferred $store]
+            list [dict get $removedName retained $digest] [dict get $lastName retained $digest] \
+                [dict get $retry retained $digest] [dict get $explicitlyProtected retained $digest] \
+                [expr {[dict get $collected removed] eq [list $digest]}] \
+                [dict get $repeated removed] \
+                [dict get [::tclllama::catalog::inspectBlob $store $unrelated digest] verification]
+        } -result {referenced protected protected protected 1 {} digest}
+    }
+
+    test mutations-protection-9.3 {an authorized retry preserves a corrupted deferred file} -body {
+        set f [mutationFixture $fixtureRoot corrupt-retry]
+        set store [dict get $f store]
+        set digest [dict get $f digests model]
+        set protection [::tclllama::catalog::protectBlob $store $digest]
+        try {
+            ::tclllama::catalog::deleteModel $store sample collect
+        } finally {
+            close $protection
+        }
+        set path [dict get [::tclllama::catalog::inspectBlob $store $digest] path]
+        set channel [open $path wb]
+        try {
+            puts -nonewline $channel bad
+        } finally {
+            close $channel
+        }
+        set result [::tclllama::catalog::collectDeferred $store]
+        list [dict get $result removed] [dict get $result retained $digest] [file exists $path]
+    } -result {{} digest_mismatch 1}
+    test mutations-protection-9.4 {a second interpreter receives and republishes a protected blob} \
+        -body {
+        set f [mutationFixture $fixtureRoot republish]
+        set root [dict get $f root]
+        set store [dict get $f store]
+        set digest [dict get $f digests model]
+        set templateRoot [file join $fixtureRoot publications]
+        set sameLayer [catalogLayer $root model abc 0]
+        set distinctLayer [catalogLayer $root model "replacement bytes"]
+        set same [catalogManifest $templateRoot library/sample/same [list $sameLayer]]
+        set distinct [catalogManifest $templateRoot library/sample/distinct [list $distinctLayer]]
+        set protection [::tclllama::catalog::protectBlob $store $digest]
+        set child [interp create]
+        try {
+            interp eval $child [list set auto_path $auto_path]
+            interp eval $child {package require -exact tclllama::catalog 0.1.0}
+            set input [open [dict get [::tclllama::catalog::inspectBlob $store $digest] path] rb]
+            try {
+                set received [::tclllama::catalog::receiveBlob $store $digest 3 \
+                    [list mutationRead $input] {-size 3}]
+            } finally {
+                close $input
+            }
+            set deletion [interp eval $child [list ::tclllama::catalog::deleteModel \
+                $store sample collect]]
+            interp eval $child [list source [file join $testDirectory .. library ollama_registry.tcl]]
+            interp eval $child [list set ::ollama_registry::models_dir $root]
+            interp eval $child [list ::ollama_registry::publish_manifest sample latest $same]
+            interp eval $child [list ::ollama_registry::publish_manifest sample latest $distinct]
+            set replacement [::tclllama::catalog::inspect $store sample digest]
+            interp eval $child [list ::tclllama::catalog::deleteModel $store sample retain]
+        } finally {
+            interp delete $child
+            close $protection
+        }
+        list [dict get $received status] [dict get $deletion retained $digest] \
+            [expr {$digest ni [dict get $replacement weights]}] \
+            [dict get [::tclllama::catalog::collectDeferred $store] removed] \
+            [dict get [::tclllama::catalog::inspectBlob $store $digest digest] verification]
+    } -result {reused protected 1 {} digest}
+
+    test mutations-protection-9.5 {protection refuses a competing writer before opening the blob} \
+        -body {
+        set f [mutationFixture $fixtureRoot writer-contention]
+        set store [dict get $f store]
+        set digest [dict get $f digests model]
+        set writer [::tclllamaStoreTxn::acquire [dict get $f root] 0 0]
+        try {
+            set busy [mutationErrorCode {::tclllama::catalog::protectBlob $store $digest}]
+        } finally {
+            close $writer
+        }
+        set protection [::tclllama::catalog::protectBlob $store $digest]
+        close $protection
+        set busy
+    } -result {TCLLLAMA CATALOG BUSY}
 } finally {
     file delete -force -- $fixtureRoot
 }

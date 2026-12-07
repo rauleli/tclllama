@@ -130,4 +130,13 @@ int tclllama_decode_plan(Tcl_Interp *interp, const llama_model *model,
 int tclllama_generate_plan(ClientData data, Tcl_Interp *interp, int objc,
     Tcl_Obj *const objv[]);
 
+/**
+ * @brief Poll the trusted checkpoint of a disposable native invocation.
+ * @param[in,out] interp Interpreter that owns the operation.
+ * @param[in] phase Static engine boundary name.
+ * @return Whether execution may continue.
+ * Call only on the owning interpreter thread.
+ */
+extern "C" bool tclllama_execution_checkpoint(Tcl_Interp *interp, const char *phase);
+
 #endif

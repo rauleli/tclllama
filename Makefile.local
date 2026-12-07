@@ -13,11 +13,13 @@ CXXFLAGS ?= -O2
 LLAMA_ARCHIVES = $(LLAMA_BUILD)/src/libllama.a $(LLAMA_BUILD)/ggml/src/libggml.a $(LLAMA_BUILD)/ggml/src/libggml-cpu.a $(LLAMA_BUILD)/ggml/src/libggml-base.a
 
 .PHONY: all sampler-history-test logit-bias-test sampling-strategies-test gguf-fixture
-CATALOG_SCRIPTS = model_catalog.tcl catalog_blobs.tcl catalog_mutations.tcl \
+LIBRARY_SCRIPTS = model_catalog.tcl catalog_blobs.tcl catalog_mutations.tcl \
     catalog_pull.tcl catalog_push.tcl catalog_modelfile.tcl catalog_create.tcl \
     registry_client.tcl registry_wire.tcl registry_tls.tcl registry_sha256.tcl \
-    registry_transaction.tcl ollama_registry.tcl
-all: $(BUILD_DIR)/tclllama.so $(BUILD_DIR)/pkgIndex.tcl $(addprefix $(BUILD_DIR)/,$(CATALOG_SCRIPTS)) \
+    registry_transaction.tcl ollama_registry.tcl \
+    execution.tcl execution_thread.tcl execution_thread_owner.tcl execution_native.tcl \
+    model_resident.tcl resident_policy.tcl
+all: $(BUILD_DIR)/tclllama.so $(BUILD_DIR)/pkgIndex.tcl $(addprefix $(BUILD_DIR)/,$(LIBRARY_SCRIPTS)) \
     sha256 $(BUILD_DIR)/sha256-faults
 
 .PHONY: schema-adapter-test

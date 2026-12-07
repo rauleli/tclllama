@@ -208,6 +208,7 @@ rename. Copy and delete operate on the configured flat layout.
 | `copyModel store source destination` | `status published`, the new absolute `path` and exact manifest `digest`. |
 | `deleteModel store reference ?mode? ?protectedDigests?` | `status deleted`, the removed manifest `digest`, `cleanup`, the `removed` digest list and the `retained` dictionary. A blocked scan includes a `diagnostic`. |
 | `referenceCounts store` | Dictionary keyed by blob digest. Each entry has `count`, sorted canonical `names` and declared byte `size`. A repeated component counts once per named manifest. |
+| `collectDeferred store ?protectedDigests?` | `cleanup complete` or `blocked`, `removed` and `retained`. A blocked scan includes a `diagnostic`. |
 | `recover store ?protectedDigests?` | `status idle`, `aborted`, `published` or `deleted`. Recovered deletions include cleanup fields. A second call after an operation retires returns `idle`. |
 
 ```tcl
@@ -253,12 +254,50 @@ including keys equal after string escapes are decoded. The L1A inspection
 interface keeps its prior JSON behavior. This mutation validation concerns
 local manifest data and is independent of HTTP.
 
-Pass protected SHA-256 digests to `deleteModel ... collect` for externally
-active artifacts. Recovery unions that recorded set with the protection
-supplied at recovery time. A caller choosing collection must coordinate
-admission and release outside the catalog so the set stays valid during
-deletion and recovery. Use the default retain policy when that coordination
-is unavailable. This is the storage interface for future X2 integration.
+### Cooperative blob protection and deferred collection
+
+`protectBlob store digest` uses a canonical blob SHA-256 and returns a binary
+read channel with a shared kernel lock. Acquire it before verifying and using
+the bytes. Close it only after all use and native cleanup have been confirmed.
+The command checks the path and obtains the lock. Verification of length and
+SHA-256 remains the consumer's responsibility. The registry and Ollama flat
+layouts use the same digest-addressed blob path and coordination protocol.
+Use one agreed layout per store root.
+
+The lock order is the nonblocking store writer lock followed by a nonblocking
+blob lock. During protection acquisition the writer lock covers path validation,
+open and shared locking. The returned channel retains only the blob lock.
+Collection holds the writer lock across the complete reference scan, verification,
+exclusive locking of each candidate and unlink. Closing a shared protection
+needs no writer lock. Each replica opens a separate description and closes it
+independently. The kernel releases a flock when the last descriptor referring to
+its open file description closes. The flock utility receives that description
+as standard input and exits before the call returns.
+
+Named manifests can change or disappear while weights remain protected. A
+verified, unreferenced candidate that encounters a live shared lock is reported
+as `protected` and receives a zero-byte retry marker in
+`.tclllama-catalog/deferred/`. The marker records an authorized candidate. Only
+kernel lock ownership determines whether it can be collected. An authorized
+caller can explicitly run `collectDeferred` to recheck those candidates. Missing
+or newly referenced blobs retire their marker. Invalid bytes and unknown files
+are preserved. Normal recovery reconciles interrupted transactions. It may
+create a retry marker when continuing a deletion, and does not sweep old markers.
+The caller can authorize a subsequent retry after recovery.
+
+Publishing a fresh blob or a manifest referencing a marked digest revokes its
+retry marker before the atomic rename. An interrupted publication can therefore
+leave an uncollected blob. The protocol preserves those bytes. An existing
+verified blob can be reused by a matching receive or publication while protected.
+Mismatches remain errors and preserve existing bytes.
+
+The `protectedDigests` arguments additionally support callers with external
+consumers. Journal recovery unions the protection recorded in the intent with
+the current list. A digest retained solely by that list follows the existing
+retain semantics and does not generate a retry marker. Consumers outside the
+descriptor protocol must coordinate their list with collection or choose
+`retain`. Direct filesystem edits and writers using other protocols are outside
+the cooperative guarantee.
 
 ### Exclusion and publication
 

@@ -1,0 +1,515 @@
+# ========================================================================
+# model_resident.test
+# Project: Tcl-Llama
+# Module: Resident Thread lifecycle and inference integration tests
+# License: See LICENSE.
+# Description: Verify affinity, leases, cancellation, inference and physical release.
+# Public API: Standalone integration test.
+# Dependencies: Tcl 8.6, Thread 2.8, Linux procfs and installed Tcl-Llama.
+# Files: Reads two caller-authorized models and creates a temporary test catalog.
+# Usage: tclsh model_resident.test packageDirectory textGGUF embeddingGGUF
+# Lifecycle: Join all owners and remove the test catalog at the end.
+# Restrictions: Keep the model files immutable during the test.
+# ========================================================================
+
+lassign $argv packageDirectory textModel embeddingModel
+if {[llength $argv] != 3} {
+    error "usage: model_resident.test packageDirectory textGGUF embeddingGGUF"
+}
+lappend auto_path [file normalize $packageDirectory]
+package require -exact tclllama::resident 0.1.0
+if {[package provide Thread] ne {} || [package provide tclllama] ne {}} {
+    error "loading the resident identity library loaded the executor or binding"
+}
+package require -exact tclllama::execution::thread 0.1.0
+package require -exact tclllama::execution::native 0.1.0
+package require -exact tclllama::catalog 0.1.0
+set argv {}
+package require tcltest 2
+
+##########
+##########
+## Namespace: ::residentTest
+## Description: Drive real and disposable owners and collect bounded event traces.
+## Public API: None.
+## Internal groups: Assertions, event loop and resource observation.
+## State: Executor, client atomics and test event ledger.
+## Dependencies: Installed producer, Thread and Linux procfs.
+## Lifecycle: Reset with each test process. Collected through the explicit close path.
+## Restrictions: Jobs run with bounded queue, deadlines and credits.
+namespace eval ::residentTest {
+    variable executor
+    variable events {}
+    variable nextId 0
+    variable timing {}
+    variable decisions {}
+    namespace import ::tcltest::test
+}
+
+##########
+# ::residentTest::await
+#
+# Description: Pump the supervisor until a predicate is satisfied or the lab expires.
+# Syntax: await predicate ?milliseconds?
+# Arguments: predicate - Trusted caller expression. milliseconds - Positive limit.
+# Returns: Empty on success.
+# Errors: Reports the predicate when its deadline expires.
+# Side effects: Runs the event loop in the main interpreter.
+proc ::residentTest::await {predicate {milliseconds 12000}} {
+    set deadline [expr {[clock milliseconds] + $milliseconds}]
+    while {![uplevel 1 [list expr $predicate]]} {
+        if {[clock milliseconds] >= $deadline} {
+            error "condition timed out: $predicate"
+        }
+        after 1
+        update
+    }
+}
+
+##########
+# ::residentTest::consume
+#
+# Description: Record one event and apply the test-specific consumer action.
+# Syntax: consume behavior event
+# Arguments: behavior - Credit handling mode or cancellation stage. event - Wire frame.
+# Returns: Empty on success.
+# Errors: Injects a consumer exception on the first delta in fail mode.
+# Side effects: Acknowledges deltas, or cancels at the requested boundary.
+# Execution cycle: Runs once per delivered event in the submitting interpreter.
+proc ::residentTest::consume {behavior event} {
+    variable executor
+    variable events
+    variable decisions
+    variable timing
+    set id [dict get $event id]
+    set type [dict get $event type]
+    set frames [dict get $events $id]
+    dict lappend frames $type $event
+    dict set events $id $frames
+    if {$type eq "progress" && [dict get $event data stage] eq $behavior} {
+        dict set decisions $id [$executor cancel $id $behavior]
+    }
+    if {$type eq "delta"} {
+        if {![dict exists $timing $id firstDeltaUs]} {
+            dict set timing $id firstDeltaUs [clock clicks -microseconds]
+        }
+        if {$behavior eq "fail"} {
+            error "intentional consumer error"
+        }
+        if {$behavior eq "ack"} {
+            $executor credit $id [dict get $event seq] [string length [dict get $event data]] 1
+        }
+    }
+}
+
+##########
+# ::residentTest::submit
+#
+# Description: Submit a bounded native request and record the latency origin.
+# Syntax: submit kind operation text ?requestOptions? ?envelope? ?behavior?
+# Arguments: kind, operation, text - Request fields. requestOptions - Native fields.
+#    envelope - Supervisor overrides. behavior - consume mode.
+# Returns: Admitted job ID.
+# Errors: Unexpected rejection fails the test.
+# Side effects: Creates a job and updates the local event ledger.
+proc ::residentTest::submit {kind operation text {requestOptions {}} {envelope {}} {behavior ack}} {
+    variable executor
+    variable events
+    variable nextId
+    variable timing
+    set id [incr nextId]
+    set native [dict merge [dict create operation $operation text $text maxTokens 8] $requestOptions]
+    dict set timing $id startUs [clock clicks -microseconds]
+    dict set events $id {}
+    set req [dict merge [dict create id $id kind $kind runTimeout 9000 \
+        data [::tclllama::execution::native::pack $native]] $envelope]
+    set admission [$executor submit $req [list [namespace current]::consume $behavior]]
+    if {[dict get $admission state] ni {accepted queued}} {
+        error "unexpected admission: $admission"
+    }
+    return $id
+}
+
+##########
+# ::residentTest::finish
+#
+# Description: Wait for a unique terminal and the separate work release.
+# Syntax: finish id expectedOutcome ?owner?
+# Arguments: id - Job ID. expectedOutcome - Terminal state. owner - Optional resident.
+# Returns: Decoded result, or terminal reason on failure or cancellation.
+# Errors: Unexpected events or imbalance fail the test.
+# Side effects: Emits copied timing and object lifecycle evidence.
+proc ::residentTest::finish {id expectedOutcome {owner {}}} {
+    variable executor
+    variable events
+    variable timing
+    await {[dict exists $events $id released]}
+    set record [dict get $events $id]
+    set terminal [lindex [dict get $record terminal] 0]
+    if {[llength [dict get $record terminal]] != 1 ||
+            [llength [dict get $record released]] != 1 ||
+            [dict get $terminal outcome] ne $expectedOutcome} {
+        error "unexpected terminal or release: $terminal"
+    }
+    set times [dict get $timing $id]
+    set elapsed [expr {[clock clicks -microseconds] - [dict get $times startUs]}]
+    set first {}
+    if {[dict exists $times firstDeltaUs]} {
+        set first [expr {[dict get $times firstDeltaUs] - [dict get $times startUs]}]
+    }
+    puts [list job $id elapsedUs $elapsed firstDeltaUs $first terminal \
+        [dict remove $terminal epoch] owner $owner]
+    if {$owner ne {}} {
+        set state [$executor ownerControl $owner status]
+        if {[dict get $state lease] ne {} ||
+                [dict get $state contextCreates] != [dict get $state contextFrees]} {
+            error "unreconciled lease: $state"
+        }
+        puts [list resident $state]
+    }
+    if {$expectedOutcome eq "ok"} {
+        return [::tclllama::execution::native::unpack \
+            [dict get [lindex [dict get $record result] 0] data]]
+    }
+    return [dict get $terminal reason]
+}
+
+##########
+# ::residentTest::textResult
+#
+# Description: Extract deterministic text, discarding diagnostics.
+# Syntax: textResult dict
+# Arguments: dict - Typed native result for generate or chat.
+# Returns: Output text.
+# Errors: Missing output field propagates.
+# Side effects: None.
+proc ::residentTest::textResult {dict} {
+    return [dict get $dict result output]
+}
+
+##########
+# ::residentTest::resources
+#
+# Description: Take a Linux procfs memory and mapped-weight snapshot.
+# Syntax: resources label
+# Arguments: label - Trace label.
+# Returns: Dict with process and weight memory (KiB), map counts and descriptors.
+# Errors: Filesystem errors propagate.
+# Side effects: Records a sample, closing both procfs channels.
+proc ::residentTest::resources {label} {
+    set channel [open /proc/self/smaps_rollup]
+    try {
+        set smaps [read $channel]
+    } finally {
+        close $channel
+    }
+    set artifacts [list $::textModel $::embeddingModel $::residentTest::catalogBlob]
+    set fds 0
+    set weightFds 0
+    foreach fd [glob /proc/self/fd/*] {
+        if {![catch {file readlink $fd} target]} {
+            incr fds
+            if {$target in $artifacts} {
+                incr weightFds
+            }
+        }
+    }
+    set channel [open /proc/self/status]
+    try {
+        regexp -line {^VmSize:\s+(\d+) kB} [read $channel] -> virtual
+    } finally {
+        close $channel
+    }
+    set sample [dict create fds $fds weightFds $weightFds virtualKiB $virtual]
+    foreach key {Rss Pss Private_Clean Private_Dirty} {
+        regexp -line [format {^%s:\s+(\d+) kB} $key] $smaps -> value
+        dict set sample $key $value
+    }
+    set channel [open /proc/self/smaps]
+    try {
+        set maps {}
+        set current {}
+        while {[gets $channel line] >= 0} {
+            if {[regexp {^[0-9a-f]+-[0-9a-f]+\s+} $line]} {
+                set current {}
+                foreach artifact $artifacts {
+                    if {[string match "* $artifact" $line]} {
+                        set current $artifact
+                        dict set maps $artifact count \
+                            [expr {[dict exists $maps $artifact count] ?
+                                [dict get $maps $artifact count] + 1 : 1}]
+                    }
+                }
+            } elseif {$current ne {} && [regexp {^(Size|Rss|Pss|Private_Clean|Private_Dirty):\s+(\d+) kB} \
+                    $line -> key value]} {
+                set previous 0
+                if {[dict exists $maps $current $key]} {
+                    set previous [dict get $maps $current $key]
+                }
+                dict set maps $current $key [expr {$previous + $value}]
+            }
+        }
+    } finally {
+        close $channel
+    }
+    dict set sample maps $maps
+    puts [list memory $label $sample]
+    return $sample
+}
+
+namespace eval ::residentTest {
+    set ::textModel [file normalize $::textModel]
+    set ::embeddingModel [file normalize $::embeddingModel]
+    set prompt {The capital of France is}
+    set catalogRoot [::tcltest::makeDirectory resident-catalog]
+    set store [::tclllama::catalog::openStore $catalogRoot]
+    set artifact [::tclllama::resident::identify $::textModel]
+    set kind [::tclllama::resident::kind $artifact]
+    set second [::tclllama::resident::identify $::embeddingModel]
+    set secondKind [::tclllama::resident::kind $second]
+    set readRecipe [::tclllama::resident::identify $::textModel {} read]
+    set readKind [::tclllama::resident::kind $readRecipe]
+    ::tclllama::catalog::importGGUF $store $::textModel lab/model:one
+    ::tclllama::catalog::copyModel $store lab/model:one lab/model:two
+    set one [lindex [dict get [::tclllama::catalog::inspect $store lab/model:one digest] components] 0]
+    set two [lindex [dict get [::tclllama::catalog::inspect $store lab/model:two digest] components] 0]
+    set catalogBlob [dict get $one path]
+    set reference [::tclllama::resident::identify $catalogBlob $one]
+    set otherReference [::tclllama::resident::identify [dict get $two path] $two]
+    set options {queueCount 4 queueBytes 65536 cancelMilliseconds 5000 releaseMilliseconds 4000}
+    set specifications [dict create main [::tclllama::resident::ownerSpec $artifact] \
+        replica [::tclllama::resident::ownerSpec $artifact replica] \
+        second [::tclllama::resident::ownerSpec $second] \
+        read [::tclllama::resident::ownerSpec $readRecipe] \
+        disposable [::tclllama::execution::native::ownerSpec disposable]]
+    resources beforeOwners
+    set threadsBaseline [lsort [thread::names]]
+    set mailboxesBaseline [lsort [tsv::names]]
+    set executor [::tclllama::execution::thread::create $specifications $options]
+    update
+    set fdBaseline [dict get [resources ownersReady] fds]
+
+    test resident-1.1 {verified descriptor and immutable identity drive unique owner affinity} -body {
+        set bad [dict replace $one size 1]
+        set mismatch [catch {::tclllama::resident::identify $catalogBlob $bad}]
+        set duplicate [catch {::tclllama::execution::thread::create \
+            [dict create a [dict get $specifications main] b [dict get $specifications main]]}]
+        list $mismatch $duplicate [expr {$kind ne $readKind}] \
+            [expr {$kind eq [::tclllama::resident::kind $reference] &&
+                $kind eq [::tclllama::resident::kind $otherReference]}]
+    } -result {1 1 1 1}
+
+    test resident-1.2 {pre-dispatch and in-acquisition cancellation leave no loaded weights} -body {
+        set id [submit $kind generate $prompt]
+        $executor cancel $id beforeDispatch
+        set before [finish $id cancelled main]
+        set id [submit $kind generate $prompt]
+        await {[dict get [$executor ownerControl main status] state] eq "acquiring"}
+        puts [list acquiring [$executor ownerControl main status]]
+        set activeReject [catch {$executor ownerControl main unload}]
+        $executor cancel $id acquiring
+        set during [finish $id cancelled main]
+        set state [$executor ownerControl main status]
+        list $before $during $activeReject [dict get $state state] \
+            [dict get $state modelCreates] [dict get $state contextCreates]
+    } -result {beforeDispatch acquiring 1 unloaded 0 0}
+
+    test resident-1.3 {warm model identity is stable across aliases and isolated contexts} -body {
+        set disposable [finish [submit disposable generate $prompt [dict create model $::textModel]] ok]
+        set first [finish [submit $kind generate $prompt] ok main]
+        set firstState [$executor ownerControl main status]
+        set firstMemory [resources oneModelIdle]
+        set aliasKind [::tclllama::resident::kind $otherReference]
+        set second [finish [submit $aliasKind generate {One two three}] ok main]
+        set repeat [finish [submit $aliasKind generate $prompt] ok main]
+        set state [$executor ownerControl main status]
+        list [expr {$first eq $disposable && $first eq $repeat}] \
+            [expr {[textResult $first] ne [textResult $second]}] \
+            [expr {[dict get $firstState object] eq [dict get $state object]}] \
+            [dict get $state modelCreates] [dict get $state modelFrees] \
+            [dict get $state contextCreates] [dict get $state contextFrees] \
+            [dict get $firstMemory maps $::textModel count]
+    } -result {1 1 1 1 0 3 3 1}
+
+    test resident-1.4 {chat and credited streaming agree with disposable inference} -body {
+        set direct [finish [submit disposable chat $prompt [dict create model $::textModel]] ok]
+        set id [submit $kind chat $prompt {stream 1}]
+        set result [finish $id ok main]
+        set streamed {}
+        foreach delta [dict get $events $id delta] {
+            append streamed [encoding convertfrom utf-8 [dict get $delta data]]
+        }
+        list [expr {$direct eq $result && $streamed eq [textResult $result]}] \
+            [dict get [$executor info] peaks unackedEvents]
+    } -result {1 1}
+
+    test resident-1.5 {credit wait, unload guard, and repeat cancellation preserve weights} -body {
+        set id [submit $kind generate $prompt {stream 1} {initialBytes 0 initialEvents 0} block]
+        await {[dict get [$executor status $id] lastStage] eq "beforeDelta"}
+        set active [resources oneContextLive]
+        set state [$executor ownerControl main status]
+        puts [list active $state]
+        set rejected [catch {$executor ownerControl main unload}]
+        set cancelIntent [$executor cancel $id creditWait]
+        set repeat [$executor cancel $id duplicate]
+        set reason [finish $id cancelled main]
+        list $rejected $cancelIntent $repeat $reason [$executor cancel $id late] \
+            [dict get $active maps $::textModel count] [dict get $state state] \
+            [expr {[dict get $state contextCreates] == 1 + [dict get $state contextFrees]}]
+    } -result {1 requested requested creditWait alreadyTerminal 1 active 1}
+
+    test resident-1.6 {consumer and native failures unwind work and permit later inference} -body {
+        set consumer [finish [submit $kind generate $prompt {stream 1} {} fail] cancelled main]
+        set failed [finish [submit $kind generate [string repeat { a} 650]] failed main]
+        set valid [finish [submit $kind generate $prompt] ok main]
+        list $consumer $failed [expr {[textResult $valid] eq [textResult $first]}] \
+            [dict get [$executor ownerControl main status] modelCreates]
+    } -result {consumerError nativeError 1 1}
+
+    test resident-1.7 {cancel at native prefill and decode boundaries, then reuse} -body {
+        set long [string repeat { The capital of France is Paris.} 35]
+        set id [submit $kind generate $long {maxTokens 32} {} prefill]
+        set prefill [finish $id cancelled main]
+        set prefillSignal [dict get [$executor ownerControl main status] signal]
+        set id [submit $kind generate $prompt {maxTokens 64} {} decodeEnter]
+        set decode [finish $id cancelled main]
+        set decodeSignal [dict get [$executor ownerControl main status] signal]
+        foreach signal [list $prefillSignal $decodeSignal] {
+            if {[dict get $signal requested] <= 0 ||
+                    [dict get $signal graphObserved] < [dict get $signal requested] ||
+                    [dict get $signal graphReturned] < [dict get $signal graphObserved]} {
+                error "CPU in-graph cancellation was not observed: $signal"
+            }
+        }
+        set valid [finish [submit $kind generate $prompt] ok main]
+        list $prefill $decode [expr {[textResult $valid] eq [textResult $first]}] \
+            [dict get [$executor ownerControl main status] modelCreates]
+    } -result {prefill decodeEnter 1 1}
+
+    test resident-1.8 {replica has its own model and context over the same artifact} -body {
+        set result [finish [submit replica generate $prompt] ok replica]
+        set main [$executor ownerControl main status]
+        set copy [$executor ownerControl replica status]
+        resources replicaIdle
+        set id [submit replica generate $prompt {stream 1} {initialBytes 0 initialEvents 0} block]
+        await {[dict get [$executor status $id] lastStage] eq "beforeDelta"}
+        resources replicaContextLive
+        set primaryId [submit $kind generate $prompt {stream 1} {initialBytes 0 initialEvents 0} block]
+        await {[dict get [$executor status $primaryId] lastStage] eq "beforeDelta"}
+        set both [resources twoContextsLive]
+        $executor cancel $id sampleDone
+        $executor cancel $primaryId sampleDone
+        finish $id cancelled replica
+        finish $primaryId cancelled main
+        list [expr {[textResult $result] eq [textResult $first]}] \
+            [expr {[dict get $main identity] eq [dict get $copy identity] &&
+                [dict get $main generation] ne [dict get $copy generation]}] \
+            [dict get $main modelCreates] [dict get $copy modelCreates] \
+            [dict get $both maps $::textModel count]
+    } -result {1 1 1 1 2}
+
+    test resident-1.9 {second model gives identical embedding bytes with independent lifetime} -body {
+        set before [resources beforeSecondModel]
+        set embedded [finish [submit $secondKind embed $prompt] ok second]
+        set afterwards [resources secondModelIdle]
+        set direct [finish [submit disposable embed $prompt \
+            [dict create model $::embeddingModel]] ok]
+        list [expr {$embedded eq $direct}] [dict get $embedded count] \
+            [dict exists $before maps $::embeddingModel] \
+            [dict get $afterwards maps $::embeddingModel count] \
+            [dict get [$executor ownerControl main status] modelCreates]
+    } -result {1 384 0 1 1}
+
+    test resident-1.10 {cancel a cold acquisition during native tensor loading, then reload} -body {
+        set id [submit $readKind generate $prompt {} {} loadPoll]
+        set reason [finish $id cancelled read]
+        set status [$executor ownerControl read status]
+        set signal [dict get $status signal]
+        list $reason [dict get $status state] [dict get $status modelCreates] \
+            [expr {[dict get $signal requested] > 0 &&
+                [dict get $signal loadObserved] >= [dict get $signal requested] &&
+                [dict get $signal loadReturned] >= [dict get $signal loadObserved]}]
+    } -result {loadPoll unloaded 0 1}
+
+    test resident-1.11 {incompatible load recipe receives separate object and unpack profile} -body {
+        set read [finish [submit $readKind generate $prompt] ok read]
+        set state [$executor ownerControl read status]
+        resources readReplicaIdle
+        $executor ownerControl read unload [expr {[::tclllama::execution::now] + 5000}]
+        await {[dict get [$executor ownerControl read status] state] eq "unloaded"}
+        set unloaded [$executor ownerControl read status]
+        list [expr {[textResult $read] eq [textResult $first]}] \
+            [expr {[dict get $state identity] ne [dict get $firstState identity]}] \
+            [dict get $state modelCreates] [dict get $unloaded modelFrees]
+    } -result {1 1 1 1}
+
+    test resident-1.12 {explicit unload is idempotent, drops mmap and permits reload} -body {
+        set pending [$executor ownerControl main unload]
+        set rejected [catch {$executor ownerControl main unload}]
+        await {[dict get [$executor ownerControl main status] state] eq "unloaded"}
+        set gone [$executor ownerControl main status]
+        puts [list unload $gone]
+        set sample [resources mainUnloaded]
+        $executor ownerControl main unload
+        set queued [submit $kind generate $prompt]
+        set held [expr {[dict get [$executor status $queued] admission] eq "queued"}]
+        set result [finish $queued ok main]
+        set reloaded [$executor ownerControl main status]
+        list [dict get $pending state] $rejected $held [dict get $gone state] \
+            [dict get $reloaded modelFrees] [dict get $sample maps $::textModel count] \
+            [dict get $reloaded modelCreates] [dict get $reloaded object] \
+            [expr {[textResult $result] eq [textResult $first]}]
+    } -result {unloading 1 1 unloaded 1 1 2 2 1}
+
+    test resident-1.13 {retired generations and duplicate tokens do not release a current lease} -body {
+        set child [interp create]
+        try {
+            interp eval $child [list set auto_path $::auto_path]
+            interp eval $child {
+                package require -exact tclllama::resident 0.1.0
+                ::tclllama::resident::configure {identity fixture} [list string length]
+                set token {owner main generation 2 epoch fixture id 9}
+                dict set ::tclllama::resident::state lease $token
+                set stale [dict replace $token generation 1]
+                list [::tclllama::resident::release $stale] \
+                    [::tclllama::resident::settled] [::tclllama::resident::release $token] \
+                    [::tclllama::resident::release $token] [::tclllama::resident::settled]
+            }
+        } finally {
+            interp delete $child
+        }
+    } -result {0 0 1 0 1}
+
+    test resident-1.14 {repeated cycles keep only one model and leave no live contexts} -body {
+        set initial [$executor ownerControl main status]
+        set result 1
+        for {set index 0} {$index < 10} {incr index} {
+            set generated [finish [submit $kind generate $prompt {maxTokens 2}] ok main]
+            set state [$executor ownerControl main status]
+            if {[dict get $state modelCreates] != [dict get $initial modelCreates] ||
+                    [dict get $state object] != [dict get $initial object] ||
+                    [dict get $state contextCreates] - [dict get $initial contextCreates] != $index + 1} {
+                set result 0
+            }
+        }
+        set result
+    } -result 1
+
+    test resident-1.15 {close with live residents and active work releases maps, owners and mailboxes} -body {
+        set id [submit $kind generate $prompt {stream 1} {initialBytes 0 initialEvents 0} block]
+        await {[dict get [$executor status $id] lastStage] eq "beforeDelta"}
+        $executor close cancel 0
+        set reason [finish $id cancelled]
+        await {[dict get [$executor info] state] eq "closed"}
+        $executor destroy
+        set final [resources afterClose]
+        list $reason [dict size [dict get $final maps]] [dict get $final weightFds] \
+            [expr {[lsort [thread::names]] eq $threadsBaseline}] \
+            [expr {[lsort [tsv::names]] eq $mailboxesBaseline}] \
+            [expr {[dict get $final fds] <= $fdBaseline}]
+    } -result {executorClose 0 0 1 1 1}
+}
+::tcltest::removeDirectory $::residentTest::catalogRoot
+set failed $::tcltest::numTests(Failed)
+::tcltest::cleanupTests
+exit [expr {$failed != 0}]

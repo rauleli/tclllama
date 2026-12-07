@@ -2579,23 +2579,304 @@ struct TokenBatch {
 
 
 /**
+ * @brief Job cancellation state shared by the submitting interpreter and engine.
+ * The registry is keyed by a copied transport correlation value. Neither Tcl nor
+ * the transport receives an address. Engine callbacks touch only the atomics.
+ */
+struct ExecutionSignal {
+    Tcl_Interp *creator; ///< Submitting interpreter, compared under the registry lock.
+    std::atomic<int64_t> requested{0}; ///< First request in ggml monotonic microseconds.
+    std::atomic<int64_t> observed{0}; ///< First CPU graph abort observation.
+    std::atomic<int64_t> returned{0}; ///< Return from the observed graph and synchronization.
+    std::atomic<int64_t> load_observed{0}; ///< Loader progress hook declined more work.
+    std::atomic<int64_t> load_returned{0}; ///< Model-load return after observation.
+};
+
+static std::mutex execution_signals_mutex;
+static std::map<std::string, std::shared_ptr<ExecutionSignal>> execution_signals;
+static const char execution_signal_owner_key[] = "tclllama.execution.signalOwner";
+
+/**
+ * @brief Erase active registry entries when their creator interpreter is deleted.
+ * @param[in] cd Unused.
+ * @param[in] interp Registry entry creator.
+ * Attached work retains its own reference until its native operation has unwound.
+ */
+static void DeleteExecutionSignals(ClientData, Tcl_Interp *interp) {
+    std::lock_guard<std::mutex> lock(execution_signals_mutex);
+    for (auto it = execution_signals.begin(); it != execution_signals.end();) {
+        if (it->second->creator == interp) {
+            it = execution_signals.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+/**
+ * @brief Manage an internal cancellation cell using a copied correlation key.
+ * @param[in] cd Unused.
+ * @param[in,out] interp Creator or caller of a lifecycle operation.
+ * @param[in] objc Three words.
+ * @param[in,out] objv Command, operation and correlation key.
+ * @retval TCL_OK Create, request, or release succeeded. Release returns timing values.
+ * @retval TCL_ERROR Invalid arguments, unknown key, conflicting key or foreign creator.
+ * Only the creator can request or release the signal. Release removes the registry
+ * reference. It can race with engine observation because attached scopes retain it.
+ */
+static int Llama_ExecutionSignal_Cmd(
+    ClientData, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) try {
+    if (objc != 3) {
+        Tcl_WrongNumArgs(interp, 1, objv, "create|request|release correlation");
+        return TCL_ERROR;
+    }
+    int length = 0;
+    const char *key_bytes = Tcl_GetStringFromObj(objv[2], &length);
+    const std::string action(Tcl_GetString(objv[1]));
+    if (length <= 0 || length > 256) {
+        Tcl_SetObjResult(interp, Tcl_NewStringObj("Invalid signal correlation", -1));
+        return TCL_ERROR;
+    }
+    const std::string key(key_bytes, length);
+    std::lock_guard<std::mutex> lock(execution_signals_mutex);
+    const auto it = execution_signals.find(key);
+    if (action == "create" && it == execution_signals.end() &&
+        execution_signals.size() < 1024) {
+        auto signal = std::make_shared<ExecutionSignal>();
+        signal->creator = interp;
+        execution_signals.emplace(key, std::move(signal));
+        if (!Tcl_GetAssocData(interp, execution_signal_owner_key, nullptr)) {
+            Tcl_SetAssocData(interp, execution_signal_owner_key, DeleteExecutionSignals, interp);
+        }
+        return TCL_OK;
+    }
+    if (it != execution_signals.end() && it->second->creator == interp) {
+        auto &signal = *it->second;
+        if (action == "request") {
+            int64_t unset = 0;
+            signal.requested.compare_exchange_strong(unset, ggml_time_us());
+            return TCL_OK;
+        }
+        if (action == "release") {
+            Tcl_Obj *times[] = {Tcl_NewWideIntObj(signal.requested.load()),
+                Tcl_NewWideIntObj(signal.observed.load()), Tcl_NewWideIntObj(signal.returned.load()),
+                Tcl_NewWideIntObj(signal.load_observed.load()),
+                Tcl_NewWideIntObj(signal.load_returned.load())};
+            Tcl_SetObjResult(interp, Tcl_NewListObj(5, times));
+            execution_signals.erase(it);
+            return TCL_OK;
+        }
+    }
+    Tcl_SetObjResult(interp, Tcl_NewStringObj("Invalid signal action, owner or state", -1));
+    Tcl_SetErrorCode(interp, "TCLLLAMA", "EXECUTION", "SIGNAL", nullptr);
+    return TCL_ERROR;
+} catch (const std::exception &) {
+    Tcl_SetObjResult(interp, Tcl_NewStringObj("Could not manage execution signal", -1));
+    return TCL_ERROR;
+}
+
+/**
+ * @brief Observe cancellation on a CPU graph thread using atomics only.
+ * @param[in,out] data Borrowed cell retained by the invoking scope.
+ * @return Whether the engine should abort its graph.
+ */
+static bool AbortExecutionGraph(void *data) {
+    auto *signal = static_cast<ExecutionSignal *>(data);
+    if (!signal->requested.load()) {
+        return false;
+    }
+    int64_t unset = 0;
+    signal->observed.compare_exchange_strong(unset, ggml_time_us());
+    return true;
+}
+
+/**
+ * @brief Stack-owned checkpoint policy for a trusted disposable invocation.
+ * The interpreter association borrows this frame only during command evaluation.
+ * The loader callback borrows it synchronously for the pinned CPU load path.
+ */
+struct ExecutionCheckpoint {
+    Tcl_Interp *interp; ///< Owning interpreter.
+    Tcl_ThreadId thread; ///< Interpreter thread allowed to call Tcl.
+    Tcl_Obj *prefix; ///< Borrowed command prefix, retained by the outer Tcl invocation.
+    bool stopped; ///< Sticky false or failed callback.
+    bool polling; ///< Prevent recursive callback execution.
+    std::shared_ptr<ExecutionSignal> signal; ///< Keeps engine callback data alive.
+};
+
+static const char execution_checkpoint_key[] = "tclllama.execution.checkpoint";
+
+/**
+ * @brief Poll a trusted callback at a synchronous engine boundary.
+ * @param[in,out] scope Scoped policy, or null for ordinary binding calls.
+ * @param[in] phase Static stage name supplied by the binding.
+ * @return Whether the native operation may continue.
+ * The callback receives the phase and returns a boolean. Tcl result and options
+ * from the native invocation survive the poll. An off-thread call fails closed
+ * without accessing Tcl or mutating the scope.
+ */
+static bool PollExecutionCheckpoint(ExecutionCheckpoint *scope, const char *phase) {
+    if (!scope) {
+        return true;
+    }
+    if (Tcl_GetCurrentThread() != scope->thread) {
+        return false;
+    }
+    if (scope->stopped || scope->polling || Tcl_InterpDeleted(scope->interp)) {
+        return false;
+    }
+    Tcl_Interp *interp = scope->interp;
+    Tcl_InterpState saved = Tcl_SaveInterpState(interp, TCL_OK);
+    Tcl_Obj *command = Tcl_DuplicateObj(scope->prefix);
+    Tcl_IncrRefCount(command);
+    scope->polling = true;
+    Tcl_ListObjAppendElement(interp, command, Tcl_NewStringObj(phase, -1));
+    int count = 0;
+    Tcl_Obj **words = nullptr;
+    int keep = 0;
+    if (Tcl_ListObjGetElements(interp, command, &count, &words) == TCL_OK &&
+        Tcl_EvalObjv(interp, count, words, TCL_EVAL_GLOBAL) == TCL_OK) {
+        if (Tcl_GetBooleanFromObj(interp, Tcl_GetObjResult(interp), &keep) != TCL_OK) {
+            keep = 0;
+        }
+    }
+    scope->polling = false;
+    scope->stopped = !keep || Tcl_InterpDeleted(interp);
+    Tcl_DecrRefCount(command);
+    Tcl_RestoreInterpState(interp, saved);
+    return !scope->stopped;
+}
+
+/**
+ * @brief Poll the current interpreter's disposable invocation, if any.
+ * @param[in,out] interp Owning Tcl interpreter on its original thread.
+ * @param[in] phase Static stage name.
+ * @return Whether evaluation may continue.
+ */
+bool tclllama_execution_checkpoint(Tcl_Interp *interp, const char *phase) {
+    auto *scope = static_cast<ExecutionCheckpoint *>(
+        Tcl_GetAssocData(interp, execution_checkpoint_key, nullptr));
+    return PollExecutionCheckpoint(scope, phase);
+}
+
+/**
+ * @brief Bridge the pinned synchronous model loader progress hook.
+ * @param[in] progress Tensor-loading fraction (unused).
+ * @param[in,out] data Borrowed ExecutionCheckpoint for this load.
+ * @return False to request loader cancellation.
+ */
+static bool ExecutionLoadProgress(float, void *data) {
+    auto *scope = static_cast<ExecutionCheckpoint *>(data);
+    const bool keep = PollExecutionCheckpoint(scope, "loadPoll");
+    if (!keep && Tcl_GetCurrentThread() == scope->thread && scope->signal) {
+        int64_t unset = 0;
+        scope->signal->load_observed.compare_exchange_strong(unset, ggml_time_us());
+    }
+    return keep;
+}
+
+/**
+ * @brief Invoke trusted command words with temporary engine checkpoints.
+ * @param[in] cd Unused.
+ * @param[in,out] interp Owner of the invocation and checkpoint.
+ * @param[in] objc Three or four command words.
+ * @param[in,out] objv Command, checkpoint prefix, invocation prefix and optional correlation.
+ * @retval TCL_OK Forwarded result when the invocation succeeds.
+ * @retval TCL_ERROR Invalid or nested scope, cancelled scope, or forwarded error.
+ * @pre The caller uses only disposable native resources in the invocation.
+ * A checkpoint must avoid reentering the binding and must return a boolean.
+ */
+static int Llama_ExecutionScope_Cmd(
+    ClientData, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) try {
+    if (objc != 3 && objc != 4) {
+        Tcl_WrongNumArgs(interp, 1, objv, "checkpointPrefix invocation ?correlation?");
+        return TCL_ERROR;
+    }
+    int prefix_size = 0;
+    int count = 0;
+    Tcl_Obj **words = nullptr;
+    if (Tcl_ListObjLength(interp, objv[1], &prefix_size) != TCL_OK ||
+        Tcl_ListObjGetElements(interp, objv[2], &count, &words) != TCL_OK) {
+        return TCL_ERROR;
+    }
+    if (!prefix_size || !count || Tcl_GetAssocData(interp, execution_checkpoint_key, nullptr)) {
+        Tcl_SetObjResult(interp, Tcl_NewStringObj("Invalid or nested execution scope", -1));
+        Tcl_SetErrorCode(interp, "TCLLLAMA", "EXECUTION", "SCOPE", nullptr);
+        return TCL_ERROR;
+    }
+    ExecutionCheckpoint scope{interp, Tcl_GetCurrentThread(), objv[1], false, false, {}};
+    if (objc == 4) {
+        int length = 0;
+        const char *key = Tcl_GetStringFromObj(objv[3], &length);
+        if (length <= 0 || length > 256) {
+            Tcl_SetObjResult(interp, Tcl_NewStringObj("Invalid signal correlation", -1));
+            return TCL_ERROR;
+        }
+        std::lock_guard<std::mutex> lock(execution_signals_mutex);
+        const auto it = execution_signals.find(std::string(key, length));
+        if (it == execution_signals.end()) {
+            Tcl_SetObjResult(interp, Tcl_NewStringObj("Execution signal is unavailable", -1));
+            return TCL_ERROR;
+        }
+        scope.signal = it->second;
+    }
+    Tcl_Preserve(interp);
+    Tcl_SetAssocData(interp, execution_checkpoint_key, nullptr, &scope);
+    const int code = Tcl_EvalObjv(interp, count, words, TCL_EVAL_GLOBAL);
+    Tcl_DeleteAssocData(interp, execution_checkpoint_key);
+    if (scope.stopped) {
+        Tcl_SetObjResult(interp, Tcl_NewStringObj("Native execution checkpoint stopped", -1));
+        Tcl_SetErrorCode(interp, "TCLLLAMA", "EXECUTION", "STOPPED", nullptr);
+    }
+    Tcl_Release(interp);
+    return scope.stopped ? TCL_ERROR : code;
+} catch (const std::exception &) {
+    Tcl_SetObjResult(interp, Tcl_NewStringObj("Could not prepare execution scope", -1));
+    return TCL_ERROR;
+}
+
+/**
  * @brief Submit a borrowed batch to the selected native evaluator.
  * @param[in,out] state Live handle supplying the context and owning interpreter.
  * @param[in] batch Prepared native batch, whose arrays stay live during the call.
  * @param[in] encode Use the encoder when true, otherwise the decoder.
- * @return Native status, or a negative failure status if the engine throws.
+ * @param[in] phase Stage name for plan, prompt and token evaluations.
+ * @return Native status, or a negative status if evaluation fails or is stopped.
  * Each caller applies its existing recovery policy for a failed evaluation.
  */
-static int EvaluateBatch(LlamaState *state, llama_batch batch, bool encode = false) {
+static int EvaluateBatch(
+    LlamaState *state, llama_batch batch, bool encode = false, const char *phase = "prefill") {
+    const char *enter = encode ? "embeddingEncodeEnter" : phase;
+    if (!tclllama_execution_checkpoint(state->interp, enter)) {
+        return -1;
+    }
 #ifdef TCLLLAMA_TESTING
     if (TestProbeState *probes = GetTestProbeState(state->interp))
         ++probes->batch_calls;
 #endif
-    try {
-        return encode ? llama_encode(state->ctx, batch) : llama_decode(state->ctx, batch);
-    } catch (const std::exception &) {
-        return -1;
+    auto *scope = static_cast<ExecutionCheckpoint *>(
+        Tcl_GetAssocData(state->interp, execution_checkpoint_key, nullptr));
+    ExecutionSignal *signal = scope && scope->signal ? scope->signal.get() : nullptr;
+    if (signal) {
+        llama_set_abort_callback(state->ctx, AbortExecutionGraph, signal);
     }
+    int status = -1;
+    try {
+        status = encode ? llama_encode(state->ctx, batch) : llama_decode(state->ctx, batch);
+        if (signal) {
+            llama_synchronize(state->ctx);
+        }
+    } catch (const std::exception &) {
+        status = -1;
+    }
+    if (signal) {
+        llama_set_abort_callback(state->ctx, nullptr, nullptr);
+        if (signal->observed.load()) {
+            int64_t unset = 0;
+            signal->returned.compare_exchange_strong(unset, ggml_time_us());
+        }
+    }
+    return tclllama_execution_checkpoint(state->interp, "batchReturn") ? status : -1;
 }
 
 /**
@@ -2612,7 +2893,7 @@ static int DecodeToken(
     llama_seq_id *row = &sequence;
     int8_t output = 1;
     llama_batch batch = {1, &token, NULL, &position, &count, &row, &output};
-    return EvaluateBatch(state, batch);
+    return EvaluateBatch(state, batch, false, "decodeEnter");
 }
 
 /**
@@ -8927,14 +9208,32 @@ static LlamaModelOwner *LoadModelOwner(
     if(options.load_mode>=-1)params.load_mode=(llama_load_mode)options.load_mode;
     if(options.lazy_mode>=0)params.lazy_mode=(llama_lazy_mode)options.lazy_mode;
     if (options.check_tensors >= 0) params.check_tensors = options.check_tensors;
+    auto *scope = static_cast<ExecutionCheckpoint *>(
+        Tcl_GetAssocData(interp, execution_checkpoint_key, nullptr));
+    if (!PollExecutionCheckpoint(scope, "loadEnter")) {
+        return nullptr;
+    }
+    if (scope) {
+        params.progress_callback = ExecutionLoadProgress;
+        params.progress_callback_user_data = scope;
+    }
     const int64_t start_load = ggml_time_us();
-    struct llama_model *model = llama_model_load_from_file(model_path, params);
-    owner->load_us = ggml_time_us() - start_load;
+    std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+        llama_model_load_from_file(model_path, params), llama_model_free);
+    const int64_t returned_at = ggml_time_us();
+    owner->load_us = returned_at - start_load;
+    if (scope && scope->signal && scope->signal->load_observed.load()) {
+        scope->signal->load_returned.store(returned_at);
+    }
+    const bool keep = PollExecutionCheckpoint(scope, "loadReturn");
+    if (!keep) {
+        return nullptr;
+    }
     if (!model) {
         Tcl_SetObjResult(interp, Tcl_NewStringObj("Failed to load model", -1));
         return NULL;
     }
-    owner->model=model;
+    owner->model = model.release();
     return owner.release();
     }catch(const std::exception &error){
         Tcl_SetObjResult(interp,Tcl_NewStringObj(error.what(),-1));return NULL;
@@ -9547,7 +9846,7 @@ static int Llama_Embed_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj 
         ++probes->embedding_calls;
 #endif
     int native_status =
-        EvaluateBatch(state, batch, use_encoder);
+        EvaluateBatch(state, batch, use_encoder, "embeddingEnter");
 
     // --- P5. Copy native data, validate and normalize values, and publish a Tcl vector
     std::vector<float> output;
@@ -9895,7 +10194,7 @@ static int Llama_EmbedBatch_Cmd(
         ++probes->embedding_calls;
 #endif
     const int native_status =
-        EvaluateBatch(state, batch, use_encoder);
+        EvaluateBatch(state, batch, use_encoder, "embeddingEnter");
     if (native_status != 0) {
         Tcl_SetObjResult(interp,
             Tcl_ObjPrintf("native embedding batch evaluation failed (status %d)", native_status));
@@ -13037,6 +13336,8 @@ static const PackageCommand package_commands[] = {
     {"::llama::init", Llama_Init_Cmd},
     {"::llama::free", Llama_Free_Cmd},
     {"::llama::model_load", Llama_ModelLoad_Cmd},
+    {"::llama::execution_scope", Llama_ExecutionScope_Cmd},
+    {"::llama::execution_signal", Llama_ExecutionSignal_Cmd},
     {"::llama::model_free", Llama_ModelFree_Cmd},
     {"::llama::context_create", Llama_ContextCreate_Cmd},
     {"::llama::embedding_context_create", Llama_EmbeddingContextCreate_Cmd},

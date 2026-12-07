@@ -20,6 +20,9 @@ that the consolidated public release has been published.
 
 ### Added
 
+- Provide an opt-in CPU resident model profile for Thread owners, with
+  verified artifact identity, explicit unloading and job-scoped contexts.
+
 - Add opt-in preselection token logprobs to ordinary generation and legacy
   chat, with byte pieces, bounded alternatives, and a per-sample callback.
 - Native single-text embeddings through `llama::embedding_context_create` and

@@ -4,7 +4,7 @@
 # Module: Digest-addressed blob lookup and reception
 # License: MIT (repository LICENSE).
 # Description: Inspect local blob bytes and receive bounded binary streams.
-# Public API: ::tclllama::catalog::inspectBlob and ::tclllama::catalog::receiveBlob.
+# Public API: ::tclllama::catalog::inspectBlob, protectBlob and receiveBlob.
 # Dependencies: Tcl 8.6, catalog verification, registry SHA-256 and store transactions.
 # Files: Uses the selected store's blobs directory and reserved incoming stage.
 # Lifecycle: Each reception owns one writer lock, stage channel and digest context.
@@ -15,14 +15,14 @@
 ##########
 ## Namespace: ::tclllama::catalog
 ## Description: Blob operations for the catalog defined in model_catalog.tcl.
-## Public API: inspectBlob, receiveBlob.
+## Public API: inspectBlob, protectBlob, receiveBlob.
 ## Internal groups: Digest selection, callbacks and bounded reception.
 ## State: None retained between calls.
 ## Dependencies: Catalog verification, SHA-256 and the shared writer protocol.
 ## Lifecycle: Synchronous calls. Recover can retire a stage abandoned by a terminated writer.
 ## Restrictions: Cooperating writers use the same lock. No transport or manifest side effects.
 namespace eval ::tclllama::catalog {
-    namespace export inspectBlob receiveBlob
+    namespace export inspectBlob protectBlob receiveBlob
 }
 
 # ---------- Digest selection ----------
@@ -100,6 +100,52 @@ proc ::tclllama::catalog::inspectBlob {store digest {check existence} {expectedS
     return [dict merge [dict remove $checked size] \
         [dict create check $check expectedSize $expectedSize]]
 }
+
+##########
+# ::tclllama::catalog::protectBlob
+#
+# Description: Acquire shared protection before authenticating or using a local blob.
+# Syntax: ::tclllama::catalog::protectBlob store digest
+# Arguments: store - Value from openStore. digest - Canonical SHA-256 blob digest.
+# Returns: Open binary read channel holding shared protection. The caller owns it.
+# Errors: TCLLLAMA CATALOG NOT_FOUND, BUSY, PENDING, LOCK or storage errors.
+# Side effects: Briefly acquires the writer lock and retains only the blob lock on return.
+# Dependencies: Linux, util-linux flock and the trusted local store.
+# Preconditions: Verify the bytes after protection is acquired. Keep the channel open
+#    until verified cleanup of every use. Never unlock a duplicated description.
+# Processing flow:
+#    P1. Resolve the blob and exclude concurrent writers.
+#    P2. Open and lock the blob, then return the channel after releasing the writer.
+# Example: set protection [::tclllama::catalog::protectBlob $store $digest]
+proc ::tclllama::catalog::protectBlob {store digest} {
+    # --- P1. Exclude writers through the open and flock
+    set component [blobComponent $store $digest {}]
+    set path [dict get $component path]
+    set writer [::tclllamaStoreTxn::acquire [dict get $store root] 0 0]
+
+    # --- P2. Keep only a shared lock on the verified path type
+    set channel {}
+    try {
+        try {
+            if {[pathStat $path file] eq {}} {
+                throw {TCLLLAMA CATALOG NOT_FOUND} "protected blob is missing"
+            }
+            set channel [open $path rb]
+            if {![::tclllamaStoreTxn::tryFlock $channel -s]} {
+                throw {TCLLLAMA CATALOG BUSY} "blob is exclusively locked"
+            }
+        } finally {
+            close $writer
+        }
+    } on error {message options} {
+        if {$channel ne {}} {
+            close $channel
+        }
+        return -options $options $message
+    }
+    return $channel
+}
+
 
 # ---------- Binary reception ----------
 
