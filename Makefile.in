@@ -28,6 +28,7 @@ CPPFLAGS = @CPPFLAGS@
 LDFLAGS = @LDFLAGS@
 LIBS = @LIBS@
 CXX = @CXX@
+CC = @CC@
 SHLIB_LD = @SHLIB_LD@
 PKG_LIB_FILE = @PKG_LIB_FILE@
 
@@ -37,6 +38,7 @@ MTMD_INSTALL_FILES = LICENSE.stb-image LICENSE.miniaudio LICENSE.mtmd-sha256 LIC
 NATIVE_INSTALL_FILES = native-build.txt LICENSE.tclllama LICENSE.llama.cpp LICENSE.nlohmann-json $(MTMD_INSTALL_FILES)
 SHLIB = $(PKG_LIB_FILE)
 SHA256_SHLIB = sha256$(TCL_SHLIB_SUFFIX)
+HTTP_SOCKET_SHLIB = tclllama_http_socket$(TCL_SHLIB_SUFFIX)
 SHA256_FAULTS = $(BUILD_DIR)/sha256-faults
 SHA256_CXXFLAGS = $(CFLAGS) $(PKG_CFLAGS) -std=c++11 -pthread $(TCL_INCLUDE_SPEC)
 
@@ -80,9 +82,10 @@ LIBRARY_SCRIPTS = model_catalog.tcl catalog_blobs.tcl catalog_mutations.tcl \
     registry_client.tcl registry_wire.tcl registry_tls.tcl registry_sha256.tcl \
     registry_transaction.tcl ollama_registry.tcl \
     execution.tcl execution_thread.tcl execution_thread_owner.tcl execution_native.tcl \
-    model_resident.tcl resident_policy.tcl
+    model_resident.tcl resident_policy.tcl http_transport.tcl http_wire.tcl http_chunked.tcl \
+    json_codec.tcl application.tcl application_schema.tcl
 
-all: $(SHLIB) pkgIndex.tcl $(LIBRARY_SCRIPTS) sha256
+all: $(SHLIB) pkgIndex.tcl $(LIBRARY_SCRIPTS) $(HTTP_SOCKET_SHLIB) sha256
 
 $(LIBRARY_SCRIPTS): %: $(srcdir)/library/%
 	cp "$<" "$@"
@@ -91,6 +94,11 @@ sha256: $(SHA256_SHLIB)
 
 $(SHA256_SHLIB): $(BUILD_DIR)/sha256.o
 	$(CXX) -shared -pthread $(LDFLAGS) -o "$@" "$<" $(TCL_STUB_LIB_SPEC) -lcrypto
+
+$(HTTP_SOCKET_SHLIB): $(srcdir)/generic/http_socket.c Makefile
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(SHLIB_CFLAGS) $(TCL_INCLUDE_SPEC) \
+		-std=c11 -DUSE_TCL_STUBS -fvisibility=hidden -shared $(LDFLAGS) \
+		-o "$@" -x c "$<" -x none $(TCL_STUB_LIB_SPEC)
 
 test-sha256: sha256 $(SHA256_FAULTS)
 	$(TCLSH) "$(srcdir)/tests/sha256_load.test" "$(SHA256_SHLIB)" "$(SHA256_FAULTS)"
@@ -150,6 +158,7 @@ $(BUILD_DIR)/schema_adapter.o: $(srcdir)/generic/schema_adapter.cpp \
 install: all
 	install -d $(PKG_INSTALL_DIR)
 	install -m 755 $(SHLIB) $(PKG_INSTALL_DIR)/$(SHLIB)
+	install -m 755 $(HTTP_SOCKET_SHLIB) $(PKG_INSTALL_DIR)/$(HTTP_SOCKET_SHLIB)
 	install -m 755 $(SHA256_SHLIB) $(PKG_INSTALL_DIR)/$(SHA256_SHLIB)
 	install -m 644 pkgIndex.tcl $(PKG_INSTALL_DIR)/pkgIndex.tcl
 	install -m 644 $(srcdir)/library/*.tcl $(PKG_INSTALL_DIR)/
@@ -178,6 +187,7 @@ endif
 
 uninstall:
 	rm -f $(PKG_INSTALL_DIR)/$(SHLIB) $(PKG_INSTALL_DIR)/$(SHA256_SHLIB) $(PKG_INSTALL_DIR)/pkgIndex.tcl
+	rm -f $(PKG_INSTALL_DIR)/$(HTTP_SOCKET_SHLIB)
 	for file in $(srcdir)/library/*.tcl; do \
 		name=$${file##*/}; rm -f $(PKG_INSTALL_DIR)/$$name; \
 	done
@@ -188,7 +198,7 @@ clean:
 	rm -f $(OBJS) $(addprefix $(BUILD_DIR)/native-,$(addsuffix .o,$(SCHEMA_NAMES))) \
 		$(BUILD_DIR)/static_common.o $(BUILD_DIR)/chat_input.o $(BUILD_DIR)/chat_parser.o \
 		$(BUILD_DIR)/chat_render.o $(BUILD_DIR)/vision_media.o \
-		$(SHLIB) $(BUILD_DIR)/sha256.o $(SHA256_SHLIB) $(SHA256_FAULTS)
+		$(SHLIB) $(BUILD_DIR)/sha256.o $(SHA256_SHLIB) $(SHA256_FAULTS) $(HTTP_SOCKET_SHLIB)
 
 distclean: clean
 	rm -f Makefile pkgIndex.tcl $(LIBRARY_SCRIPTS) tclllama_version.h native-build.txt config.status config.log config.cache

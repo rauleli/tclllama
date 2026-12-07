@@ -142,6 +142,13 @@ byte window can leave an initial delta waiting until cancellation or a
 deadline. This contract grants credit for consumption and has no unsolicited
 credit operation.
 
+The HTTP application adapter is one consumer of this interface. It uses
+one data event at a time and acknowledges a delta only when the last
+fragment of its NDJSON record drains locally. It can detach a delivery
+while the job reservation remains charged. The result and terminal
+remain available through the existing control slots. See
+[X1 execution streams](APPLICATION.md#x1-execution-streams).
+
 The callback prefix receives one event argument in the creating interpreter
 from the supervisor timer. Tcl events are never delivered inline by
 `submit`, `credit`, `cancel` or `close`. Callbacks may reenter executor

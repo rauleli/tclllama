@@ -46,8 +46,12 @@ for the joint tclllama and `tclllama-server` release.
 
 The TEA install and the local development build both place the Tcl catalog
 beside the package index. The catalog requires Tcl 8.6 and `rl_json` 0.15.7
-or a compatible 0.x release. The matrix uses `rl_json` 0.15.7 and 0.17.8
-with native SHA-256 2.0 and Tcllib SHA-256 1.0.4. To exercise the installed
+or a compatible 0.x release. The current development environment uses
+`rl_json` 0.17.8. The producer deliberately selected 0.15.7 before
+Tcl-Llama, and the matrix retains it as a historical compatibility
+profile. Dependency updates prefer recent stable releases after deliberate
+selection and verification. The matrix exercises native SHA-256 2.0
+and Tcllib SHA-256 1.0.4. To exercise the installed
 package with isolated fixture stores,
 point `TCLLIBPATH` at the package directory.
 

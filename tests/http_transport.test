@@ -1,0 +1,934 @@
+# ========================================================================
+# http_transport.test
+# Project: Tcl-Llama
+# Module: HTTP transport contract tests
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Exercise parser boundaries, independent listeners and response state.
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcl test suite.
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, tcltest and IPv4 loopback.
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Sources the HTTP library unless HTTP_PACKAGE_DIR selects a package directory.
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh tests/http_transport.test
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    Open synthetic clients, pump the notifier, then close and forget listeners.
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Uses no application packages or external services.
+# ========================================================================
+
+package require Tcl 8.6
+package require tcltest 2
+if {[info exists ::env(HTTP_PACKAGE_DIR)]} {
+    lappend auto_path $::env(HTTP_PACKAGE_DIR)
+    package require -exact tclllama::http 0.1.0
+} else {
+    source [file join [file dirname [info script]] .. library http_transport.tcl]
+}
+namespace import ::tcltest::test
+
+##########
+##########
+## Namespace: ::httpTest
+## Description: Loopback fixture and raw response assertions.
+## Public API: None.
+## Internal groups: Wait loop, application callbacks and wire helpers.
+## State: Test observations, elapsed timer flag and per-case payload.
+## Dependencies: Tcl 8.6, tcltest and tclllama::http.
+## Lifecycle: Cases allocate private listeners and use cleanup to release them.
+## Restrictions: Synthetic loopback traffic only.
+namespace eval ::httpTest {
+    namespace export
+    variable requestData {}
+    variable results {}
+    variable events {}
+    variable ready 0
+    variable timeout 0
+    variable choice echo
+}
+
+##########
+# ::httpTest::pause
+#
+# Description: Allow one iteration of all Tcl notifier sources before continuing.
+# Syntax: ::httpTest::pause ms
+# Arguments: ms - Milliseconds before wakeup.
+# Returns: Empty string.
+# Errors: None expected.
+# Side effects: Runs the test notifier, outside all transport callbacks.
+proc ::httpTest::pause {ms} {
+    variable timeout
+    after $ms {set ::httpTest::timeout 1}
+    vwait ::httpTest::timeout
+    return {}
+}
+
+##########
+# ::httpTest::observe
+#
+# Description: Record transition ordering and optionally stop during dispatch or request end.
+# Syntax: ::httpTest::observe listener event id detail
+# Arguments: listener and id - Callback identities; event - Name; detail - Event value.
+# Returns: Empty string.
+# Errors: Propagates stop errors to the observer guard.
+# Side effects: Appends observations and may stop the listener.
+# Execution cycle: Runs synchronously after the transport transition is recorded.
+proc ::httpTest::observe {listener event id detail} {
+    variable events
+    variable choice
+    lappend events [list $listener $event $id $detail]
+    if {($choice eq "stop" && $event eq "dispatched")
+        || ($choice eq "stopOnEnd" && $event eq "ended")} {
+        ::tclllama::http::stop $listener
+    }
+    return {}
+}
+
+##########
+# ::httpTest::credit
+#
+# Description: Count a delivered credit callback.
+# Syntax: ::httpTest::credit listener id
+# Arguments: listener and id - Callback identities.
+# Returns: Empty string.
+# Errors: None expected.
+# Side effects: Increments a test counter.
+# Execution cycle: Runs from the transport's deferred credit timer.
+proc ::httpTest::credit {listener id} {
+    variable ready
+    incr ready
+    return {}
+}
+
+##########
+# ::httpTest::handle
+#
+# Description: Drive one of the configured synthetic responses.
+# Syntax: ::httpTest::handle request
+# Arguments: request - Validated request dictionary.
+# Returns: Empty string or the test branch result.
+# Errors: Some branches deliberately raise an application error.
+# Side effects: Records requests and invokes the selected response operations.
+# Execution cycle: Runs synchronously with validated request delivery.
+proc ::httpTest::handle {request} {
+    variable requestData
+    variable choice
+    variable results
+    set requestData $request
+    set listener [dict get $request listener]
+    set id [dict get $request id]
+    switch -- $choice {
+        echo {
+            ::tclllama::http::respond $listener $id 200 {} [dict get $request body]
+        }
+        head {
+            ::tclllama::http::respond $listener $id 200 {} abc
+        }
+        noContent {
+            ::tclllama::http::respond $listener $id 204 {} {}
+        }
+        reset {
+            ::tclllama::http::respond $listener $id 205 {} {}
+        }
+        notModified {
+            ::tclllama::http::respond $listener $id 304 {} {}
+        }
+        invalidNoContent {
+            ::tclllama::http::respond $listener $id 204 {} abc
+        }
+        stageError {
+            ::tclllama::http::beginStream $listener $id 202 {X-Uncommitted value}
+            ::tclllama::http::onCredit $listener $id ::httpTest::credit
+            error "synthetic error before commitment"
+        }
+        postError {
+            ::tclllama::http::beginStream $listener $id 201 {X-Committed value}
+            ::tclllama::http::send $listener $id xyz
+            error "synthetic error after commitment"
+        }
+        emptyStream {
+            lappend results [::tclllama::http::beginStream $listener $id 202 {}]
+            lappend results [::tclllama::http::finish $listener $id]
+            lappend results [::tclllama::http::finish $listener $id]
+        }
+        defer {
+            ::tclllama::http::beginStream $listener $id 200 {}
+            lappend results [catch {
+                ::tclllama::http::onCredit $listener $id [list ::httpTest::credit [string repeat x 4096]]
+            }]
+            lappend results [::tclllama::http::onCredit $listener $id ::httpTest::credit]
+            lappend results [catch {::tclllama::http::onCredit $listener $id ::httpTest::credit}]
+        }
+        streamTimeout {
+            ::tclllama::http::beginStream $listener $id 200 {}
+            ::tclllama::http::send $listener $id a
+        }
+        wait {}
+    }
+    return {}
+}
+
+##########
+# ::httpTest::openClient
+#
+# Description: Connect one nonblocking binary client to a started listener.
+# Syntax: ::httpTest::openClient listener
+# Arguments: listener - Listener identity.
+# Returns: Client-side channel.
+# Errors: Socket errors propagate.
+# Side effects: Opens and configures a test channel.
+proc ::httpTest::openClient {listener} {
+    set port [dict get [::tclllama::http::info $listener] port]
+    set client [socket 127.0.0.1 $port]
+    chan configure $client -blocking 0 -translation binary -buffering none
+    return $client
+}
+
+##########
+# ::httpTest::readResponse
+#
+# Description: Read raw response bytes through EOF.
+# Syntax: ::httpTest::readResponse client
+# Arguments: client - Test channel.
+# Returns: Binary Tcl value.
+# Errors: Test times out if the peer fails to close.
+# Side effects: Pumps the notifier outside transport callbacks.
+proc ::httpTest::readResponse {client} {
+    set response {}
+    for {set attempt 0} {$attempt < 700} {incr attempt} {
+        append response [read $client]
+        if {[eof $client]} {
+            return [binary format a* $response]
+        }
+        pause 2
+    }
+    error "response did not reach EOF"
+}
+
+##########
+# ::httpTest::cleanup
+#
+# Description: Release test channels and listener state.
+# Syntax: ::httpTest::cleanup listener clients
+# Arguments: listener - Test listener ID; clients - List of optional open channels.
+# Returns: Empty string.
+# Errors: Fails if an admitted peer is not released.
+# Side effects: Closes clients, stops admission, pumps the notifier and forgets the listener.
+proc ::httpTest::cleanup {listener clients} {
+    foreach client $clients {
+        close $client
+    }
+    ::tclllama::http::stop $listener
+    for {set attempt 0} {$attempt < 200} {incr attempt} {
+        if {![dict get [::tclllama::http::info $listener] occupied]} {
+            ::tclllama::http::forget $listener
+            return {}
+        }
+        pause 2
+    }
+    error "listener still occupies slots"
+}
+
+##########
+# ::httpTest::exchange
+#
+# Description: Send a single request in zero or more fragments and read raw output.
+# Syntax: ::httpTest::exchange mode fragments {limits {}}
+# Arguments: mode - Synthetic response branch; fragments - Binary pieces; limits - Overrides.
+# Returns: HTTP wire bytes through EOF.
+# Errors: Connection or fixture errors propagate.
+# Side effects: Creates and cleans up one listener and client.
+proc ::httpTest::exchange {mode fragments {limits {}}} {
+    variable choice
+    variable results
+    variable events
+    variable ready
+    set choice $mode
+    set results {}
+    set events {}
+    set ready 0
+    set listener [::tclllama::http::listen ::httpTest::handle \
+        [dict merge {eventCmd ::httpTest::observe maxRequests 1} $limits]]
+    set client [openClient $listener]
+    try {
+        foreach piece $fragments {
+            puts -nonewline $client $piece
+            pause 2
+        }
+        return [readResponse $client]
+    } finally {
+        cleanup $listener [list $client]
+    }
+}
+
+##########
+# ::httpTest::withoutDate
+#
+# Description: Remove the variable Date line to compare deterministic wire bytes.
+# Syntax: ::httpTest::withoutDate response
+# Arguments: response - Raw HTTP response bytes.
+# Returns: Remaining response bytes.
+# Errors: None expected.
+# Side effects: None.
+proc ::httpTest::withoutDate {response} {
+    return [regsub {(^HTTP/1\.1 [^\r\n]+\r\n)Date: [^\r\n]+\r\n} $response {\1}]
+}
+
+set timerBaseline [lsort [after info]]
+set basic "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"
+
+test http_transport-1.1 {all octets and header collection survive fragmentation} -body {
+    set octets {}
+    for {set byte 0} {$byte < 256} {incr byte} {
+        lappend octets $byte
+    }
+    set bytes [binary format c* $octets]
+    set head "POST /echo HTTP/1.1\r\nHost: localhost\r\nX-Foo: a\r\nx-foo: b\r\n"
+    set pieces [list PO [string range $head 2 18] [string range $head 19 end] \
+        "Content-Length: 00256\r\n" "\r" "\n" [string range $bytes 0 215] \
+        [string range $bytes 216 end]]
+    set wire [::httpTest::withoutDate [::httpTest::exchange echo $pieces]]
+    list [expr {$wire eq "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 256\r\n\r\n$bytes"}] \
+        [dict get $::httpTest::requestData headers]
+} -result {1 {{Host localhost} {X-Foo a} {x-foo b} {Content-Length 00256}}}
+
+test http_transport-1.2 {exact aggregate and body bounds and a one-byte excess} -body {
+    set body "\x00\r\n\xc3\xa9"
+    set head "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\n"
+    set cap [string length $head]
+    set statuses {}
+    foreach {limit allowed} [list $cap 5 [expr {$cap - 1}] 5 $cap 4] {
+        lappend statuses [lindex [split [::httpTest::exchange echo [list $head $body] \
+            [dict create header $limit body $allowed]]] 1]
+    }
+    set statuses
+} -result {200 431 413}
+
+test http_transport-1.3 {incomplete head with bare LF gets an immediate 400} -body {
+    lindex [::httpTest::exchange echo [list "GET / HTTP/1.1\n"] {headMs 2000}] 1
+} -result 400
+
+test http_transport-1.4 {HEAD preserves representation length but emits no body} -body {
+    ::httpTest::withoutDate [::httpTest::exchange head [list "HEAD / HTTP/1.1\r\nHost: localhost\r\n\r\n"]]
+} -result "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 3\r\n\r\n"
+
+test http_transport-1.5 {204 and 304 omit framing; 205 advertises zero; illegal body fails} -body {
+    set responses {}
+    foreach mode {noContent reset notModified invalidNoContent} {
+        lappend responses [::httpTest::withoutDate [::httpTest::exchange $mode [list $basic]]]
+    }
+    set responses
+} -result [list "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n" \
+    "HTTP/1.1 205 Reset Content\r\nConnection: close\r\nContent-Length: 0\r\n\r\n" \
+    "HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n" \
+    "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"]
+
+test http_transport-1.6 {staged head and pending credit disappear on precommit error} -body {
+    set wire [::httpTest::withoutDate [::httpTest::exchange stageError [list $basic]]]
+    list $::httpTest::ready $wire
+} -result [list 0 "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"]
+
+test http_transport-1.7 {postcommit error leaves the wire incomplete} -body {
+    ::httpTest::withoutDate [::httpTest::exchange postError [list $basic]]
+} -result "HTTP/1.1 201 Created\r\nConnection: close\r\nX-Committed: value\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nxyz\r\n"
+
+test http_transport-1.8 {empty stream commits one head and one terminator} -body {
+    set wire [::httpTest::withoutDate [::httpTest::exchange emptyStream [list $basic]]]
+    list $::httpTest::results $wire
+} -result [list {accepted accepted closed} \
+    "HTTP/1.1 202 Accepted\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"]
+
+test http_transport-1.9 {credit is one-shot and staging does not extend response deadline} -body {
+    set wire [::httpTest::exchange defer [list $basic] {responseMs 40}]
+    list $::httpTest::results $::httpTest::ready [lindex $wire 1]
+} -result {{1 accepted 1} 1 503}
+
+test http_transport-1.10 {observer may stop during dispatch before the application runs} -body {
+    set ::httpTest::requestData {}
+    set wire [::httpTest::exchange stop [list $basic]]
+    lmap event $::httpTest::events {lindex $event 1}
+} -result {accepted dispatched ended retired released}
+
+test http_transport-1.11 {affinity rejects a foreign or stale connection identity} -setup {
+    set ::httpTest::choice wait
+    set first [::tclllama::http::listen ::httpTest::handle {maxRequests 1}]
+    set second [::tclllama::http::listen ::httpTest::handle {maxRequests 1}]
+    set c1 [::httpTest::openClient $first]
+} -body {
+    puts -nonewline $c1 $basic
+    for {set attempt 0} {$attempt < 200} {incr attempt} {
+        if {[dict exists $::httpTest::requestData listener]
+            && [dict get $::httpTest::requestData listener] == $first} {
+            break
+        }
+        ::httpTest::pause 2
+    }
+    set id [dict get $::httpTest::requestData id]
+    set c2 [::httpTest::openClient $second]
+    puts -nonewline $c2 $basic
+    for {set attempt 0} {$attempt < 200} {incr attempt} {
+        if {[dict get $::httpTest::requestData listener] == $second} {
+            break
+        }
+        ::httpTest::pause 2
+    }
+    set next [dict get $::httpTest::requestData id]
+    ::tclllama::http::stop $first
+    list [expr {$next > $id}] [::tclllama::http::send $second $id x] \
+        [::tclllama::http::finish $first $id] \
+        [::tclllama::http::respond $second $next 200 {} {}] \
+        [lindex [::httpTest::readResponse $c2] 1]
+} -cleanup {
+    ::httpTest::cleanup $first [list $c1]
+    ::httpTest::cleanup $second [list $c2]
+} -result {1 closed closed accepted 200}
+
+test http_transport-1.12 {content is accepted only as bounded octets} -body {
+    list [::tclllama::http::octetLength [binary decode hex 000d0ac3a9ff] 6] \
+        [catch {::tclllama::http::octetLength "\u0100" 1}] \
+        [catch {::tclllama::http::octetLength "abcd" 3}]
+} -result {6 1 1}
+
+test http_transport-1.13 {absolute stream deadline retires without appending a terminator} -body {
+    set wire [::httpTest::withoutDate [::httpTest::exchange streamTimeout [list $basic] \
+        {streamMs 50}]]
+    set ended [lsearch -inline -index 1 $::httpTest::events ended]
+    list [string range $wire end-5 end] [lindex $ended 3 0]
+} -result [list "1\r\na\r\n" streamTimeout]
+
+test http_transport-1.14 {transport timers are gone after full listener shutdown} -body {
+    expr {[lsort [after info]] eq $timerBaseline}
+} -result 1
+
+
+# ---------- Chunked request ingress ----------
+
+set chunkHead "POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: ChUnKeD\r\n\r\n"
+set decoderInit ::tclllama::http::chunked::initialize
+set decoderFeed ::tclllama::http::chunked::feed
+set chunkDefaults $::tclllama::http::DEFAULTS
+
+test http_chunked-1.1 {every cut preserves data and returns the precise terminal boundary} -body {
+    set octets {}
+    for {set byte 0} {$byte < 256} {incr byte} {
+        lappend octets $byte
+    }
+    set payload [binary format H*a* 000d0af09f9880 [binary format c* $octets]]
+    set message "a ;flag; name = \"a;\\\"b\"\r\n"
+    append message [string range $payload 0 9] "\r\nA\r\n" [string range $payload 10 19]
+    append message "\r\nf3\r\n" [string range $payload 20 end]
+    append message "\r\n00;final=ok\r\nX-Trace: one\r\nx-trace:\t two\r\n\r\n"
+    set suffix [binary decode hex 00ff0d0a]
+    set length [string length $message]
+    set mismatches {}
+    for {set cut 0} {$cut <= $length} {incr cut} {
+        set decoder [{*}$decoderInit $chunkDefaults {}]
+        set body {}
+        set first [{*}$decoderFeed decoder body [string range $message 0 [expr {$cut - 1}]] 0]
+        set rest [string range $message $cut end]$suffix
+        set second [{*}$decoderFeed decoder body $rest 1]
+        if {$first != $cut || $first + $second != $length ||
+            [dict get $decoder stage] ne "complete" || $body ne $payload ||
+            [string range $rest $second end] ne $suffix} {
+            lappend mismatches $cut
+        }
+    }
+    set mismatches
+} -result {}
+
+test http_chunked-1.2 {every incomplete prefix reaches error at EOF} -body {
+    set wire "2;q=\"x\"\r\nab\r\n0\r\nX-Trace: ok\r\n\r\n"
+    set rejected 0
+    set stages {}
+    for {set cut 0} {$cut < [string length $wire]} {incr cut} {
+        set decoder [{*}$decoderInit $chunkDefaults {}]
+        set body {}
+        {*}$decoderFeed decoder body [string range $wire 0 [expr {$cut - 1}]] 0
+        lappend stages [dict get $decoder stage]
+        if {[catch {{*}$decoderFeed decoder body {} 1} message opts] &&
+            [dict get $opts -errorcode] eq {TCLLLAMA_HTTP REQUEST 400} &&
+            [dict get $decoder stage] eq "error" && $body eq {}} {
+            incr rejected
+        }
+    }
+    list [expr {$rejected == [string length $wire]}] [lsort -unique $stages]
+} -result {1 {data dataCR dataLF extension size sizeLF terminal trailerLF trailers}}
+
+foreach {case wire status} [list \
+    emptySize "\r\n" 400 sign "+1\r\n" 400 prefix "0x1\r\n" 400 \
+    sizeLF "1\n" 400 dataCR "1\r\nx!\n" 400 dataLF "1\r\nx\r!" 400 \
+    digits [string repeat f 250] 413 \
+    leadingZeroes "[string repeat 0 1023]0\r\n\r\n" 200 \
+    blankExt "1;\r\n" 400 trailingOWS "1 \r\n" 400 \
+    noName "1;=v\r\n" 400 noValue "1;e=\r\n" 400 badValue "1;e=a/b\r\n" 400 \
+    quote "1;e=\"abc\r\n" 400 quoteDEL "1;e=\"\x7f\"\r\n" 400 \
+    escapeControl "1;e=\"a\\\x00\"\r\n" 400 terminalExt "0;\r\n" 400 \
+    terminalDelimiter "0\rX" 400 trailerDelimiter "0\r\n\rX" 400 \
+    obsText "00;e=\"\x80\\\xff\";e=t\r\nX-Trace:\r\nX-TRACE: yes\r\n\r\n" 200 \
+    host "0\r\nhOsT: localhost\r\n\r\n" 400 \
+    framing "0\r\nContent-Length: 0\r\n\r\n" 400 \
+    routing "0\r\nForwarded: by=localhost\r\n\r\n" 400 \
+    media "0\r\nContent-Type: application/json\r\n\r\n" 400 \
+    auth "0\r\nAuthorization: example\r\n\r\n" 400 \
+    modifier "0\r\nIf-Match: example\r\n\r\n" 400 \
+    folding "0\r\nX-Trace: one\r\n two\r\n\r\n" 400 \
+    name "0\r\nX-Trace : one\r\n\r\n" 400 value "0\r\nX-Trace: \x00\r\n\r\n" 400] {
+    test http_chunked-grammar-1.$case {validate size, extension, delimiters and trailers} -body {
+        set decoder [{*}$decoderInit $chunkDefaults {}]
+        set body {}
+        if {[catch {{*}$decoderFeed decoder body $wire 1} message opts]} {
+            lindex [dict get $opts -errorcode] 2
+        } else {
+            expr {[dict get $decoder stage] eq "complete" ? 200 : 0}
+        }
+    } -result $status
+}
+
+foreach {limit exact exceeded wire errorStatus} [list \
+    requestChunk 2 1 "2\r\nab\r\n0\r\n\r\n" 413 \
+    body 3 2 "2\r\nab\r\n1\r\nc\r\n0\r\n\r\n" 413 \
+    chunkLine 5 4 "1;x=a\r\na\r\n0\r\n\r\n" 413 \
+    chunkCount 2 1 "1\r\na\r\n1\r\nb\r\n0\r\n\r\n" 413 \
+    chunkFraming 15 14 "1\r\na\r\n1\r\nb\r\n0\r\n\r\n" 413 \
+    trailerLine 4 3 "0\r\nX: a\r\n\r\n" 431 \
+    trailerFields 2 1 "0\r\nX: a\r\nx: b\r\n\r\n" 431 \
+    trailerBytes 8 7 "0\r\nX: a\r\n\r\n" 431] {
+    test http_chunked-limit-1.$limit {accept the exact limit and reject one octet or slot over} -body {
+        set results {}
+        foreach cap [list $exact $exceeded] {
+            lappend results [lindex [::httpTest::exchange echo [list $chunkHead$wire] \
+                [list $limit $cap]] 1]
+        }
+        set results
+    } -result [list 200 $errorStatus]
+}
+
+test http_chunked-limit-2.1 {maximum supported chunk and body fail one higher before data arrives} -body {
+    set maxima [dict replace $chunkDefaults requestChunk 16777216 body 16777216]
+    set decoder [{*}$decoderInit $maxima {}]
+    set body {}
+    {*}$decoderFeed decoder body "1000000\r\n" 0
+    set exact [list [dict get $decoder stage] [dict get $decoder remaining] $body]
+    set decoder [{*}$decoderInit $maxima {}]
+    catch {{*}$decoderFeed decoder body "1000001\r\n" 0} message opts
+    list $exact [dict get $opts -errorcode] $body
+} -result {{data 16777216 {}} {TCLLLAMA_HTTP REQUEST 413} {}}
+
+test http_chunked-limit-2.2 {zero quotas accept an empty terminal message only} -body {
+    set caps {body 0 requestChunk 0 chunkCount 0 trailerFields 0}
+    set statuses {}
+    foreach wire [list "0\r\n\r\n" "1\r\nx\r\n0\r\n\r\n" "0\r\nX: y\r\n\r\n"] {
+        lappend statuses [lindex [::httpTest::exchange echo [list $chunkHead$wire] $caps] 1]
+    }
+    set statuses
+} -result {200 413 431}
+
+foreach {case fields body status} [list \
+    both "Content-Length: 0\r\nTransfer-Encoding: chunked\r\n" {} 400 \
+    doubleLength "Content-Length: 0\r\nContent-Length: 0\r\n" {} 400 \
+    commaLength "Content-Length: 0,0\r\n" {} 400 \
+    doubleField "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n" {} 400 \
+    doubleCoding "Transfer-Encoding: chunked, chunked\r\n" {} 400 \
+    misplaced "Transfer-Encoding: chunked, gzip\r\n" {} 400 \
+    extra "Transfer-Encoding: gzip, chunked\r\n" {} 501 \
+    onlyCompression "Transfer-Encoding: gzip\r\n" {} 400 \
+    empty "Transfer-Encoding: ,chunked\r\n" {} 400 \
+    parameter "Transfer-Encoding: chunked;x=y\r\n" {} 400 \
+    expect "Transfer-Encoding: chunked\r\nExpect: 100-continue\r\n" {} 417 \
+    nominated "Connection: x-private\r\nTransfer-Encoding: chunked\r\n" \
+        "0\r\nX-Private: y\r\n\r\n" 400 \
+    remainder "Transfer-Encoding: chunked\r\n" "0\r\n\r\nGET /" 400] {
+    test http_chunked-wire-1.$case {reject invalid framing before any handler dispatch} -body {
+        set wire "POST /echo HTTP/1.1\r\nHost: localhost\r\n$fields\r\n$body"
+        set result [::httpTest::exchange echo [list $wire]]
+        list [lindex $result 1] [lsearch -index 1 $::httpTest::events dispatched] \
+            [regexp {Connection: close} $result]
+    } -result [list $status -1 1]
+}
+
+test http_chunked-wire-2.1 {wait for the final trailer LF while another peer completes} -setup {
+    set ::httpTest::choice echo
+    set ::httpTest::events {}
+    set listener [::tclllama::http::listen ::httpTest::handle \
+        {eventCmd ::httpTest::observe maxRequests 1 bodyMs 1600}]
+    set slow [::httpTest::openClient $listener]
+    set fast [::httpTest::openClient $listener]
+} -body {
+    puts -nonewline $slow $chunkHead
+    set octets [binary decode hex 000d0ac3a9ff]
+    foreach fragment [split "6\r\n$octets\r\n0;x=t\r\nX-Trace: ok\r\n\r" {}] {
+        puts -nonewline $slow $fragment
+        ::httpTest::pause 2
+    }
+    set peer [lindex [dict values [dict get [::tclllama::http::info $listener] connections]] 0]
+    set ingress [dict get $peer ingress]
+    set premature [lsearch -index 1 $::httpTest::events dispatched]
+    puts -nonewline $fast $basic
+    set fastWire [::httpTest::readResponse $fast]
+    puts -nonewline $slow "\n"
+    set raw [::httpTest::readResponse $slow]
+    set hex [binary encode hex [string range $raw end-5 end]]
+    set request $::httpTest::requestData
+    list $premature [lindex $fastWire 1] [lindex $raw 1] $hex \
+        [dict get $request length] [dict get $request headers] \
+        [dict get $ingress chunkState] [dict get $ingress decoded]
+} -cleanup {
+    ::httpTest::cleanup $listener [list $slow $fast]
+} -result {-1 200 200 000d0ac3a9ff 6 {{Host localhost} {Transfer-Encoding ChUnKeD}} trailerLF 6}
+
+test http_chunked-wire-2.2 {valid small chunks do not refresh the absolute body deadline} -setup {
+    set ::httpTest::choice echo
+    set ::httpTest::events {}
+    set listener [::tclllama::http::listen ::httpTest::handle \
+        {eventCmd ::httpTest::observe maxRequests 1 bodyMs 150}]
+    set client [::httpTest::openClient $listener]
+} -body {
+    puts -nonewline $client $chunkHead
+    for {set count 0} {$count < 30} {incr count} {
+        if {[lsearch -index 1 $::httpTest::events rejected] >= 0} {
+            break
+        }
+        puts -nonewline $client "1\r\nx\r\n"
+        ::httpTest::pause 15
+    }
+    set result [::httpTest::readResponse $client]
+    list [lindex $result 1] [expr {$count < 30}] \
+        [lsearch -index 1 $::httpTest::events dispatched]
+} -cleanup {
+    ::httpTest::cleanup $listener [list $client]
+} -result {408 1 -1}
+
+test http_chunked-wire-2.3 {partial disconnects release every slot and timer across repeated peers} \
+    -setup {
+    set ::httpTest::choice echo
+    set ::httpTest::events {}
+    set listener [::tclllama::http::listen ::httpTest::handle \
+        {eventCmd ::httpTest::observe maxRequests 1 peers 1}]
+    set before [lsort [after info]]
+} -body {
+    set results {}
+    for {set cycle 0} {$cycle < 32} {incr cycle} {
+        set client [::httpTest::openClient $listener]
+        try {
+            puts -nonewline $client "${chunkHead}2\r\nx"
+            chan close $client write
+            lappend results [lindex [::httpTest::readResponse $client] 1]
+        } finally {
+            close $client
+        }
+        ::httpTest::pause 2
+    }
+    set snapshot [::tclllama::http::info $listener]
+    list [lsort -unique $results] [llength [lsearch -all -index 1 $::httpTest::events released]] \
+        [dict get $snapshot occupied] [expr {[lsort [after info]] eq $before}] \
+        [lsearch -index 1 $::httpTest::events dispatched]
+} -cleanup {
+    ::httpTest::cleanup $listener {}
+} -result {400 32 0 1 -1}
+
+
+
+# ---------- Persistent connections ----------
+
+##########
+# ::httpTest::persistentHandler
+#
+# Description: Record every validated request and select fixed, staged or failed delivery.
+# Syntax: ::httpTest::persistentHandler request
+# Arguments: request - Validated request dictionary.
+# Returns: Empty string.
+# Errors: Deliberate failures for /before and /after.
+# Side effects: Records request ownership and may submit a fixed response or stream frame.
+# Execution cycle: Called once per request after the previous request has ended.
+proc ::httpTest::persistentHandler {request} {
+    variable sequence
+    lappend sequence $request
+    set listener [dict get $request listener]
+    set id [dict get $request id]
+    switch -- [dict get $request target] {
+        /wait {}
+        /stream {
+            ::tclllama::http::beginStream $listener $id 201 {}
+        }
+        /before {
+            ::tclllama::http::beginStream $listener $id 201 {X-Staged hidden}
+            error "before commitment"
+        }
+        /after {
+            ::tclllama::http::beginStream $listener $id 201 {}
+            ::tclllama::http::send $listener $id abc
+            error "after commitment"
+        }
+        /head {
+            ::tclllama::http::respond $listener $id 200 {} hidden
+        }
+        /empty {
+            ::tclllama::http::respond $listener $id 204 {} {}
+        }
+        default {
+            ::tclllama::http::respond $listener $id 200 {} [dict get $request body]
+        }
+    }
+    return {}
+}
+
+##########
+# ::httpTest::persistent
+#
+# Description: Start an isolated persistent fixture and reset its observations.
+# Syntax: ::httpTest::persistent ?options?
+# Arguments: options - Dict of transport overrides.
+# Returns: Listener identity and one connected binary client.
+# Errors: Socket errors propagate.
+# Side effects: Clears fixture observations and allocates listener and client channels.
+proc ::httpTest::persistent {{options {}}} {
+    variable sequence {}
+    variable events {}
+    variable choice echo
+    set listener [::tclllama::http::listen ::httpTest::persistentHandler \
+        [dict merge {eventCmd ::httpTest::observe} $options]]
+    return [list $listener [openClient $listener]]
+}
+
+##########
+# ::httpTest::requestHead
+#
+# Description: Construct one fixture request head with optional additional fields.
+# Syntax: ::httpTest::requestHead method target ?fields?
+# Arguments: method and target - Wire tokens; fields - Raw lines with CRLF or empty.
+# Returns: Complete request head octets.
+# Errors: None expected.
+# Side effects: None.
+proc ::httpTest::requestHead {method target {fields {}}} {
+    return "$method $target HTTP/1.1\r\nHost: localhost\r\n${fields}\r\n"
+}
+
+##########
+# ::httpTest::waitForRequests
+#
+# Description: Pump the notifier until the fixture has observed the requested count.
+# Syntax: ::httpTest::waitForRequests count
+# Arguments: count - Minimum number of dispatch observations.
+# Returns: Identity of the last observed request.
+# Errors: Fails if the bounded wait elapsed.
+# Side effects: Services the notifier outside callbacks.
+proc ::httpTest::waitForRequests {count} {
+    variable sequence
+    for {set turn 0} {$turn < 400} {incr turn} {
+        if {[llength $sequence] >= $count} {
+            return [dict get [lindex $sequence end] id]
+        }
+        pause 2
+    }
+    error "expected request did not dispatch"
+}
+
+test http_persistent-1.1 {fixed, chunked and no-body requests share one read in wire order} -setup {
+    lassign [::httpTest::persistent {maxRequests 3}] listener client
+} -body {
+    set first [::httpTest::requestHead POST /fixed "Content-Length: 3\r\n"]
+    set second [::httpTest::requestHead POST /chunked "Transfer-Encoding: chunked\r\n"]
+    set third [::httpTest::requestHead GET /empty]
+    puts -nonewline $client "$first\x00\xff!${second}2\r\nxy\r\n0\r\n\r\n$third"
+    set wire [regsub -all {\r\nDate: [^\r\n]+} [::httpTest::readResponse $client] {}]
+    set expected "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n\x00\xff!"
+    append expected "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nxy"
+    append expected "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"
+    set events $::httpTest::events
+    set requests $::httpTest::sequence
+    list [expr {$wire eq $expected}] [llength [lsort -unique [lmap r $requests {dict get $r id}]]] \
+        [llength [lsort -unique [lmap r $requests {dict get $r connection}]]] \
+        [lmap event $events {lindex $event 1}]
+} -cleanup {
+    ::httpTest::cleanup $listener [list $client]
+} -result {1 3 1 {accepted dispatched ended dispatched ended dispatched ended retired}}
+
+test http_persistent-1.2 {retained suffix cannot dispatch while a fixed response is pending} -setup {
+    lassign [::httpTest::persistent {readAhead 16}] listener client
+} -body {
+    set next [::httpTest::requestHead HEAD /head "Connection: close\r\n"]
+    puts -nonewline $client [::httpTest::requestHead GET /wait]
+    set first [::httpTest::waitForRequests 1]
+    puts -nonewline $client [string range $next 0 2]
+    ::httpTest::pause 5
+    puts -nonewline $client [string range $next 3 end]
+    set paused 0
+    for {set turn 0} {$turn < 200} {incr turn} {
+        set info [::tclllama::http::info $listener]
+        set peer [lindex [dict values [dict get $info connections]] 0]
+        if {[dict get $peer readPaused]} {
+            set paused [dict get $peer ahead]
+            break
+        }
+        ::httpTest::pause 2
+    }
+    set before [list [dict get $info occupied] [dict get $info requests] $paused]
+    ::tclllama::http::respond $listener $first 200 {} first
+    set wire [regsub -all {\r\nDate: [^\r\n]+} [::httpTest::readResponse $client] {}]
+    set expected "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfirst"
+    append expected "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 6\r\n\r\n"
+    list $before [expr {$wire eq $expected}] [dict get [::tclllama::http::info $listener] requests]
+} -cleanup {
+    ::httpTest::cleanup $listener [list $client]
+} -result {{1 1 16} 1 2}
+
+test http_persistent-1.3 {old identities, timer receipts and credit cannot control the next stream} \
+    -setup {
+    lassign [::httpTest::persistent {maxRequests 2}] listener client
+    set ::httpTest::ready 0
+} -body {
+    set frame [::httpTest::requestHead GET /stream]
+    puts -nonewline $client "$frame$frame"
+    set first [::httpTest::waitForRequests 1]
+    ::tclllama::http::send $listener $first abc
+    ::tclllama::http::onCredit $listener $first ::httpTest::credit
+    set scripts {}
+    foreach token [after info] {
+        set script [lindex [after info $token] 0]
+        if {[lindex $script 0] eq "::tclllama::http::expire" && [lindex $script 2] eq $first} {
+            lappend scripts $script
+        }
+    }
+    ::tclllama::http::finish $listener $first
+    set second [::httpTest::waitForRequests 2]
+    set old [list [::tclllama::http::respond $listener $first 500 {} {}] \
+        [::tclllama::http::beginStream $listener $first 200 {}] \
+        [::tclllama::http::send $listener $first bad] [::tclllama::http::finish $listener $first] \
+        [::tclllama::http::onCredit $listener $first ::httpTest::credit] \
+        [::tclllama::http::abort $listener $first]]
+    set connection [dict get [lindex $::httpTest::sequence end] connection]
+    set foreign [::tclllama::http::finish $listener $connection]
+    foreach script $scripts {
+        {*}$script
+    }
+    ::tclllama::http::onCredit $listener $second ::httpTest::credit
+    ::httpTest::pause 5
+    set outcome [::tclllama::http::finish $listener $second]
+    set wire [regsub -all {\r\nDate: [^\r\n]+} [::httpTest::readResponse $client] {}]
+    set expected "HTTP/1.1 201 Created\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"
+    append expected "HTTP/1.1 201 Created\r\nConnection: close\r\nTransfer-Encoding: chunked"
+    append expected "\r\n\r\n0\r\n\r\n"
+    list [expr {$first ne $second}] $old $foreign [llength $scripts] $::httpTest::ready \
+        $outcome [expr {$wire eq $expected}]
+} -cleanup {
+    ::httpTest::cleanup $listener [list $client]
+} -result {1 {closed closed closed closed closed {}} closed 2 1 accepted 1}
+
+test http_persistent-1.4 {Connection tokens are case-insensitive, combined and protected} -body {
+    set pairs {}
+    foreach {fields expected} [list \
+        "Connection: , X-Private, keep-alive\r\nConnection: ClOsE,\r\nX-Private: secret\r\n" 204 \
+        "Connection: host\r\n" 400 \
+        "Connection: Content-Length\r\n" 400 \
+        "Connection: transfer-encoding\r\n" 400 \
+        "Connection: x=unsafe\r\n" 400] {
+        lassign [::httpTest::persistent] listener client
+        try {
+            set again [::httpTest::requestHead GET /head]
+            puts -nonewline $client "[::httpTest::requestHead GET /empty $fields]$again"
+            set wire [::httpTest::readResponse $client]
+            set headers [lmap request $::httpTest::sequence {dict get $request headers}]
+            lappend pairs [list [expr {[lindex $wire 1] == $expected}] \
+                [regexp -all {HTTP/1\.1 } $wire] $headers]
+        } finally {
+            ::httpTest::cleanup $listener [list $client]
+        }
+    }
+    set pairs
+} -result {{1 1 {{{Host localhost}}}} {1 1 {}} {1 1 {}} {1 1 {}} {1 1 {}}}
+
+test http_persistent-1.5 {a bad second framing closes and never dispatches a third request} -setup {
+    lassign [::httpTest::persistent] listener client
+} -body {
+    set first [::httpTest::requestHead GET /empty]
+    set second [::httpTest::requestHead POST /bad "Content-Length: 1\r\nTransfer-Encoding: chunked\r\n"]
+    puts -nonewline $client "$first$second$first"
+    set wire [::httpTest::readResponse $client]
+    list [regexp -all -inline {HTTP/1\.1 [0-9]{3}} $wire] [llength $::httpTest::sequence]
+} -cleanup {
+    ::httpTest::cleanup $listener [list $client]
+} -result {{{HTTP/1.1 204} {HTTP/1.1 400}} 1}
+
+test http_persistent-1.6 {precommit and postcommit errors exclude all queued successors} -body {
+    set results {}
+    foreach target {/before /after} {
+        lassign [::httpTest::persistent] listener client
+        try {
+            puts -nonewline $client "[::httpTest::requestHead GET $target][::httpTest::requestHead GET /empty]"
+            set wire [::httpTest::readResponse $client]
+            lappend results [list [lindex $wire 1] [regexp -all {HTTP/1\.1 } $wire] \
+                [string match "*X-Staged*" $wire] [string match "*abc\r\n" $wire] \
+                [llength $::httpTest::sequence]]
+        } finally {
+            ::httpTest::cleanup $listener [list $client]
+        }
+    }
+    set results
+} -result {{500 1 0 0 1} {201 1 0 1 1}}
+
+test http_persistent-1.7 {FIN permits an asynchronous response and complete buffered successor} \
+    -setup {
+    lassign [::httpTest::persistent] listener client
+} -body {
+    set frame [::httpTest::requestHead GET /wait]
+    puts -nonewline $client "$frame[::httpTest::requestHead GET /empty]"
+    chan close $client write
+    set first [::httpTest::waitForRequests 1]
+    ::httpTest::pause 5
+    set before [llength $::httpTest::sequence]
+    set result [::tclllama::http::respond $listener $first 200 {} first]
+    set wire [::httpTest::readResponse $client]
+    list $before $result [regexp -all -inline {HTTP/1\.1 [0-9]{3}} $wire] \
+        [regexp -all {Connection: close} $wire] [llength $::httpTest::sequence]
+} -cleanup {
+    ::httpTest::cleanup $listener [list $client]
+} -result {1 accepted {{HTTP/1.1 200} {HTTP/1.1 204}} 1 2}
+
+test http_persistent-1.8 {idle expiry retires the slot without ending another request} -setup {
+    lassign [::httpTest::persistent {idleMs 35}] listener client
+} -body {
+    puts -nonewline $client [::httpTest::requestHead GET /empty]
+    set wire [::httpTest::readResponse $client]
+    set events $::httpTest::events
+    list [lindex $wire 1] [regexp -all {Connection: close} $wire] \
+        [lmap event $events {lindex $event 1}] \
+        [lindex [lsearch -inline -index 1 $events retired] 3] \
+        [dict get [::tclllama::http::info $listener] occupied]
+} -cleanup {
+    ::httpTest::cleanup $listener [list $client]
+} -result {204 0 {accepted dispatched ended retired released} {0 idleTimeout} 0}
+
+test http_persistent-1.9 {stop inside the end observer prevents deferred admission} -setup {
+    lassign [::httpTest::persistent] listener client
+    set ::httpTest::choice stopOnEnd
+} -body {
+    set frame [::httpTest::requestHead GET /empty]
+    puts -nonewline $client "$frame$frame"
+    set wire [::httpTest::readResponse $client]
+    list [regexp -all {HTTP/1\.1 } $wire] [llength $::httpTest::sequence] \
+        [dict get [::tclllama::http::info $listener] state] \
+        [lmap event $::httpTest::events {lindex $event 1}]
+} -cleanup {
+    ::httpTest::cleanup $listener [list $client]
+} -result {1 1 stopped {accepted dispatched ended retired released}}
+
+set failed $::tcltest::numTests(Failed)
+::tcltest::cleanupTests
+if {$failed} {
+    exit 1
+}

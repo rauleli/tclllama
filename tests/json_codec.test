@@ -1,0 +1,409 @@
+# ========================================================================
+# json_codec.test
+# Project: Tcl-Llama
+# Module: Strict JSON codec regression tests
+#
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Exercise the public typed JSON API with synthetic octets and values.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest suite.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6 and tcltest 2.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Loads the codec from the source tree or a selected package directory.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    JSON_PACKAGE_DIR selects a package installation for the tests.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh8.6 tests/json_codec.test
+#    Exit status is 1 if any test fails.
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    Run in a fresh interpreter and delete temporary child interpreters.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Uses no network, model, native extension or optional Tcl package.
+# ========================================================================
+
+package require Tcl 8.6
+package require tcltest 2
+namespace import ::tcltest::test
+set sourcePath [file normalize [file join [file dirname [info script]] .. library json_codec.tcl]]
+if {[info exists ::env(JSON_PACKAGE_DIR)]} {
+    lappend auto_path $::env(JSON_PACKAGE_DIR)
+    package require -exact tclllama::json 0.1.0
+} else {
+    source $sourcePath
+}
+namespace import ::tclllama::json::*
+
+##########
+# ::jsonError
+#
+# Description: Capture the structured error code for a trusted fixture command.
+# Syntax: jsonError commandCmd
+# Arguments: commandCmd - Nonempty command prefix and fixture arguments.
+# Returns: Error code list, or OK for a normal result.
+# Errors: None expected.
+# Side effects: Executes the fixture command synchronously.
+proc ::jsonError {commandCmd} {
+    if {[catch {{*}$commandCmd} message options]} {
+        return [dict get $options -errorcode]
+    }
+    return OK
+}
+
+test json-tags-1.1 {different scalar and empty container tags survive} -body {
+    set root [decode {[{},[],"",null,"null","42",42,"true",true,false]}]
+    set tags {}
+    foreach node [payload $root array] {
+        lappend tags [type $node]
+    }
+    set tags
+} -result {object array string null string string number string boolean boolean}
+
+test json-tags-1.2 {null is present and missing is distinguishable} -body {
+    set root [decode {{"k":null}}]
+    list [has $root k] [has $root missing] [type [member $root k]] \
+        [jsonError [list member $root missing]]
+} -result {1 0 null {TCLLLAMA JSON MISSING}}
+
+test json-tags-1.3 {round trip preserves exact typed representation and emission order} -body {
+    set wire {{"b":[-0,-0.0,1.25e-2,1E+400], "a": {"x":"true","z":true,"n":null}}}
+    set node [decode $wire]
+    set serialized [encode $node]
+    list $serialized [expr {$node eq [decode $serialized]}]
+} -result {{{"b":[-0,-0.0,1.25e-2,1E+400],"a":{"x":"true","z":true,"n":null}}} 1}
+
+test json-tags-1.4 {constructors select types explicitly and keep payload as data} -body {
+    unset -nocomplain ::jsonExecuted
+    set script {[set ::jsonExecuted 1]; puts x}
+    set value [make object [list number [make string 1] enabled [make boolean true] \
+        text [make string $script] values [make array [list [make null] [make object]]]]]
+    set actual [decode [encode $value]]
+    list [has $actual number] [payload [member $actual text] string] \
+        [expr {$actual eq $value}] [info exists ::jsonExecuted]
+} -result {1 {[set ::jsonExecuted 1]; puts x} 1 0}
+
+test json-tags-1.5 {payload checks expected type} -body {
+    jsonError [list payload [make null] array]
+} -result {TCLLLAMA JSON TYPE}
+
+test json-unicode-1.1 {literal UTF-8 scalars of all widths equal escaped forms} -body {
+    set literal [binary decode hex 2261c3a9e282acf09d849ef48fbfbf22]
+    set escaped {"\u0061\u00e9\u20AC\uD834\uDD1E\uDBFF\uDFFF"}
+    set result [decode $literal]
+    list [expr {$result eq [decode $escaped]}] [string length [payload $result string]] \
+        [binary encode hex [encode $result]]
+} -result {1 7 2261c3a9e282acf09d849ef48fbfbf22}
+
+test json-unicode-1.2 {embedded NUL is one protocol octet in decoded text and is escaped on output} -body {
+    set value [decode {"a\u0000b"}]
+    list [binary encode hex [encoding convertto utf-8 [payload $value string]]] [encode $value]
+} -result {610062 {"a\u0000b"}}
+
+test json-unicode-1.3 {canonical equivalents remain distinct object keys} -body {
+    set node [decode {{"\u00E9":1,"e\u0301":2}}]
+    set keys [list [format %c 233] [format %c%c 101 769]]
+    set result {}
+    foreach key $keys {
+        lappend result [payload [member $node $key] number]
+    }
+    set result
+} -result {1 2}
+
+test json-unicode-1.4 {all C0 controls round trip with no raw controls on the wire} -body {
+    set text {}
+    for {set number 0} {$number < 32} {incr number} {
+        append text [format %c $number]
+    }
+    append text "\"\\/"
+    set result [encode [make string $text]]
+    list [regexp {[\x00-\x1f]} $result] [expr {$text eq [payload [decode $result] string]}]
+} -result {0 1}
+
+test json-unicode-1.5 {a surrogate pair spanning a serialization chunk stays together} -body {
+    set text [string repeat a 4095][format %c%c 0xd83d 0xde00]
+    set node [make string $text]
+    set wire [encode $node]
+    list [binary encode hex [string range $wire end-4 end]] [expr {$node eq [decode $wire]}]
+} -result {f09f988022 1}
+
+test json-unicode-1.6 {BOM in a string is a scalar} -body {
+    binary encode hex [encode [decode {"\uFEFF"}]]
+} -result 22efbbbf22
+
+test json-unicode-1.7 {control and escaped slash escapes decode} -body {
+    binary encode hex [encoding convertto utf-8 [payload [decode {"\b\t\n\r\f\/"}] string]]
+} -result 08090a0d0c2f
+
+foreach {name hex offset category} {
+    two-overlong 22c08022 1 UTF8
+    three-overlong 22e080af22 1 UTF8
+    four-overlong 22f08fbfbf22 1 UTF8
+    continuation 228022 1 UTF8
+    truncated-two 22c2 1 UTF8
+    truncated-three 22e282 1 UTF8
+    truncated-four 22f09f98 1 UTF8
+    bad-continuation 22f09f008022 1 UTF8
+    surrogate-high 22eda08022 1 UTF8
+    surrogate-low 22edbfbf22 1 UTF8
+    too-large 22f490808022 1 UTF8
+    forbidden-lead 22f88080808022 1 UTF8
+    ff 22ff22 1 UTF8
+    leading-bom efbbbf7b7d 0 SYNTAX
+    literal-nul 2261006222 2 SYNTAX
+    literal-line-feed 22610a22 2 SYNTAX
+    truncated-object 7b2261223a31 6 SYNTAX
+    preceded-by-utf8 22c3a9ff22 3 UTF8
+} {
+    test json-octets-1.$name {reject a binary boundary violation at the expected octet} \
+        -body [list jsonError [list decode [binary decode hex $hex]]] \
+        -result [list TCLLLAMA JSON $category $offset]
+}
+
+foreach {name raw category} {
+    comment {{/* comment */"x":1}} SYNTAX
+    trailing {{} {}} SYNTAX
+    absent {{"x":}} SYNTAX
+    leading-zero {01} SYNTAX
+    negative-leading-zero {-01} SYNTAX
+    plus {+1} SYNTAX
+    fraction-left {.5} SYNTAX
+    fraction-right {1.} SYNTAX
+    no-exponent {1e} SYNTAX
+    no-signed-exponent {1E+} SYNTAX
+    nan {NaN} SYNTAX
+    inf {Infinity} SYNTAX
+    hex {0xFF} SYNTAX
+    array-truncated {[1} SYNTAX
+    trailing-comma {[true,]} SYNTAX
+    invalid-literal {True} SYNTAX
+    fused {falsefalse} SYNTAX
+    invalid-escape {"\x65"} ESCAPE
+    invalid-hex {"\uxxxx"} ESCAPE
+    high-alone {"\ud800"} SURROGATE
+    low-alone {"\udc00"} SURROGATE
+    reversed {"\udc00\ud800"} SURROGATE
+    two-high {"\ud800\ud800"} SURROGATE
+    wrong-second {"\ud800\u0061"} SURROGATE
+    duplicate {{"x":1,"x":2}} DUPLICATE
+    escaped-duplicate {{"x":1,"\u0078":2}} DUPLICATE
+    nested-duplicate {{"outer":{"x":1,"x":2}}} DUPLICATE
+    nul-duplicate {{"\u0000":1,"\u0000":2}} DUPLICATE
+} {
+    test json-grammar-1.$name {reject a grammar or scalar violation} \
+        -body [list jsonError [list decode [encoding convertto utf-8 $raw]]] \
+        -match glob -result "TCLLLAMA JSON $category *"
+}
+
+test json-grammar-1.astral-duplicate {reject equivalent literal and escaped astral keys} -body {
+    set wire [binary decode hex 7b22f09f9880223a312c225c75443833645c7544653030223a327d]
+    jsonError [list decode $wire]
+} -result {TCLLLAMA JSON DUPLICATE 10}
+
+test json-grammar-2.1 {identical keys of different objects are valid} -body {
+    encode [decode {[{"x":1},{"x":2,"child":{"x":3}}]}]
+} -result {[{"x":1},{"x":2,"child":{"x":3}}]}
+
+test json-grammar-2.2 {duplicate offset marks the second key in octets} -body {
+    set wire [binary decode hex 7b22c3a9223a312c225c7530306539223a327d]
+    jsonError [list decode $wire]
+} -result {TCLLLAMA JSON DUPLICATE 8}
+
+test json-grammar-2.3 {four JSON whitespace bytes are accepted and vertical tab is rejected} -body {
+    list [encode [decode " \t\r\nnull\t"]] [jsonError [list decode "\vnull"]]
+} -result {null {TCLLLAMA JSON SYNTAX 0}}
+
+test json-number-1.1 {number lexemes survive before any numeric conversion} -body {
+    set large 123456789012345678901234567890123456789
+    set huge 1e[string repeat 9 1000]
+    set listValue "\[$large,$huge,-0,0.00e-999\]"
+    expr {[encode [decode $listValue]] eq $listValue}
+} -result 1
+
+test json-number-1.2 {explicit int64 guards exact bounds and integer spelling} -body {
+    set results {}
+    foreach integer {-9223372036854775808 9223372036854775807 9007199254740993 -0} {
+        lappend results [toNumber [make number $integer] int64]
+    }
+    foreach number {9223372036854775808 -9223372036854775809 1e0} {
+        lappend results [jsonError [list toNumber [make number $number] int64]]
+    }
+    set results
+} -result [list -9223372036854775808 9223372036854775807 9007199254740993 0 \
+    {TCLLLAMA JSON RANGE} {TCLLLAMA JSON RANGE} {TCLLLAMA JSON TYPE}]
+
+test json-number-1.3 {finite conversion handles signed zero, subnormals, overflow and underflow} -body {
+    list [toNumber [make number -0] double] [toNumber [make number -0.0E+999999] double] \
+        [expr {[toNumber [make number 1e-320] double] > 0}] \
+        [jsonError [list toNumber [make number 1e400] double]] \
+        [jsonError [list toNumber [make number 1e-400] double]] \
+        [expr {[toNumber [make number 9007199254740993] double] == 9007199254740992.0}]
+} -result {-0.0 -0.0 1 {TCLLLAMA JSON RANGE} {TCLLLAMA JSON RANGE} 1}
+
+foreach {name raw exact exceededOffset} {
+    inputBytes {null} 4 0
+    depth {[[null]]} 2 1
+    values {[null,true]} 3 6
+    members {{"a":0,"b":1}} 2 7
+    elements {[0,1]} 2 3
+    keyBytes {{"\uD83D\uDE00":true}} 4 2
+    stringBytes {"\uD83D\uDE00\u0000"} 5 13
+    numberBytes {-1e+1} 5 0
+} {
+    test json-decode-quota-1.$name {accept exact limit and reject one unit above it} -body {
+        set wire [encoding convertto utf-8 $raw]
+        set node [decode $wire [list $name $exact]]
+        list [type $node] [jsonError [list decode $wire [list $name [expr {$exact - 1}]]]]
+    } -match glob -result "* {TCLLLAMA JSON QUOTA $name $exceededOffset}"
+}
+
+foreach {name raw exact} {
+    depth {[[null]]} 2
+    values {[null,true]} 3
+    members {{"a":0,"b":1}} 2
+    elements {[0,1]} 2
+    keyBytes {{"\uD83D\uDE00":true}} 4
+    stringBytes {"\uD83D\uDE00\u0000"} 5
+    numberBytes {-1e+1} 5
+    outputBytes {"\uD83D\uDE00\u0000"} 12
+} {
+    test json-encode-quota-1.$name {accept exact limit and reject one unit above it} -body {
+        set node [decode [encoding convertto utf-8 $raw]]
+        set wire [encode $node [list $name $exact]]
+        list [expr {[decode $wire] eq $node}] \
+            [jsonError [list encode $node [list $name [expr {$exact - 1}]]]]
+    } -result [list 1 [list TCLLLAMA JSON QUOTA $name]]
+}
+
+test json-limits-1.1 {zero accepts only quantities which consume nothing} -body {
+    list [type [decode {false} {depth 0}]] [encode [decode {""} {stringBytes 0}]] \
+        [encode [make object] {members 0}] [encode [make array] {elements 0}] \
+        [jsonError [list decode true {values 0}]]
+} -result {boolean {""} {{}} {[]} {TCLLLAMA JSON QUOTA values 0}}
+
+test json-limits-1.2 {bad quota values and repeated quota names fail without Tcl coercion} -body {
+    set results {}
+    foreach config {{depth 129} {depth -1} {depth 01} {bad 0} {depth 1 depth 2} {inputBytes 2147483648}} {
+        lappend results [jsonError [list limits $config]]
+    }
+    lsort -unique $results
+} -result {{TCLLLAMA JSON TYPE}}
+
+test json-limits-1.3 {depth cap stops a deep document before recursion gets out of bounds} -body {
+    set wire [string repeat "\[" 50000]null[string repeat "\]" 50000]
+    jsonError [list decode $wire {depth 128}]
+} -result {TCLLLAMA JSON QUOTA depth 128}
+
+test json-limits-1.4 {hard maximum depth accepts 128 and rejects 129 in both directions} -body {
+    set wire [string repeat "\[" 128]null[string repeat "\]" 128]
+    set node [decode $wire {depth 128}]
+    list [expr {$wire eq [encode $node {depth 128}]}] \
+        [jsonError [list decode "\[$wire\]" {depth 128}]] \
+        [jsonError [list encode [make array [list $node]] {depth 128}]]
+} -result {1 {TCLLLAMA JSON QUOTA depth 128} {TCLLLAMA JSON QUOTA depth}}
+
+test json-limits-1.5 {large valid and near-limit malformed or over-limit strings} -body {
+    set text [string repeat a 262144]
+    set wire "\"$text\""
+    list [expr {[payload [decode $wire {stringBytes 262144}] string] eq $text}] \
+        [jsonError [list decode $wire {stringBytes 262143}]] \
+        [jsonError [list decode "\"$text" {stringBytes 262144}]]
+} -result {1 {TCLLLAMA JSON QUOTA stringBytes 1} {TCLLLAMA JSON SYNTAX 262145}}
+
+test json-serialize-1.1 {forged nested and scalar values cause controlled errors} -body {
+    set results {}
+    foreach value {{array {{number 1} {boolean 1}}} {object {a}} {number Inf}
+        {number 01} {null null} {invalid 2} {array {broken}}} {
+        lappend results [jsonError [list encode $value]]
+    }
+    lsort -unique $results
+} -result {{TCLLLAMA JSON SERIALIZATION}}
+
+test json-serialize-1.2 {constructor and serializer reject duplicated object pairs} -body {
+    set pairs [list a [make null] a [make boolean false]]
+    list [jsonError [list make object $pairs]] [jsonError [list encode [list object $pairs]]]
+} -result {{TCLLLAMA JSON DUPLICATE} {TCLLLAMA JSON DUPLICATE}}
+
+test json-serialize-1.3 {constructor and encoder reject a Tcl unpaired surrogate} -body {
+    set bad [format %c 0xd800]
+    list [jsonError [list make string $bad]] [jsonError [list encode [list string $bad]]]
+} -result {{TCLLLAMA JSON TYPE} {TCLLLAMA JSON SERIALIZATION}}
+
+test json-errors-1.1 {codec boundary errors omit the argument values from diagnostics} -body {
+    set secret secret-data-123
+    set raw "{\"$secret\": invalid}"
+    catch {decode $raw} message options
+    set decoded [string first $secret [list $message $options]]
+    set node [list object [list $secret [list number $secret]]]
+    catch {encode $node} message options
+    set encoded [string first $secret [list $message $options]]
+    catch {make number $secret} message options
+    set constructed [string first $secret [list $message $options]]
+    catch {toNumber [list number $secret] double} message options
+    list $decoded $encoded $constructed [string first $secret [list $message $options]]
+} -result {-1 -1 -1 -1}
+
+test json-errors-1.2 {repeated failures leave the codec able to accept a valid document} -body {
+    set invalid [binary decode hex 22f0a08022]
+    set errors 0
+    for {set i 0} {$i < 2500} {incr i} {
+        if {[jsonError [list decode $invalid]] eq {TCLLLAMA JSON UTF8 1}} {
+            incr errors
+        }
+    }
+    list $errors [type [decode true]]
+} -result {2500 boolean}
+
+test json-interpreter-1.1 {load and execute independently in two interpreters} -body {
+    set first [interp create]
+    set second [interp create]
+    try {
+        foreach child [list $first $second] {
+            if {[info exists ::env(JSON_PACKAGE_DIR)]} {
+                interp eval $child [list lappend auto_path $::env(JSON_PACKAGE_DIR)]
+                interp eval $child {package require -exact tclllama::json 0.1.0}
+            } else {
+                interp eval $child [list source $sourcePath]
+            }
+        }
+        set failed [catch {interp eval $first {::tclllama::json::decode true {inputBytes 1}}}]
+        interp delete $first
+        list $failed [interp eval $second {::tclllama::json::encode [::tclllama::json::decode true]}] \
+            [interp eval $second {info loaded}] \
+            [interp eval $second {package provide tclllama::http}]
+    } finally {
+        foreach child [list $first $second] {
+            if {[interp exists $child]} {
+                interp delete $child
+            }
+        }
+    }
+} -result {1 true {} {}}
+
+set failed $::tcltest::numTests(Failed)
+::tcltest::cleanupTests
+if {$failed > 0} {
+    exit 1
+}

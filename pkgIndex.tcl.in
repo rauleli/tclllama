@@ -5,7 +5,7 @@
 # Description: Register deferred native and Tcl loaders for the current package directory.
 # Public API: tclllama, tclllama::catalog, tclllama::execution,
 #     tclllama::execution::thread, tclllama::execution::native,
-#     tclllama::resident and sha256 (2.0).
+#     tclllama::resident, tclllama::http, tclllama::json, tclllama::application and sha256 (2.0).
 # Dependencies: Tcl 8.6 and the indexed scripts and libraries beside this file.
 # Files: The registered scripts load the binding, native SHA-256 module and Tcl libraries.
 # Lifecycle: Tcl reads the index during package discovery and loads on demand.
@@ -42,3 +42,12 @@ package ifneeded tclllama::resident @PACKAGE_VERSION@ \
         source $script
         package provide tclllama::resident $version
     }} [file join $dir model_resident.tcl] @PACKAGE_VERSION@]
+package ifneeded tclllama::http @PACKAGE_VERSION@ \
+    [list source [file join $dir http_transport.tcl]]
+package ifneeded tclllama::json @PACKAGE_VERSION@ \
+    [list apply {{script version} {
+        source $script
+        package provide tclllama::json $version
+    }} [file join $dir json_codec.tcl] @PACKAGE_VERSION@]
+package ifneeded tclllama::application @PACKAGE_VERSION@ \
+    [list source [file join $dir application.tcl]]

@@ -523,10 +523,12 @@ removal, prefix copying, keep, shifts and position division.
 exposes native output, RoPE and cache options plus model characteristics.
 Requested creation values and effective native getters are reported separately.
 
-## Project support
-
-Support the project through [Buy Me a Coffee](https://www.buymeacoffee.com/rauleli).
-
 Synchronous generation also supports opt-in cooperative control and termination
 details; see [API.md](API.md#cooperative-generation-control-and-termination-details).
 This does not provide asynchronous inference or a scheduler.
+
+## ☕ Support my work
+
+If this project has been helpful to you or saved you some development time, consider buying me a coffee! Your support helps me keep exploring new optimizations and sharing quality code.
+
+[![Buy Me A Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-ffdd00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://www.buymeacoffee.com/rauleli)

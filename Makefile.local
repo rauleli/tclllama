@@ -18,9 +18,10 @@ LIBRARY_SCRIPTS = model_catalog.tcl catalog_blobs.tcl catalog_mutations.tcl \
     registry_client.tcl registry_wire.tcl registry_tls.tcl registry_sha256.tcl \
     registry_transaction.tcl ollama_registry.tcl \
     execution.tcl execution_thread.tcl execution_thread_owner.tcl execution_native.tcl \
-    model_resident.tcl resident_policy.tcl
+    model_resident.tcl resident_policy.tcl http_transport.tcl http_wire.tcl http_chunked.tcl \
+    json_codec.tcl application.tcl application_schema.tcl
 all: $(BUILD_DIR)/tclllama.so $(BUILD_DIR)/pkgIndex.tcl $(addprefix $(BUILD_DIR)/,$(LIBRARY_SCRIPTS)) \
-    sha256 $(BUILD_DIR)/sha256-faults
+    $(BUILD_DIR)/tclllama_http_socket.so sha256 $(BUILD_DIR)/sha256-faults
 
 .PHONY: schema-adapter-test
 schema-adapter-test: $(BUILD_DIR)/schema-adapter-test
@@ -94,7 +95,12 @@ $(BUILD_DIR)/control-vector-test: tests/control_vector.cpp tests/test_check.h $(
 # Standalone SHA-256 development targets. They do not use llama.cpp inputs.
 TCL_LIB_DIR ?= $(abspath $(TCL_INCLUDE)/../lib)
 TCL_LIBS ?= -L"$(TCL_LIB_DIR)" -ltcl8.6
+TCL_STUB_LIBS ?= -L"$(TCL_LIB_DIR)" -ltclstub8.6
 TCLSH ?= tclsh
+
+$(BUILD_DIR)/tclllama_http_socket.so: generic/http_socket.c Makefile.local | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -std=c11 -fPIC -fvisibility=hidden -DUSE_TCL_STUBS -I"$(TCL_INCLUDE)" \
+		-shared $(LDFLAGS) -o "$@" "$<" $(TCL_STUB_LIBS)
 
 .PHONY: sha256 test-sha256
 sha256: $(BUILD_DIR)/sha256.so

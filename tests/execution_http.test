@@ -1,0 +1,703 @@
+#!/usr/bin/env tclsh
+# ========================================================================
+# execution_http.test -- Exercise the HTTP consumer of X1
+# Project: Tcl-Llama
+# Module: HTTP execution integration tests
+# License: See LICENSE.
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Drive TCP peers against real Thread producers and a loss-injecting
+#    common adapter. Optionally exercise native resident inference.
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest suite with a failing exit status.
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest 2, Thread 2.8, and Tcl-Llama built with the Linux socket
+#    module. The native case uses the installed binding and a local GGUF.
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Uses the sibling execution_fixture.tcl and reads an optional model.
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh tests/execution_http.test packageDirectory ?textGGUF?
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    Service each TCP and X1 observation in one interpreter. The injected
+#    loss runs last with an intentionally unreleased synthetic reservation.
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Run in a disposable interpreter on IPv4 loopback. No downloaded models.
+# ========================================================================
+
+if {[llength $argv] ni {1 2}} {
+    error "usage: tclsh execution_http.test packageDirectory ?textGGUF?"
+}
+lassign $argv packageDirectory textModel
+lappend auto_path [file normalize $packageDirectory]
+set argv {}
+package require Tcl 8.6
+package require tcltest 2
+package require -exact tclllama::application 0.1.0
+if {[package provide tclllama::execution] ne {} || [package provide Thread] ne {}} {
+    error "loading the application unexpectedly loaded execution"
+}
+package require -exact tclllama::execution::thread 0.1.0
+::tcltest::testConstraint native [expr {$textModel ne {}}]
+
+##########
+##########
+## Namespace: ::executionHttpTest
+## Description: Observe TCP framing, X1 credit and independent releases.
+## Public API: None.
+## Internal groups: Fixtures, observation and cases.
+## State: Current application, producer selection and bounded test event summaries.
+## Dependencies: The installed packages and Tcl sockets.
+## Lifecycle: Reset observations for each test, then collect tracked resources.
+## Restrictions: Run sequentially in the disposable test interpreter.
+namespace eval ::executionHttpTest {
+    namespace import ::tcltest::test
+    variable fixture [file join [file dirname [file normalize [info script]]] execution_fixture.tcl]
+    variable app {}
+    variable port {}
+    variable executor {}
+    variable jobs {}
+    variable requests {}
+    variable grants {}
+    variable cancels {}
+    variable frames {}
+    variable callbacks {}
+    variable oldTurn {}
+    variable clients {}
+    variable lostAssignment {}
+    variable payload [string repeat [binary format H* 00ff807f] 4096]
+}
+
+##########
+# ::executionHttpTest::await
+#
+# Description: Service events until a predicate succeeds or the test deadline expires.
+# Syntax: await predicate ?milliseconds?
+# Arguments: predicate - Caller expression; milliseconds - Maximum elapsed time.
+# Returns: Empty string.
+# Errors: Expired deadline or predicate failure.
+# Side effects: Executes pending socket, Thread and timer events.
+proc ::executionHttpTest::await {predicate {milliseconds 7000}} {
+    set deadline [expr {[clock milliseconds] + $milliseconds}]
+    while {![uplevel 1 [list expr $predicate]]} {
+        if {[clock milliseconds] >= $deadline} {
+            error "timed out waiting for $predicate"
+        }
+        after 1
+        update
+    }
+}
+
+##########
+# ::executionHttpTest::route
+#
+# Description: Bind an exact test route to a preselected executor and request.
+# Syntax: route request
+# Arguments: request - Validated application request.
+# Returns: Execution response descriptor.
+# Errors: Unknown test route.
+# Side effects: Records application request and connection identities.
+proc ::executionHttpTest::route {request} {
+    variable jobs
+    variable requests
+    set target [dict get $request target]
+    dict set requests $target $request
+    return [list execution 200 {*}[dict get $jobs $target]]
+}
+
+##########
+# ::executionHttpTest::track
+#
+# Description: Forward X1 commands and record the transport state at each control call.
+# Syntax: track owner method ?arg ...?
+# Arguments: owner - X1 command; method and args - Common command and arguments.
+# Returns: X1 method result.
+# Errors: Propagates X1 errors or inconsistent correlation.
+# Side effects: Wraps each submit callback and records credit and cancellation observations.
+# Processing flow: P1. Wrap submit. P2. Observe credit or cancellation. P3. Forward.
+proc ::executionHttpTest::track {owner method args} {
+    variable app
+    variable grants
+    variable cancels
+    variable callbacks
+    # --- P1. Wrap submit
+    if {$method eq "submit"} {
+        lassign $args request nextCmd
+        dict set callbacks [dict get $request id] $nextCmd
+        return [$owner submit $request [list ::executionHttpTest::consume $nextCmd]]
+    }
+
+    # --- P2. Check the delivery frontier at the control boundary
+    if {$method in {credit cancel}} {
+        set status [::tclllama::application::info $app]
+        lassign [dict get $callbacks [lindex $args 0]] command instance listener requestId
+        set correlation [dict get $status executions $requestId]
+        set connection [dict get $correlation connection]
+        set peer [dict get $status transport connections $connection]
+        if {$method eq "credit"} {
+            lappend grants [list {*}$args [dict get $peer pending] \
+                [dict get $correlation delivery]]
+        } else {
+            lappend cancels [list {*}$args [dict get $correlation delivery] \
+                [dict get $status active] [dict get $status transport occupied]]
+        }
+    }
+
+    # --- P3. Forward the command
+    return [$owner $method {*}$args]
+}
+
+##########
+# ::executionHttpTest::consume
+#
+# Description: Record the X1 event summary and exercise the original delivery callback.
+# Syntax: consume nextCmd event
+# Arguments: nextCmd - Original prefix; event - Validated X1 frame.
+# Returns: Empty string.
+# Errors: Propagates callback failures.
+# Side effects: Retains ordinals and lengths, plus one obsolete turn for replay checks.
+# Execution cycle: Called by X1 without nested event processing.
+proc ::executionHttpTest::consume {nextCmd event} {
+    variable frames
+    variable oldTurn
+    set id [dict get $event id]
+    set seq [dict get $event seq]
+    dict set frames $id $seq [dict remove $event data diagnostic]
+    if {[dict get $event type] eq "delta"} {
+        dict set frames $id $seq bytes [string length [dict get $event data]]
+    }
+    {*}$nextCmd $event
+    if {$oldTurn eq {} && [dict get $event type] eq "delta"} {
+        lassign $nextCmd command app listener requestId
+        set receipt [dict get $::tclllama::application::apps($app) streams $requestId continuation]
+        set oldTurn [list ::tclllama::application::turn $app $receipt $listener $requestId]
+    }
+    return {}
+}
+
+##########
+# ::executionHttpTest::start
+#
+# Description: Start one test listener and populate the selected routes.
+# Syntax: start specifications ?http? ?slots?
+# Arguments: specifications - Paths mapped to executor and request pairs.
+#    http - HTTP option overrides; slots - Bridge correlation capacity.
+# Returns: Empty string.
+# Errors: Listener or route configuration errors.
+# Side effects: Owns a listener until cleanup.
+proc ::executionHttpTest::start {specifications {http {}} {slots 16}} {
+    variable app
+    variable port
+    variable jobs
+    set jobs $specifications
+    set app [::tclllama::application::create [dict create executionSlots $slots \
+        limits {recordBytes 70000} http [dict merge \
+            {peers 3 chunk 4096 drainMs 190 stallMs 2000 streamMs 20000 responseMs 3000} $http]]]
+    foreach target [dict keys $jobs] {
+        ::tclllama::application::route $app GET $target ::executionHttpTest::route
+    }
+    set port [::tclllama::application::start $app]
+}
+
+##########
+# ::executionHttpTest::openPeer
+#
+# Description: Connect and send the requested exact routes in order.
+# Syntax: openPeer targets
+# Arguments: targets - Nonempty list of paths. The last request asks for close.
+# Returns: Nonblocking binary client socket.
+# Errors: Connection or write errors propagate.
+# Side effects: Owns a test socket and writes HTTP request headers.
+proc ::executionHttpTest::openPeer {targets} {
+    variable clients
+    variable port
+    set peer [socket 127.0.0.1 $port]
+    lappend clients $peer
+    chan configure $peer -blocking 0 -translation binary -buffering none
+    set last [lindex $targets end]
+    foreach target $targets {
+        set close [expr {$target eq $last ? "Connection: close\r\n" : ""}]
+        puts -nonewline $peer "GET $target HTTP/1.1\r\nHost: localhost\r\n$close\r\n"
+    }
+    return $peer
+}
+
+##########
+# ::executionHttpTest::readPeer
+#
+# Description: Drain a TCP socket at a controlled rate until EOF.
+# Syntax: readPeer peer ?delay?
+# Arguments: peer - Client socket; delay - Milliseconds between reads.
+# Returns: Complete HTTP octets.
+# Errors: Read failure or elapsed test deadline.
+# Side effects: Pumps events and appends client octets in 8 KiB reads.
+# Processing flow: Process events and read bounded slices until EOF.
+proc ::executionHttpTest::readPeer {peer {delay 0}} {
+    set wire {}
+    set deadline [expr {[clock milliseconds] + 15000}]
+    while {![chan eof $peer]} {
+        after $delay
+        update
+        append wire [read $peer 8192]
+        if {[clock milliseconds] >= $deadline} {
+            error "TCP response exceeded the test deadline"
+        }
+    }
+    return $wire
+}
+
+##########
+# ::executionHttpTest::decodeWire
+#
+# Description: Validate one chunked response and decode its NDJSON records.
+# Syntax: decodeWire wireName
+# Arguments: wireName - Caller variable holding response octets and any successor.
+# Returns: Ordered event dicts, HTTP chunk sizes and wire record sizes.
+# Errors: Invalid status, delimiters or JSON.
+# Side effects: Removes the consumed response from the caller's variable.
+# Processing flow: P1. Bound the head. P2. Validate chunk framing. P3. Decode records.
+proc ::executionHttpTest::decodeWire {wireName} {
+    upvar 1 $wireName rawResponse
+
+    # --- P1. Validate the head
+    set end [string first "\r\n\r\n" $rawResponse]
+    set header [string range $rawResponse 0 $end]
+    if {$end < 0 || ![string match "HTTP/1.1 200 *" $header]
+        || [string first "Transfer-Encoding: chunked" $header] < 0} {
+        error "expected a chunked 200 response"
+    }
+    set cursor [expr {$end + 4}]
+    set lengths {}
+    set payload {}
+
+    # --- P2. Recover HTTP data bytes and their fragment lengths
+    while {1} {
+        set end [string first "\r\n" $rawResponse $cursor]
+        set hex [string range $rawResponse $cursor [expr {$end - 1}]]
+        if {$end < 0 || ![regexp {^[a-f0-9]+$} $hex]} {
+            error "missing chunk size"
+        }
+        scan $hex %x length
+        set cursor [expr {$end + 2}]
+        set end [expr {$cursor + $length}]
+        if {[string range $rawResponse $end [expr {$end + 1}]] ne "\r\n"} {
+            error "invalid chunk delimiter"
+        }
+        if {!$length} {
+            set rawResponse [string range $rawResponse [expr {$end + 2}] end]
+            break
+        }
+        lappend lengths $length
+        append payload [string range $rawResponse $cursor [expr {$end - 1}]]
+        set cursor [expr {$end + 2}]
+    }
+
+    # --- P3. Require LF and preserve each typed object's values
+    set records {}
+    set sizes {}
+    if {[string index $payload end] ne "\n"} {
+        error "missing NDJSON delimiter"
+    }
+    foreach line [lrange [split $payload "\n"] 0 end-1] {
+        set record {}
+        foreach {key node} [::tclllama::json::payload [::tclllama::json::decode $line] object] {
+            dict set record $key [::tclllama::json::payload $node [::tclllama::json::type $node]]
+        }
+        lappend records $record
+        lappend sizes [expr {[string length $line] + 1}]
+    }
+    return [list $records $lengths $sizes]
+}
+
+##########
+# ::executionHttpTest::cleanup
+#
+# Description: Close ordinary sockets, applications and executors after their receipts.
+# Syntax: cleanup
+# Arguments: None.
+# Returns: Empty string.
+# Errors: Deadline or unexpected unreleased resource.
+# Side effects: Stops admission, collects owners and resets test observations.
+# Processing flow: Close clients, wait for releases and collect the executor.
+proc ::executionHttpTest::cleanup {} {
+    variable app
+    variable executor
+    variable clients
+    foreach peer $clients {
+        catch {close $peer}
+    }
+    set clients {}
+    if {$app ne {}} {
+        ::tclllama::application::stop $app
+        await {![dict get [::tclllama::application::info $app] transport occupied]
+            && ![dict size [dict get [::tclllama::application::info $app] executions]]}
+        ::tclllama::application::destroy $app
+        set app {}
+    }
+    if {$executor ne {}} {
+        $executor close cancel 0
+        await {[dict get [$executor info] state] eq "closed"}
+        $executor destroy
+        set executor {}
+    }
+    if {[namespace which ::executionHttpTest::executor] ne {}} {
+        rename ::executionHttpTest::executor {}
+    }
+    foreach name {requests grants cancels frames callbacks oldTurn} {
+        set ::executionHttpTest::$name {}
+    }
+    return {}
+}
+
+##########
+# ::executionHttpTest::synthetic
+#
+# Description: Start real Thread owners using the shared execution fixture.
+# Syntax: synthetic
+# Arguments: None.
+# Returns: Fully qualified command that traces the owner controls.
+# Errors: Thread startup errors propagate.
+# Side effects: Creates two specialized owners and one observation alias.
+proc ::executionHttpTest::synthetic {} {
+    variable executor
+    variable fixture
+    set owners [dict create producer [dict create kinds {stress stream pause} file $fixture] \
+        neighbor [dict create kinds {copy} file $fixture]]
+    set executor [::tclllama::execution::thread::create $owners \
+        {requestBytes 20000 resultBytes 16384 deltaBytes 16384 creditBytes 16384 \
+        totalDeltaBytes 4194304 cancelMilliseconds 2500 releaseMilliseconds 2500}]
+    return [interp alias {} ::executionHttpTest::executor {} ::executionHttpTest::track $executor]
+}
+
+##########
+# ::executionHttpTest::lossAdapter
+#
+# Description: Commit a delta, then report that its assigned owner disappeared.
+# Syntax: lossAdapter method ?arg ...?
+# Arguments: method and args - Common adapter commands from X1.
+# Returns: Poll frames and absence, or an empty control result.
+# Errors: Unimplemented commands fail the fixture.
+# Side effects: Records the single assignment.
+# Processing flow: Save the assignment, supply one batch with no release proof.
+proc ::executionHttpTest::lossAdapter {method args} {
+    variable lostAssignment
+    switch -- $method {
+        assign {
+            if {$lostAssignment ne {}} {
+                error "unexpected replay"
+            }
+            lassign $args owner epoch request
+            set lostAssignment [dict create version 1 epoch $epoch id [dict get $request id] \
+                at [::tclllama::execution::now]]
+        }
+        poll {
+            set started [dict merge $lostAssignment {seq 1 type started}]
+            set delta [dict merge $lostAssignment {seq 2 type delta data prefix}]
+            return [dict create frames [list $started $delta] release {} gone 1]
+        }
+        cancel - credit {}
+        default {error "unexpected adapter method $method"}
+    }
+    return {}
+}
+
+namespace eval ::executionHttpTest {
+    test execution-http-1.1 {slow TCP preserves X1 sequences, octets and exact credit} -setup {
+        set e [synthetic]
+        start [dict create /slow [list $e [dict create id 1 kind stress data $payload]] \
+            /neighbor [list $e {id 2 kind copy data neighbor}]]
+    } -body {
+        set slow [openPeer /slow]
+        await {[dict exists $requests /slow]}
+        set c [dict get $requests /slow connection]
+        set r [dict get $requests /slow id]
+        await {[dict get [::tclllama::application::info $app] transport connections $c pending] > 0}
+        set before [llength $grants]
+        set snapshot [::tclllama::application::info $app]
+        {*}$oldTurn
+        set cb [dict get $callbacks 1]
+        set known [dict get $snapshot executions $r]
+        {*}$cb [dict create version 1 epoch expired id 1 seq [expr {[dict get $known seq] + 1}] \
+            type released]
+        set foreignIgnored [expr {$known eq [dict get [::tclllama::application::info $app] executions $r]}]
+        set wire [readPeer [openPeer /neighbor]]
+        lassign [decodeWire wire] neighbor
+        set stillBlocked [expr {$before == [llength $grants] && [dict get \
+            [::tclllama::application::info $app] transport connections $c pending] > 0}]
+        set wire [readPeer $slow 2]
+        lassign [decodeWire wire] records chunks sizes
+        set expectedHex [binary encode hex $payload]
+        set expectedSeq {}
+        set valid 1
+        dict for {seq frame} [dict get $frames 1] {
+            if {[dict get $frame type] in {delta result terminal}} {
+                lappend expectedSeq $seq
+            }
+        }
+        set actualSeq {}
+        foreach record $records {
+            lappend actualSeq [dict get $record seq]
+            set event [dict get $frames 1 [dict get $record seq]]
+            if {[dict get $record type] ne [dict get $event type] || [dict get $record id] != 1
+                || [dict get $record epoch] ne [dict get $event epoch]
+                || ([dict exists $record dataHex] && [dict get $record dataHex] ne $expectedHex)} {
+                set valid 0
+            }
+        }
+        set lastAck 0
+        foreach grant $grants {
+            lassign $grant id seq bytes events pending delivery
+            if {$id != 1 || $seq <= $lastAck || $bytes != 16384 || $events != 1
+                || $pending != 0 || $delivery ne "active"
+                || [dict get $frames 1 $seq type] ne "delta"} {
+                set valid 0
+            }
+            set lastAck $seq
+        }
+        set expectedChunks {}
+        foreach size $sizes {
+            while {$size > 0} {
+                set fragment [expr {min($size, 4096)}]
+                lappend expectedChunks $fragment
+                incr size -$fragment
+            }
+        }
+        set terminal [lindex $records end]
+        set result [lindex $records end-1]
+        set stats [::tclllama::application::info $app]
+        puts [list slowRecords [llength $records] chunks [llength $chunks] \
+            acks [llength $grants] peakRecord [dict get $stats metrics peakRecordBytes] \
+            executorPeaks [dict get [$executor info] peaks]]
+        list $foreignIgnored $stillBlocked [dict get [lindex $neighbor end] outcome] \
+            [llength $records] [expr {$wire eq {} && $actualSeq eq $expectedSeq}] \
+            [expr {$chunks eq $expectedChunks}] $valid [expr {[llength $grants] >= 191}] \
+            [dict get $terminal outcome] [expr {[dict get $terminal lastCommitted] == [dict get $result seq]}] \
+            [dict get [$executor info] peaks unackedEvents]
+    } -cleanup {
+        cleanup
+    } -result {1 1 ok 194 1 1 1 1 ok 1 1}
+
+    test execution-http-1.2 {permanent pressure revokes delivery while the socket is still charged} -setup {
+        set e [synthetic]
+        start [dict create /blocked [list $e [dict create id 1 kind stress data $payload]] \
+            /next [list $e {id 2 kind copy data successor}]] {stallMs 650}
+    } -body {
+        openPeer /blocked
+        await {[dict exists $requests /blocked]}
+        set c [dict get $requests /blocked connection]
+        await {[dict get [::tclllama::application::info $app] transport connections $c pending] > 0}
+        set before [llength $grants]
+        set wire [readPeer [openPeer /next]]
+        lassign [decodeWire wire] next
+        await {[llength $cancels] == 1}
+        set retired [::tclllama::application::info $app]
+        set peer [dict get $retired transport connections $c]
+        await {![dict size [dict get [::tclllama::application::info $app] executions]]}
+        set workReleasedBeforeSocket [dict exists \
+            [dict get [::tclllama::application::info $app] transport connections] $c]
+        await {![dict exists [dict get [::tclllama::application::info $app] transport connections] $c]}
+        set job [$executor status 1]
+        puts [list blocked $peer cancelled $cancels creditCount $before \
+            result [dict get $job outcome] released [dict get $job releasedAt]]
+        list [dict get $peer phase] [expr {[dict get $peer pending] > 0}] \
+            [dict get $retired active] $workReleasedBeforeSocket \
+            [expr {$before == [llength $grants]}] \
+            [lrange [lindex $cancels 0] 1 end] [dict get [lindex $next end] outcome] \
+            [dict get $job outcome]
+    } -cleanup {
+        cleanup
+    } -result {retired 1 0 1 1 {http-writeTimeout detached 0 1} ok cancelled}
+
+    test execution-http-1.3 {disconnect cancels and keeps the X1 receipt through unwind} -setup {
+        set e [synthetic]
+        start [dict create /disconnect [list $e {id 1 kind pause data late}] \
+            /after [list $e {id 2 kind copy data next}]] {maxRequests 1} 1
+    } -body {
+        set peer [openPeer /disconnect]
+        await {[$executor status 1] ne {} && [dict get [$executor status 1] startedAt] ne {}}
+        close $peer
+        set clients {}
+        await {[llength $cancels] == 1}
+        set state [::tclllama::application::info $app]
+        set r [dict get $requests /disconnect id]
+        set held [dict get $state executions $r delivery]
+        set stillCharged [dict get [$executor info] jobs]
+        set wire [readPeer [openPeer /after]]
+        set full [expr {[string match "HTTP/1.1 503 *" $wire] && [$executor status 2] eq {}}]
+        await {![dict size [dict get [::tclllama::application::info $app] executions]]}
+        set wire [readPeer [openPeer /after]]
+        lassign [decodeWire wire] next
+        list $held $stillCharged [dict get $state transport occupied] \
+            [lindex [lindex $cancels 0] 1] [dict get [$executor status 1] outcome] \
+            $full [dict get [lindex $next end] outcome]
+    } -cleanup {
+        cleanup
+    } -result {detached 1 0 http-peerEof cancelled 1 ok}
+
+    test execution-http-1.4 {response timeout cancels before the uncommitted 503 drains} -setup {
+        set e [synthetic]
+        start [dict create /timeout [list $e {id 1 kind pause data late}]] {responseMs 85}
+    } -body {
+        set wire [readPeer [openPeer /timeout]]
+        await {[llength $cancels] == 1}
+        set result [list [string match "HTTP/1.1 503 *" $wire] \
+            [lrange [lindex $cancels 0] 1 end]]
+        await {![dict size [dict get [::tclllama::application::info $app] executions]]}
+        lappend result [dict get [$executor status 1] outcome]
+    } -cleanup {
+        cleanup
+    } -result {1 {http-responseTimeout detached 0 1} cancelled}
+
+    test execution-http-1.5 {stop releases HTTP independently and retains pending execution} -setup {
+        set e [synthetic]
+        start [dict create /stop [list $e {id 1 kind pause data late}]]
+    } -body {
+        openPeer /stop
+        await {[$executor status 1] ne {} && [dict get [$executor status 1] startedAt] ne {}}
+        set physical [::tclllama::application::stop $app]
+        set pendingDestroy [catch {::tclllama::application::destroy $app}]
+        await {![dict size [dict get [::tclllama::application::info $app] executions]]}
+        list $physical $pendingDestroy [lrange [lindex $cancels 0] 1 end] \
+            [dict get [$executor status 1] outcome]
+    } -cleanup {
+        cleanup
+    } -result {0 1 {http-stopped detached 0 1} cancelled}
+
+    test execution-http-1.6 {control survives zero data credit and preserves keepalive order} -setup {
+        set e [synthetic]
+        start [dict create /deadline [list $e \
+            {id 1 kind stream data blocked initialEvents 0 runTimeout 70}] /result [list $e \
+            {id 2 kind copy data terminal-result initialEvents 0 initialBytes 0}]]
+    } -body {
+        set wire [readPeer [openPeer {/deadline /result}]]
+        lassign [decodeWire wire] first
+        lassign [decodeWire wire] second
+        set terminal [lindex $first 0]
+        set result [lindex $second 0]
+        list [dict get $terminal type] [dict get $terminal outcome] \
+            [dict get $terminal lastCommitted] [llength $first] \
+            [binary decode hex [dict get $result dataHex]] [dict get [lindex $second end] outcome] \
+            [expr {[dict get $requests /deadline connection] eq [dict get $requests /result connection]}] \
+            [expr {[dict get $requests /deadline id] ne [dict get $requests /result id]}] \
+            [llength $grants] [llength $cancels] [expr {$wire eq {}}]
+    } -cleanup {
+        cleanup
+    } -result {terminal cancelled 0 1 terminal-result ok 1 1 0 0 1}
+
+    test execution-http-1.7 {native inference streams and releases its resident lease} \
+        -constraints native -setup {
+        package require -exact tclllama::execution::native 0.1.0
+        package require -exact tclllama::resident 0.1.0
+        set artifact [::tclllama::resident::identify $::textModel]
+        set kind [::tclllama::resident::kind $artifact]
+        set executor [::tclllama::execution::thread::create \
+            [dict create resident [::tclllama::resident::ownerSpec $artifact]] \
+            {cancelMilliseconds 3000 releaseMilliseconds 3000}]
+        set e [interp alias {} ::executionHttpTest::executor {} ::executionHttpTest::track $executor]
+        set data [::tclllama::execution::native::pack \
+            {operation generate text {Once upon a time} stream 1 maxTokens 8}]
+        set job [dict create id 1 kind $kind data $data runTimeout 12000]
+        start [dict create /native [list $e $job] /cancelNative \
+            [list $e [dict replace $job id 2 initialEvents 0]]] \
+            {responseMs 12000 maxRequests 1}
+    } -body {
+        set wire [readPeer [openPeer /native] 1]
+        lassign [decodeWire wire] records
+        set nativeResult [lindex $records end-1]
+        set terminal [lindex $records end]
+        set unpacked [::tclllama::execution::native::unpack \
+            [binary decode hex [dict get $nativeResult dataHex]]]
+        await {![dict size [dict get [::tclllama::application::info $app] executions]]}
+        set resident [$executor ownerControl resident status]
+        set peer [openPeer /cancelNative]
+        await {[dict get [$executor ownerControl resident status] contextCreates] == 2
+            && [dict get [$executor ownerControl resident status] lease] ne {}}
+        close $peer
+        set clients [lrange $clients 0 end-1]
+        await {[llength $cancels] == 1}
+        await {![dict size [dict get [::tclllama::application::info $app] executions]]}
+        set afterCancel [$executor ownerControl resident status]
+        set cancelled [$executor status 2]
+        puts [list native [llength $records] credits [llength $grants] resident \
+            [dict filter $resident key state lease contextCreates contextFrees modelCreates modelFrees] \
+            cancelled [dict filter $cancelled key outcome cancelAt cancelSeenAt returnedAt releasedAt] \
+            afterCancel [dict filter $afterCancel key state lease contextCreates contextFrees]]
+        list [dict get [lindex $records 0] type] [dict get $terminal outcome] \
+            [dict get $unpacked type] [dict get $resident lease] \
+            [dict get $resident contextCreates] [dict get $resident contextFrees] \
+            [expr {[dict get $resident modelCreates] == 1 && [dict get $resident modelFrees] == 0}] \
+            [dict get $cancelled outcome] [dict get $afterCancel lease] \
+            [dict get $afterCancel contextCreates] [dict get $afterCancel contextFrees] \
+            [dict get $afterCancel modelCreates]
+    } -cleanup {
+        cleanup
+    } -result {delta ok text {} 1 1 1 cancelled {} 2 2 1}
+
+    test execution-http-1.8 {reset during a persistent stream cancels exactly once} -setup {
+        set e [synthetic]
+        start [dict create /reset [list $e [dict create id 1 kind stress data $payload]]]
+    } -body {
+        set peer [openPeer /reset]
+        await {[dict exists $requests /reset]}
+        set c [dict get $requests /reset connection]
+        await {[dict get [::tclllama::application::info $app] transport connections $c pending] > 0}
+        set before [llength $grants]
+        # Linux resets a TCP peer when close discards unread received bytes.
+        close $peer
+        set clients {}
+        await {[llength $cancels] == 1
+            && ![dict size [dict get [::tclllama::application::info $app] executions]]
+            && ![dict get [::tclllama::application::info $app] transport occupied]}
+        list [lrange [lindex $cancels 0] 1 end] [dict get [$executor status 1] outcome] \
+            [expr {$before == [llength $grants]}]
+    } -cleanup {
+        cleanup
+    } -result {{http-ioError detached 0 1} cancelled 1}
+
+    test execution-http-1.9 {lost execution retains its receipt until host collection} -setup {
+        set lost [::tclllama::execution::create ::executionHttpTest::lossAdapter {slot copy}]
+        set e [synthetic]
+        start [dict create /lost [list $lost {id 1 kind copy data ignored}] \
+            /new [list $e {id 1 kind copy data explicit}]] {} 2
+    } -body {
+        set wire [readPeer [openPeer /lost]]
+        lassign [decodeWire wire] lostEvents
+        set oldId [dict get $requests /lost id]
+        set hold [dict get [::tclllama::application::info $app] executions $oldId]
+        set wire [readPeer [openPeer /new]]
+        lassign [decodeWire wire] newEvents
+        ::tclllama::application::stop $app
+        await {![dict get [::tclllama::application::info $app] transport occupied]}
+        set snapshot [::tclllama::application::info $app]
+        puts [list loss $hold escalation [dict get [$lost info] escalation] \
+            remainingExecutions [dict size [dict get $snapshot executions]]]
+        list [dict get [lindex $lostEvents 0] type] \
+            [dict get [lindex $lostEvents end] outcome] [dict get $hold delivery] \
+            [dict get $hold released] [dict get [$lost info] jobs] \
+            [dict size [dict get $snapshot executions]] \
+            [expr {[dict get $hold epoch] ne [dict get [lindex $newEvents 0] epoch]}] \
+            [binary decode hex [dict get [lindex $newEvents 0] dataHex]] \
+            [dict get [lindex $newEvents end] outcome] \
+            [catch {::tclllama::application::destroy $app}]
+    } -cleanup {
+        # The simulated lost owner has no release proof. Scope it to this process.
+        set app {}
+        cleanup
+    } -result {delta lost detached 0 1 1 1 explicit ok 1}
+}
+
+set failures $::tcltest::numTests(Failed)
+::tcltest::cleanupTests
+exit [expr {$failures != 0}]

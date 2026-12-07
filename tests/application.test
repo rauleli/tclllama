@@ -1,0 +1,609 @@
+# ========================================================================
+# application.test -- Exercise the loopback application contract
+# Project: Tcl-Llama
+# Module: Application contract tests
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Exercise routing, typed validation, response delivery and retirement.
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone tcltest suite.
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, tcltest, the application packages and IPv4 loopback.
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    Sources the package scripts when APPLICATION_PACKAGE_DIR is absent.
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    APPLICATION_PACKAGE_DIR selects a directory containing the installed index.
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh tests/application.test
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    Uses two isolated listeners, one request per socket, and synthetic producers.
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    No native package, models or external services are needed.
+# ========================================================================
+
+package require Tcl 8.6
+package require tcltest 2
+if {[info exists ::env(APPLICATION_PACKAGE_DIR)]} {
+    lappend auto_path $::env(APPLICATION_PACKAGE_DIR)
+} else {
+    set lib [file join [file dirname [info script]] .. library]
+    package ifneeded tclllama::http 0.1.0 [list source [file join $lib http_transport.tcl]]
+    package ifneeded tclllama::json 0.1.0 \
+        [list apply {{script} {
+            source $script
+            package provide tclllama::json 0.1.0
+        }} [file join $lib json_codec.tcl]]
+    package ifneeded tclllama::application 0.1.0 [list source [file join $lib application.tcl]]
+}
+package require -exact tclllama::application 0.1.0
+namespace import ::tcltest::test
+
+##########
+##########
+## Namespace: ::applicationTest
+## Description: Synthetic handlers and raw socket client for the application suite.
+## Public API: None.
+## Internal groups: Fixtures and client helpers.
+## State: Per-producer pull counts and cleanup receipts.
+## Dependencies: tclllama::application, tclllama::json and Tcl sockets.
+## Lifecycle: Initialized by the suite and discarded after cleanup.
+## Restrictions: Synthetic loopback traffic only.
+namespace eval ::applicationTest {
+    variable counters {}
+    variable cleaned {}
+}
+
+
+# ---------- Fixtures ----------
+
+##########
+# ::applicationTest::reply
+#
+# Description: Return a test response using the selected mode.
+# Syntax: ::applicationTest::reply kind request
+# Arguments: kind - Fixture response choice; request - Prepared application request.
+# Returns: A response descriptor.
+# Errors: The fail fixture raises a diagnostic that must stay private.
+# Side effects: Initializes pull state for a stream.
+# Execution cycle: Invoked synchronously by the route dispatcher.
+proc ::applicationTest::reply {kind request} {
+    variable counters
+    switch -- $kind {
+        empty {return {empty 204}}
+        text {return [list json 200 [::tclllama::json::make string second]]}
+        json - binary {return [list $kind 200 [dict get $request data]]}
+        fail {error "private callback text"}
+        stream - before - after - abort - emptyStream {
+            set id [dict get $request id]
+            dict set counters $id 0
+            return [list stream 200 [list ::applicationTest::next $kind $id] \
+                [list ::applicationTest::cleanup $id] [expr {$kind ne "abort"}]]
+        }
+    }
+}
+
+##########
+# ::applicationTest::next
+#
+# Description: Produce a record or fail at the selected commitment point.
+# Syntax: ::applicationTest::next kind id
+# Arguments: kind - Fixture choice; id - Request identity.
+# Returns: An NDJSON record descriptor or finish.
+# Errors: Intentional test diagnostic in failure fixtures.
+# Side effects: Counts pulls under the request identity.
+# Execution cycle: Invoked on application turns until finish, failure or cleanup.
+proc ::applicationTest::next {kind id} {
+    variable counters
+    set pull [dict incr counters $id]
+    set count [dict get $pull $id]
+    if {$kind eq "before" || ($count == 2 && $kind in {after abort})} {
+        error "private producer text"
+    }
+    if {$kind eq "emptyStream" || $count > 2} {
+        return {finish}
+    }
+    set value [encoding convertfrom utf-8 [binary decode hex f09f9880]]
+    return [list record [::tclllama::json::make string "$value\n$count"]]
+}
+
+##########
+# ::applicationTest::cleanup
+#
+# Description: Record cleanup and drop fixture ownership.
+# Syntax: ::applicationTest::cleanup id reason
+# Arguments: id - Request identity; reason - Delivery end observation.
+# Returns: Empty string.
+# Errors: None expected.
+# Side effects: Removes the producer counter and saves one receipt.
+# Execution cycle: Invoked once when the application retires the producer.
+proc ::applicationTest::cleanup {id reason} {
+    variable counters
+    variable cleaned
+    dict unset counters $id
+    lappend cleaned [list $id $reason]
+    return {}
+}
+
+##########
+# ::applicationTest::checkDomain
+#
+# Description: Reject a nested application constraint after ordinary schema checks.
+# Syntax: ::applicationTest::checkDomain request
+# Arguments: request - Prepared JSON request.
+# Returns: Empty string.
+# Errors: Controlled rejection if the items array is empty.
+# Side effects: None.
+# Execution cycle: Called once before the route handler.
+proc ::applicationTest::checkDomain {request} {
+    set items [::tclllama::json::member [dict get $request data] items]
+    if {![llength [::tclllama::json::payload $items array]]} {
+        ::tclllama::application::reject invalidRequest
+    }
+    return {}
+}
+
+
+# ---------- Client ----------
+
+##########
+# ::applicationTest::pause
+#
+# Description: Let the notifier handle timers and readiness before retrying.
+# Syntax: ::applicationTest::pause
+# Arguments: None.
+# Returns: Empty string.
+# Errors: None expected.
+# Side effects: Pumps Tcl events from the test driver.
+# Execution cycle: A one-shot test timer wakes this wait after one millisecond or later.
+proc ::applicationTest::pause {} {
+    after 1 {set ::applicationTest::tick 1}
+    vwait ::applicationTest::tick
+    return {}
+}
+
+##########
+# ::applicationTest::fetch
+#
+# Description: Send exact octets and collect a complete raw response with a deadline.
+# Syntax: ::applicationTest::fetch port method target ?headers? ?body? ?framing?
+# Arguments: port - Listener port; method and target - Request line values;
+#    headers - Additional raw header lines with CRLF; body - Request octets;
+#    framing - length (default) or chunked (one octet per chunk).
+# Returns: Raw response through EOF.
+# Errors: I/O failure or response deadline.
+# Side effects: Opens and closes one client and services the notifier.
+# Processing flow: P1. Send the request. P2. Read to EOF under a test deadline.
+proc ::applicationTest::fetch {port method target {headers {}} {body {}} {framing length}} {
+    set sock [socket 127.0.0.1 $port]
+    try {
+        # --- P1. Write a binary request
+        chan configure $sock -blocking 0 -translation binary -buffering none
+        set head "$method $target HTTP/1.1\r\nHost: localhost\r\n${headers}"
+        if {$framing eq "chunked"} {
+            append head "Transfer-Encoding: chunked\r\n\r\n"
+            set encoded {}
+            for {set index 0} {$index < [string length $body]} {incr index} {
+                append encoded "1\r\n" [string index $body $index] "\r\n"
+            }
+            set body "${encoded}0\r\nX-Trace: test\r\n\r\n"
+        } else {
+            append head "Content-Length: [string length $body]\r\n\r\n"
+        }
+        puts -nonewline $sock [binary format a*a* $head $body]
+
+        # --- P2. Read without blocking server progress
+        return [readWire $sock]
+    } finally {
+        close $sock
+    }
+}
+
+##########
+# ::applicationTest::readWire
+#
+# Description: Read exact bytes through EOF while servicing the test notifier.
+# Syntax: ::applicationTest::readWire sock
+# Arguments: sock - Open nonblocking binary test socket.
+# Returns: Response bytes, including an intentionally incomplete response.
+# Errors: Read errors or deadline.
+# Side effects: Services Tcl events outside the callbacks.
+proc ::applicationTest::readWire {sock} {
+    set deadline [expr {[clock milliseconds] + 3000}]
+    set wire {}
+    while {![eof $sock]} {
+        append wire [read $sock]
+        if {[clock milliseconds] > $deadline} {
+            error "response deadline"
+        }
+        if {![eof $sock]} {
+            pause
+        }
+    }
+    return $wire
+}
+
+##########
+# ::applicationTest::splitResponse
+#
+# Description: Separate the raw status, head and body for assertions.
+# Syntax: ::applicationTest::splitResponse wire
+# Arguments: wire - Complete or intentionally aborted HTTP response.
+# Returns: List of status code, raw head and body bytes.
+# Errors: Invalid status line or absent head delimiter.
+# Side effects: None.
+proc ::applicationTest::splitResponse {wire} {
+    set end [string first "\r\n\r\n" $wire]
+    if {$end < 0 || ![regexp {^HTTP/1\.1 ([0-9]{3}) } $wire -> code]} {
+        error "invalid response"
+    }
+    return [list $code [string range $wire 0 [expr {$end - 1}]] \
+        [string range $wire [expr {$end + 4}] end]]
+}
+
+##########
+# ::applicationTest::chunks
+#
+# Description: Verify and combine chunk payloads independently of the HTTP package.
+# Syntax: ::applicationTest::chunks body
+# Arguments: body - Raw chunked representation.
+# Returns: Combined payload, chunk count and terminal-presence flag.
+# Errors: Malformed size, separator or terminal.
+# Side effects: None.
+proc ::applicationTest::chunks {body} {
+    set payload {}
+    set count 0
+    while {$body ne {}} {
+        set end [string first "\r\n" $body]
+        if {$end < 1 || [scan [string range $body 0 [expr {$end - 1}]] %x size] != 1} {
+            error "bad chunk"
+        }
+        set body [string range $body [expr {$end + 2}] end]
+        if {$size == 0 && $body eq "\r\n"} {
+            return [list $payload $count 1]
+        }
+        if {$size == 0 || [string range $body $size [expr {$size + 1}]] ne "\r\n"} {
+            error "bad chunk boundary"
+        }
+        append payload [string range $body 0 [expr {$size - 1}]]
+        set body [string range $body [expr {$size + 2}] end]
+        incr count
+    }
+    return [list $payload $count 0]
+}
+
+set primary [::tclllama::application::create \
+    {http {chunk 3 maxRequests 1} methods {GET HEAD POST PUT OPTIONS} limits {requestBytes 128 values 12}}]
+set other [::tclllama::application::create {http {maxRequests 1}}]
+set reply ::applicationTest::reply
+set greeting [list $reply empty]
+foreach method {GET HEAD} {
+    ::tclllama::application::route $primary $method / $greeting
+}
+set fields {
+    name {type string required 1}
+    count {type number required 1 number int64 min -2 max 3}
+    mark {type boolean nullable 1}
+}
+set routeOpts [list body json schema [list fields $fields] limits {requestBytes 80}]
+::tclllama::application::route $primary POST /json [list $reply json] $routeOpts
+::tclllama::application::route $primary PUT /json [list $reply json] $routeOpts
+::tclllama::application::route $primary HEAD /json [list $reply text]
+::tclllama::application::route $primary POST /raw [list $reply binary] {body binary}
+::tclllama::application::route $primary POST /quota [list $reply json] \
+    {body json schema {root array} limits {values 3}}
+::tclllama::application::route $primary POST /domain [list $reply json] \
+    {body json schema {fields {items {type array required 1}} unknown allow}
+        validateCmd ::applicationTest::checkDomain}
+foreach kind {fail stream before after abort} {
+    ::tclllama::application::route $primary GET /$kind [list $reply $kind]
+}
+::tclllama::application::route $primary GET /tooBig [list $reply text] {limits {responseBytes 3}}
+::tclllama::application::route $primary GET /tooBigRecord [list $reply stream] {limits {recordBytes 9}}
+::tclllama::application::route $primary GET /smallTerminal [list $reply after] {limits {recordBytes 12}}
+::tclllama::application::route $primary GET /emptyStream [list $reply emptyStream]
+::tclllama::application::route $primary POST /rounded [list $reply json] \
+    {body json schema {fields {d {type number number double min -0.5 max 0.5}}} limits {depth 2}}
+::tclllama::application::route $other GET / [list $reply text]
+
+test application-config-1.1 {routes reject duplicates and targets outside H1A} -body {
+    list [catch {::tclllama::application::route $primary GET / $greeting}] \
+        [catch {::tclllama::application::route $primary GET {/x?q=a} $greeting}] \
+        [catch {::tclllama::application::route $primary GET /x $greeting {limits {values 13}}}]
+} -result {1 1 1}
+
+test application-config-1.2 {route declarations reject ambiguous policy and inverted ranges} -body {
+    list [catch {::tclllama::application::route $primary POST /x $greeting \
+        {body binary schema {root number}}}] \
+        [catch {::tclllama::application::route $primary POST /x $greeting \
+        {body json schema {fields {n {type number number double min 3 max 2}}}}}]
+} -result {1 1}
+
+set p [::tclllama::application::start $primary]
+set q [::tclllama::application::start $other]
+set fetch ::applicationTest::fetch
+set parse ::applicationTest::splitResponse
+set jsonHeader "Content-Type: application/json\r\n"
+set octetHeader "Content-Type: application/octet-stream\r\n"
+
+foreach {case method target expected} {
+    root GET / 204 absent GET /missing 404 exact GET /JSON 404
+    known GET /json 405 unimplemented TRACE / 501 unknown FOO / 501
+    bad-target GET /invalid?x 400
+} {
+    test application-route-1.$case {route and method status are distinct} -body {
+        lindex [{*}$parse [{*}$fetch $p $method $target]] 0
+    } -result $expected
+}
+
+test application-route-2.1 {405 lists only the registered methods in deterministic order} -body {
+    set head [lindex [{*}$parse [{*}$fetch $p GET /json]] 1]
+    regexp {\r\nAllow: HEAD, POST, PUT\r\n} "$head\r\n"
+} -result 1
+
+test application-route-2.2 {routing and lifecycle are independent by instance} -body {
+    lassign [{*}$parse [{*}$fetch $q GET /]] status head body
+    list $status $body [catch {::tclllama::application::route $primary GET /x $greeting}]
+} -result {200 {"second"} 1}
+
+test application-route-2.3 {HEAD carries the representation length without bytes} -body {
+    lassign [{*}$parse [{*}$fetch $p HEAD /json]] status head body
+    list $status [regexp {Content-Length: 8} $head] $body
+} -result {200 1 {}}
+
+foreach {case headers status} {
+    missing {} 415
+    wrong "Content-Type: text/plain\r\n" 415
+    charset "Content-Type: application/json; charset=latin1\r\n" 415
+    valid "content-type: Application/JSON; Charset=\"UTF-8\"\r\n" 200
+    duplicate "Content-Type: application/json\r\ncontent-type: application/json\r\n" 400
+} {
+    test application-media-1.$case {select the content type before decoding} -body {
+        lindex [{*}$parse [{*}$fetch $p POST /json $headers {{"name":"","count":0}}]] 0
+    } -result $status
+}
+
+foreach {case value status} {
+    min {{"name":"","count":-2}} 200
+    max {{"name":"","count":3,"mark":null}} 200
+    optional {{"name":"","count":0,"mark":false}} 200
+    root {[]} 400
+    missing {{"count":0}} 400
+    null {{"name":null,"count":0}} 400
+    type {{"name":"","count":"1"}} 400
+    below {{"name":"","count":-3}} 400
+    above {{"name":"","count":4}} 400
+    rounded {{"name":"","count":1.0}} 400
+    unknown {{"name":"","count":0,"magic":true}} 400
+    duplicate {{"name":"","count":1,"\u0063ount":2}} 400
+    syntax {{"name":"","count":0,}} 400
+} {
+    test application-schema-1.$case {validate syntax, exact types, presence and bounds} -body {
+        lindex [{*}$parse [{*}$fetch $p POST /json $jsonHeader $value]] 0
+    } -result $status
+}
+
+test application-schema-2.1 {nested validator can accept or reject independently} -body {
+    set good [{*}$parse [{*}$fetch $p POST /domain $jsonHeader {{"items":[false],"extra":0}}]]
+    set bad [{*}$parse [{*}$fetch $p POST /domain $jsonHeader {{"items":[]}}]]
+    list [lindex $good 0] [lindex $bad 0] [lindex $bad 2]
+} -result {200 400 {{"error":"invalidRequest"}}}
+
+test application-schema-2.2 {literal UTF-8 astral value reaches JSON response as exact octets} -body {
+    set input [binary decode hex 7b226e616d65223a22f09f9880222c22636f756e74223a307d]
+    lassign [{*}$parse [{*}$fetch $p POST /json $jsonHeader $input]] status head body
+    list $status [expr {[binary encode hex $body] eq [binary encode hex $input]}]
+} -result {200 1}
+
+test application-body-1.1 {binary input and output preserve octets without using the codec} -body {
+    set bytes [binary decode hex 00ff80c328f09f9880]
+    lassign [{*}$parse [{*}$fetch $p POST /raw $octetHeader $bytes]] status head body
+    list $status [regexp {Content-Type: application/octet-stream} $head] [binary encode hex $body]
+} -result {200 1 00ff80c328f09f9880}
+
+test application-body-1.2 {no-body route rejects a body} -body {
+    lindex [{*}$parse [{*}$fetch $p GET / {} x]] 0
+} -result 400
+
+test application-chunked-1.1 {valid JSON and binary results match under both delimiters} -body {
+    set json [binary decode hex 7b226e616d65223a22f09f9880222c22636f756e74223a307d]
+    set raw [binary decode hex 000d0aff80f09f9880]
+    set results {}
+    foreach target {/json /raw} headers [list $jsonHeader $octetHeader] input [list $json $raw] {
+        lassign [{*}$parse [{*}$fetch $p POST $target $headers $input length]] a head fixed
+        lassign [{*}$parse [{*}$fetch $p POST $target $headers $input chunked]] b head chunked
+        lappend results $a $b [expr {[binary encode hex $fixed] eq [binary encode hex $chunked]}]
+    }
+    set results
+} -result {200 200 1 200 200 1}
+
+test application-chunked-1.2 {both delimiters apply the same JSON errors and decoded quotas} -body {
+    set results {}
+    foreach input [list {{"name":"x","count":0,}} {{"name":"x","count":0,"count":1}} \
+        [binary decode hex 7b226e616d65223a22c328227d] [string repeat x 81]] {
+        foreach framing {length chunked} {
+            lassign [{*}$parse [{*}$fetch $p POST /json $jsonHeader $input $framing]] code head body
+            lappend results [list $code $body]
+        }
+    }
+    list [lmap pair $results {lindex $pair 0}] [expr {
+        [lindex $results 0] eq [lindex $results 1] &&
+        [lindex $results 2] eq [lindex $results 3] &&
+        [lindex $results 4] eq [lindex $results 5] &&
+        [lindex $results 6] eq [lindex $results 7]
+    }]
+} -result {{400 400 400 400 400 400 413 413} 1}
+
+test application-quota-1.1 {global ingress cap and tighter route cap reject before decoding} -body {
+    set before [dict get [::tclllama::application::info $primary] metrics decode count]
+    set statuses {}
+    foreach size {81 129} {
+        lappend statuses [lindex [{*}$parse [{*}$fetch $p POST /json $jsonHeader \
+            [string repeat x $size]]] 0]
+    }
+    lappend statuses [expr {$before == \
+        [dict get [::tclllama::application::info $primary] metrics decode count]}]
+} -result {413 413 1}
+
+test application-quota-1.2 {value quota applies independently of octet count} -body {
+    set output {}
+    foreach input {{[1,2]} {[1,2,3]} {[0,0,0,0,0,0,0,0,0,0,0,0]}} path {/quota /quota /domain} {
+        lappend output [lindex [{*}$parse [{*}$fetch $p POST $path $jsonHeader $input]] 0]
+    }
+    set output
+} -result {200 413 413}
+
+test application-response-1.1 {error response suppresses private diagnostics} -body {
+    lassign [{*}$parse [{*}$fetch $p GET /fail]] status head body
+    list $status $body
+} -result {500 {{"error":"internal"}}}
+
+test application-response-1.2 {empty response has neither payload nor framing length} -body {
+    lassign [{*}$parse [{*}$fetch $p GET /]] status head body
+    list $status [regexp {Content-Length} $head] $body
+} -result {204 0 {}}
+
+test application-stream-1.1 {NDJSON is preserved across three-octet chunks} -body {
+    lassign [{*}$parse [{*}$fetch $p GET /stream]] status head body
+    lassign [::applicationTest::chunks $body] data count terminal
+    list $status [binary encode hex $data] $count $terminal
+} -result {200 22f09f98805c6e31220a22f09f98805c6e32220a 8 1}
+
+test application-stream-1.2 {a staged stream can be replaced before commitment} -body {
+    lassign [{*}$parse [{*}$fetch $p GET /before]] status head body
+    list $status [regexp {Transfer-Encoding} $head] $body
+} -result {500 0 {{"error":"internal"}}}
+
+test application-stream-1.3 {committed status is preserved with a terminal error record} -body {
+    lassign [{*}$parse [{*}$fetch $p GET /after]] status head body
+    lassign [::applicationTest::chunks $body] data count terminal
+    list $status [lindex [split $data "\n"] 1] $terminal
+} -result {200 {{"error":"internal"}} 1}
+
+test application-stream-1.4 {aborted committed stream has no terminal chunk} -body {
+    lassign [{*}$parse [{*}$fetch $p GET /abort]] status head body
+    lassign [::applicationTest::chunks $body] data count terminal
+    list $status [binary encode hex $data] $terminal
+} -result {200 22f09f98805c6e31220a 0}
+
+test application-response-2.1 {outbound fixed and record byte quotas fail before commitment} -body {
+    set statuses {}
+    foreach target {/tooBig /tooBigRecord} {
+        lassign [{*}$parse [{*}$fetch $p GET $target]] status head body
+        lappend statuses $status [regexp {Transfer-Encoding} $head] $body
+    }
+    set statuses
+} -result {500 0 {{"error":"internal"}} 500 0 {{"error":"internal"}}}
+
+test application-stream-2.1 {empty stream commits with its accepted finish} -body {
+    lassign [{*}$parse [{*}$fetch $p GET /emptyStream]] status head body
+    list $status [::applicationTest::chunks $body]
+} -result {200 {{} 0 1}}
+
+test application-stream-2.2 {error record exceeding the route quota aborts the committed response} -body {
+    lassign [{*}$parse [{*}$fetch $p GET /smallTerminal]] status head body
+    lassign [::applicationTest::chunks $body] data chunks terminal
+    list $status [binary encode hex $data] $terminal
+} -result {200 22f09f98805c6e31220a 0}
+
+test application-schema-2.3 {numeric conversion and nesting quotas are independent} -body {
+    set statuses {}
+    foreach input {{{"d":0.5}} {{"d":0.501}} {{"d":1e999}} {{"x":[[0]]}}} {
+        lappend statuses [lindex [{*}$parse [{*}$fetch $p POST /rounded $jsonHeader $input]] 0]
+    }
+    set statuses
+} -result {200 400 400 413}
+
+test application-schema-2.4 {Tcl substitutions in client strings remain literal data} -body {
+    set raw {{"name":"[set ::applicationTest::injected 1]; $env(HOME)","count":0}}
+    lassign [{*}$parse [{*}$fetch $p POST /json $jsonHeader $raw]] status head body
+    list $status [expr {$body eq $raw}] [info exists ::applicationTest::injected]
+} -result {200 1 0}
+
+test application-life-1.1 {retirement clears producers, timers and queued bytes once} -body {
+    set state [::tclllama::application::info $primary]
+    list [dict size $::applicationTest::counters] [llength $::applicationTest::cleaned] \
+        [dict get $state active] [dict get $state pendingBytes] [dict get $state timers]
+} -result {0 7 0 0 0}
+
+set extraApps {}
+
+test application-life-2.1 {a producer is removed before its successor on the same connection} \
+    -setup {
+    set reusable [::tclllama::application::create {http {chunk 3}}]
+    ::tclllama::application::route $reusable GET /stream [list $reply stream]
+    ::tclllama::application::route $reusable GET /empty [list $reply empty]
+    set port [::tclllama::application::start $reusable]
+    set count [llength $::applicationTest::cleaned]
+    set sock [socket 127.0.0.1 $port]
+    chan configure $sock -blocking 0 -translation binary -buffering none
+} -body {
+    set frame "GET /stream HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    append frame "GET /empty HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    puts -nonewline $sock $frame
+    set wire [::applicationTest::readWire $sock]
+    lassign [::applicationTest::splitResponse $wire] first head body
+    set boundary [string first "HTTP/1.1 204 " $body]
+    lassign [::applicationTest::chunks [string range $body 0 [expr {$boundary - 1}]]] \
+        data chunks terminal
+    set receipt [lrange $::applicationTest::cleaned $count end]
+    set state [::tclllama::application::info $reusable]
+    list $first [lindex [string range $body $boundary end] 1] $terminal \
+        [binary encode hex $data] [expr {$chunks > 2}] [llength $receipt] [lindex $receipt 0 1] \
+        [dict get $state active] [dict get $state pendingBytes] [dict get $state timers] \
+        [dict get $state transport accepted] [dict get $state transport requests]
+} -cleanup {
+    close $sock
+    lappend extraApps $reusable
+} -result {200 204 1 22f09f98805c6e31220a22f09f98805c6e32220a 1 1 complete 0 0 0 1 2}
+
+test application-life-2.2 {aborted NDJSON never admits its pipelined successor} -setup {
+    set aborted [::tclllama::application::create]
+    ::tclllama::application::route $aborted GET /abort [list $reply abort]
+    ::tclllama::application::route $aborted GET /empty [list $reply empty]
+    set port [::tclllama::application::start $aborted]
+    set count [llength $::applicationTest::cleaned]
+    set sock [socket 127.0.0.1 $port]
+    chan configure $sock -blocking 0 -translation binary -buffering none
+} -body {
+    set frame "GET /abort HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    append frame "GET /empty HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    puts -nonewline $sock $frame
+    set wire [::applicationTest::readWire $sock]
+    lassign [::applicationTest::splitResponse $wire] status head body
+    lassign [::applicationTest::chunks $body] data chunks terminal
+    set receipt [lrange $::applicationTest::cleaned $count end]
+    set state [::tclllama::application::info $aborted]
+    list $status $terminal [binary encode hex $data] [llength $receipt] [lindex $receipt 0 1] \
+        [dict get $state active] [dict get $state timers] [dict get $state transport requests]
+} -cleanup {
+    close $sock
+    lappend extraApps $aborted
+} -result {200 0 22f09f98805c6e31220a 1 handlerError 0 0 1}
+
+foreach app [list $primary $other {*}$extraApps] {
+    ::tclllama::application::stop $app
+    set deadline [expr {[clock milliseconds] + 1000}]
+    while {[dict get [::tclllama::application::info $app] transport occupied]} {
+        if {[clock milliseconds] > $deadline} {
+            error "transport release deadline"
+        }
+        ::applicationTest::pause
+    }
+    ::tclllama::application::destroy $app
+}
+::tcltest::cleanupTests

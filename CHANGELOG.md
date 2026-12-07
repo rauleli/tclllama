@@ -20,6 +20,25 @@ that the consolidated public release has been published.
 
 ### Added
 
+- Reuse loopback HTTP/1.1 connections with bounded lookahead and ordered
+  responses. Give each request its own response authority and credit.
+  Set `maxRequests 1` for the single-request compatibility profile.
+  See [HTTP_TRANSPORT.md](HTTP_TRANSPORT.md).
+
+- Accept bounded chunked HTTP/1.1 request bodies on the loopback transport.
+  Validate extensions and trailers before handing the complete binary body
+  to the existing callback. See [HTTP_TRANSPORT.md](HTTP_TRANSPORT.md).
+
+- Add the opt-in Tcl application package for exact loopback routing, typed
+  body validation, fixed responses and credit-driven NDJSON delivery.
+  See [APPLICATION.md](APPLICATION.md).
+
+- Add the standalone Tcl 8.6 package `tclllama::json` for bounded,
+  type-preserving UTF-8 JSON decoding and encoding. See [JSON_CODEC.md](JSON_CODEC.md).
+
+- Add the optional Tcl 8.6 loopback HTTP/1.1 transport with bounded binary
+  requests, fixed and chunked responses, and event-driven output credit.
+
 - Provide an opt-in CPU resident model profile for Thread owners, with
   verified artifact identity, explicit unloading and job-scoped contexts.
 
