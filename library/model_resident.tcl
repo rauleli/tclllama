@@ -9,7 +9,7 @@
 # Files: Reads trusted local GGUF files, including digest-addressed catalog weights.
 # Usage: See EXECUTION.md for Thread setup and lifecycle receipts.
 # Lifecycle: A worker slot loads on first acquisition and retains weights until unload.
-# Restrictions: One lease per interpreter. Linux CPU, one GGUF, no projectors.
+# Restrictions: One weight lease per interpreter. Linux CPU. Projectors are job-local.
 # ========================================================================
 
 package require Tcl 8.6
@@ -194,6 +194,23 @@ proc ::tclllama::resident::configure {artifact reportCmd} {
 }
 
 ##########
+# ::tclllama::resident::projectorRecipe
+#
+# Description: Return the optional projector bound to this weight owner.
+# Syntax: projectorRecipe
+# Arguments: None.
+# Returns: Trusted cold catalog recipe or an empty value for text-only owners.
+# Errors: None.
+# Side effects: None.
+proc ::tclllama::resident::projectorRecipe {} {
+    variable configuration
+    if {[dict exists $configuration projector]} {
+        return [dict get $configuration projector]
+    }
+    return {}
+}
+
+##########
 # ::tclllama::resident::publish
 #
 # Description: Copy lifecycle metadata to the worker owner's latest-value slot.
@@ -324,6 +341,20 @@ proc ::tclllama::resident::acquire {token checkpointCmd} {
     dict set state state active
     publish
     return $model
+}
+
+##########
+# ::tclllama::resident::modelLoadCount
+#
+# Description: Count model objects created in this interpreter's resident slot.
+# Syntax: modelLoadCount
+# Arguments: None.
+# Returns: Integer creation count, including a load subsequently rolled back.
+# Errors: None expected.
+# Side effects: None.
+proc ::tclllama::resident::modelLoadCount {} {
+    variable state
+    return [dict get $state modelCreates]
 }
 
 ##########

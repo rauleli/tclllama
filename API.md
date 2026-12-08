@@ -173,7 +173,7 @@ header. The byte array owns its bytes independently of the context.
 `llama::info $handle` reports the output dimension at the nested key
 `model n_embd_out`.
 
-`llama::embed_batch handle texts ?-normalize none|l2? ?-format list|f32le? ?-add_special boolean? ?-parse_special boolean? ?-details boolean?`
+`llama::embed_batch handle texts ?-normalize none|l2? ?-format list|f32le? ?-add_special boolean? ?-parse_special boolean? ?-details boolean? ?-max_input_tokens count? ?-truncate boolean? ?-dimensions count?`
 evaluates multiple texts using distinct native sequence IDs and one `llama_encode` or
 `llama_decode` call for the whole collection. Returned vectors preserve input
 order; repeated text values are allowed. An empty list returns an empty list
@@ -189,7 +189,17 @@ evaluation starts, the binding clears context inference memory before and
 after the native call. The Tcl list is published only after all vectors are
 ready, and any conversion error releases the partial list.
 The same normalization and tokenization options as `llama::embed` apply to all
-items. With `-format f32le`, each result list element is an independent Tcl
+items. A positive `-max_input_tokens` tightens the native per-sequence limit.
+With `-truncate true`, each overlong sequence keeps the token prefix up to
+that limit, including special tokens already in the prefix. The default
+rejects overlong sequences. The aggregate capacity still applies.
+`{TCLLLAMA EMBEDDING CAPACITY}` identifies a capacity rejection.
+A positive `-dimensions` up to the native output width selects a vector
+prefix before normalization. The default returns the entire vector.
+L2 normalization uses the returned components. The binding accepts a
+numeric prefix width and leaves the model's supported widths to the caller.
+`{TCLLLAMA EMBEDDING DIMENSIONS}` identifies a requested width above the
+native width. With `-format f32le`, each result list element is an independent Tcl
 ByteArray with the same per-vector format described above.
 
 Both embedding commands accept `-details true`. The result contains
@@ -321,6 +331,17 @@ clones and cannot preserve its RNG contract with this upstream implementation.
 The clone discrepancy is characterized in `CHARACTERIZATION.md`; the binding
 does not implement a substitute sampler or RNG serialization format.
 
+### Generate from native prompt IDs
+
+`llama::generate handle {} -prompt_ids tokenList ?switches?` accepts a
+nonempty vocabulary ID list and an empty positional prompt. Omit
+`-system`. Pass IDs from the same model, for example the result of
+`dict get [$plan tokenize -policy structured] tokenIds`. The binding
+uses the IDs verbatim and leaves at least one position for generation.
+Normal reset, generation, sampling, callback and telemetry semantics apply.
+An invalid list, ID or capacity check fails before changing inference state.
+Use a fresh context for an independent prompt.
+
 ### JSON Schema structured generation
 
 `json_schema` is a JSON string in the persistent `-options` dictionary for
@@ -329,7 +350,8 @@ forcing GBNF output. Empty strings disable either restriction mode. Active
 `grammar` and `json_schema` are mutually exclusive, including persisted values;
 switch explicitly, e.g. `-options [dict create grammar {} json_schema $schema]`.
 Malformed JSON reports `JSON syntax error`; unsupported/invalid schemas report
-`JSON Schema conversion error`. Configuration errors preserve the active
+`JSON Schema conversion error`. Both conversion errors set
+`{TCLLLAMA GENERATION SCHEMA}`. Configuration errors preserve the active
 context and sampler. Sampling/termination errors follow the GBNF contract.
 
 The supported subset is deliberately narrower than the native converter:
@@ -1791,6 +1813,7 @@ for the MTMD profile and image parts.
 | `tools` | List of `{name NAME description TEXT parametersJson JSON}` dictionaries. Names must be unique. Defaults to an empty list. |
 | `toolChoice` | `none\|auto\|required`. Defaults to `auto` for a nonempty catalogue, otherwise `none`. `auto` and `required` need a catalogue. `required` must produce a native grammar. `none` disables the requested generation constraint and can still render the catalogue. |
 | `parallelTools` | Tcl boolean, default false. True requires a characterized supporting family and a choice of `auto` or `required`. |
+| `rejectSpecialData` | Tcl boolean, default false. For text plans, true rejects message text, reasoning, tool arguments, descriptions and parameter objects whose token IDs change when the model recognizes special spellings. This is used by the service for advanced chat data that may enter a `flatSpecial` plan. |
 | `responseSchemaJson` | Nonempty JSON object for a response-grammar request. Mutually exclusive with a nonempty tool catalogue. The native render must produce a grammar. |
 
 The explicit JSON fields take one complete JSON object in a Tcl string.

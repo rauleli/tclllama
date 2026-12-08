@@ -9,6 +9,7 @@
 
 - [EXECUTION.md](EXECUTION.md) — asynchronous executor, Thread adapter, native producer, resident leases and direct Tcl examples.
 
+- [SERVER.md](SERVER.md) — optional Linux loopback service, configuration and operation.
 - [APPLICATION.md](APPLICATION.md) — Loopback application routing, schemas and NDJSON delivery.
 - [HTTP_TRANSPORT.md](HTTP_TRANSPORT.md) — Optional loopback HTTP/1.1 transport.
 - [JSON_CODEC.md](JSON_CODEC.md) — Strict typed JSON codec, UTF-8 and quotas.

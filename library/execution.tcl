@@ -347,7 +347,7 @@ oo::class create ::tclllama::execution::Supervisor {
         if {$state ne "open"} {
             return [dict merge $reject {code closed}]
         }
-        if {[catch {dict size $request} count] || $count < 3 || $count > 9 ||
+        if {[catch {dict size $request} count] || $count < 3 || $count > 10 ||
                 [catch {llength $eventCmd} count] || !$count ||
                 [::tclllama::execution::textSize $eventCmd 1024] < 0} {
             return [dict merge $reject {code invalidRequest}]
@@ -359,7 +359,7 @@ oo::class create ::tclllama::execution::Supervisor {
             switch -- $key {
                 data {}
                 id - kind - queueDeadline - runTimeout - initialBytes - initialEvents -
-                cancelMilliseconds - releaseMilliseconds {
+                cancelMilliseconds - releaseMilliseconds - residentTtl {
                     dict set metadata $key $value
                 }
                 default {return [dict merge $reject {code invalidRequest}]}
@@ -394,6 +394,14 @@ oo::class create ::tclllama::execution::Supervisor {
         set managed {}
         if {$resourcePolicy ne {}} {
             set managed [$resourcePolicy ownerFor $kind]
+        }
+        set ttl {}
+        if {[dict exists $metadata residentTtl]} {
+            set ttl [dict get $metadata residentTtl]
+            if {$managed eq {} || ($ttl ne "forever" &&
+                    ![::tclllama::execution::uint $ttl 2147483647])} {
+                return [dict merge $reject {code invalidRequest}]
+            }
         }
         if {$managed ne {}} {
             if {[$resourcePolicy impossible $managed]} {
@@ -456,10 +464,11 @@ oo::class create ::tclllama::execution::Supervisor {
 
         set lastId $id
         set policy [dict merge $settings $metadata]
+        dict unset metadata residentTtl
         dict set metadata data [binary format a* [dict get $request data]]
         dict set jobs $id [dict create id $id kind $kind epoch $epoch admission $admission \
             owner $idle request $metadata size $size consumer $eventCmd acceptedAt $stamp \
-            queueDeadline $deadline runTimeout [dict get $metadata runTimeout] \
+            queueDeadline $deadline runTimeout [dict get $metadata runTimeout] residentTtl $ttl \
             cancelMilliseconds [dict get $policy cancelMilliseconds] \
             releaseMilliseconds [dict get $policy releaseMilliseconds] \
             generation {} lastProgressAt {} lastStage {} lossAt {} lossReason {} \
@@ -1406,7 +1415,12 @@ oo::class create ::tclllama::execution::Supervisor {
                 return
             }
             if {[catch {
-                $resourcePolicy release $owner [my Now] 1 [{*}$adapter ownerControl $owner status]
+                set ttl {}
+                if {[dict get $jobs $id outcome] eq "ok"} {
+                    set ttl [dict get $jobs $id residentTtl]
+                }
+                $resourcePolicy release $owner [my Now] 1 \
+                    [{*}$adapter ownerControl $owner status] $ttl
             }]} {
                 my Escalate releaseFailure $owner 0
                 return

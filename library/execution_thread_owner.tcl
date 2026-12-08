@@ -369,6 +369,10 @@ proc ::tclllama::execution::thread::owner::produce {child request} {
     if {$code} {
         set reason producerError
         if {[dict exists $details -errorcode] &&
+                [dict get $details -errorcode] eq {EXECUTION PRODUCER INPUT}} {
+            set reason rejectedInput
+        }
+        if {[dict exists $details -errorcode] &&
                 [dict get $details -errorcode] eq {EXECUTION PRODUCER LIMIT}} {
             set reason producerLimit
         }

@@ -165,7 +165,8 @@ proc ::tclllama::application::create {{options {}}} {
 # Description: Register one method and exact target with a body policy and callback.
 # Syntax: ::tclllama::application::route app method target handlerCmd ?options?
 # Arguments: app - Configuring instance; method and target - Route key;
-#    handlerCmd - Trusted request callback; options - Body, schema, validator and limits.
+#    handlerCmd - Trusted request callback; options - Body, schema, validator,
+#        limits and an optional requestValues cap no greater than limits values.
 # Returns: Empty string.
 # Errors: Invalid options, repeated route, unsupported key or frozen configuration.
 # Side effects: Retains the route in the instance only after validation.
@@ -182,7 +183,8 @@ proc ::tclllama::application::route {app method target handlerCmd {options {}}} 
     }
 
     # --- P2. Compile the body policy and tighten instance limits
-    set route [schema::options {body none schema {} validateCmd {} limits {}} $options]
+    set route [schema::options \
+        {body none schema {} validateCmd {} limits {} requestValues {}} $options]
     set body [dict get $route body]
     set declaration [dict get $route schema]
     if {$body ni {none json binary} || ($body ne "json" && $declaration ne {})} {
@@ -193,6 +195,15 @@ proc ::tclllama::application::route {app method target handlerCmd {options {}}} 
         dict set route schema [schema::compile $declaration]
     }
     dict set route limits [limits [dict get $apps($app) limits] [dict get $route limits]]
+    set requestValues [dict get $route requestValues]
+    set values [dict get $route limits values]
+    if {$requestValues eq {}} {
+        set requestValues $values
+    }
+    if {![regexp {^(0|[1-9][0-9]{0,5})$} $requestValues] || $requestValues > $values} {
+        error "invalid request value limit"
+    }
+    dict set route requestValues $requestValues
     dict set route handlerCmd $handlerCmd
     dict set apps($app) routes $target $method $route
     return {}
@@ -336,7 +347,7 @@ proc ::tclllama::application::reject {code} {
 ##########
 # ::tclllama::application::timed
 #
-# Description: Measure a synchronous validation or codec invocation.
+# Description: Measure a synchronous application stage.
 # Syntax: ::tclllama::application::timed app phase callbackCmd
 # Arguments: app - Current application; phase - Internal metric key;
 #    callbackCmd - Trusted command invocation.
@@ -448,7 +459,7 @@ proc ::tclllama::application::prepare {app route request} {
     # --- P2. Map document failures at the codec boundary
     if {$mode eq "json"} {
         set codec [dict create inputBytes [dict get $limits requestBytes] \
-            values [dict get $limits values] depth [dict get $limits depth]]
+            values [dict get $route requestValues] depth [dict get $limits depth]]
         if {[catch {timed $app decode [list ::tclllama::json::decode $data $codec]} data options]} {
             set code [dict get $options -errorcode]
             if {[lrange $code 0 1] eq {TCLLLAMA JSON}} {
@@ -540,7 +551,7 @@ proc ::tclllama::application::dispatch {app request} {
     # --- P2. Apply request policies and call the trusted handler
     if {[catch {
         set ready [prepare $app $route $request]
-        set response [{*}[dict get $route handlerCmd] $ready]
+        set response [timed $app handle [list {*}[dict get $route handlerCmd] $ready]]
     } message options]} {
         set code internal
         if {[dict exists $options -errorcode]} {
@@ -594,7 +605,7 @@ proc ::tclllama::application::deliver {app listener id connection limits respons
 
     # --- P1. Validate the shape before accessing its payload
     lassign $response kind status payload
-    set counts {empty 2 json 3 binary 3 stream 5 execution 4}
+    set counts {empty 2 json 3 binary 3 stream 5 execution 4 executionJson 6}
     if {![dict exists $counts $kind] || [llength $response] != [dict get $counts $kind]
         || ![regexp {^[2-5][0-9]{2}$} $status]
         || ($kind ne "empty" && $status in {204 205 304})} {
@@ -608,7 +619,7 @@ proc ::tclllama::application::deliver {app listener id connection limits respons
             begin $app $listener $id $status $limits {*}[lrange $response 2 end]
             return {}
         }
-        execution {
+        execution - executionJson {
             beginExecution $app $listener $id $connection $status $limits \
                 {*}[lrange $response 2 end]
             return {}
@@ -669,19 +680,19 @@ proc ::tclllama::application::begin {app listener id status limits nextCmd clean
 # ::tclllama::application::schedule
 #
 # Description: Defer the next bounded production or delivery turn.
-# Syntax: ::tclllama::application::schedule app listener id
-# Arguments: app, listener and id - Live stream identity.
+# Syntax: ::tclllama::application::schedule app listener id ?delay?
+# Arguments: app, listener and id - Live stream identity. delay - Milliseconds, default 0.
 # Returns: Empty string.
 # Errors: Invalid stream identity or overlapping scheduling is outside the internal contract.
-# Side effects: Saves one zero-delay timer and its receipt, owned by this stream.
+# Side effects: Saves one timer and its receipt, owned by this stream.
 # Execution cycle: Each accepted chunk schedules one successor. Retirement cancels it.
-proc ::tclllama::application::schedule {app listener id} {
+proc ::tclllama::application::schedule {app listener id {delay 0}} {
     variable apps
     variable continuationSerial
     set receipt [incr continuationSerial]
     dict set apps($app) streams $id continuation $receipt
     dict set apps($app) streams $id timer \
-        [after 0 [list ::tclllama::application::turn $app $receipt $listener $id]]
+        [after $delay [list ::tclllama::application::turn $app $receipt $listener $id]]
     return {}
 }
 
@@ -772,6 +783,29 @@ proc ::tclllama::application::step {app listener id} {
                     error "invalid stream item"
                 }
                 queueRecord $app $id [dict get $stream limits] [lindex $item 1]
+            }
+            skip {
+                if {![dict exists $stream events]} {
+                    error "invalid skipped response item"
+                }
+                if {[llength [dict get $apps($app) streams $id events]]} {
+                    schedule $app $listener $id
+                }
+                return {}
+            }
+            wait {
+                if {$item ne "wait" || [dict get $stream committed] ||
+                        [dict exists $stream events]} {
+                    error "invalid deferred response"
+                }
+                dict set apps($app) streams $id deferred 1
+                return [schedule $app $listener $id 10]
+            }
+            json {
+                if {[llength $item] != 3 || [dict get $stream committed]} {
+                    error "invalid fixed response after preparation"
+                }
+                return [deliver $app $listener $id {} [dict get $stream limits] $item]
             }
             finish {
                 if {[llength $item] != 1} {
@@ -913,7 +947,7 @@ proc ::tclllama::application::retire {app id reason} {
 ##########
 # ::tclllama::application::transportEvent
 #
-# Description: Retire the producer on request end or an uncommitted execution timeout.
+# Description: Retire the producer on request end or an uncommitted deferred timeout.
 # Syntax: ::tclllama::application::transportEvent app listener event id detail
 # Arguments: app - Listener owner; listener, event, id and detail - HTTP observation.
 # Returns: Empty string.
@@ -929,7 +963,8 @@ proc ::tclllama::application::transportEvent {app listener event id detail} {
     if {$event eq "ended"} {
         retire $app $id [lindex $detail 0]
     } elseif {$event eq "rejected" && $detail eq "503"
-        && [dict exists $apps($app) executions $id]} {
+        && ([dict exists $apps($app) executions $id] ||
+            [dict exists $apps($app) streams $id deferred])} {
         retire $app $id responseTimeout
     }
     return {}
@@ -941,16 +976,17 @@ proc ::tclllama::application::transportEvent {app listener event id detail} {
 # ::tclllama::application::beginExecution
 #
 # Description:
-#    Bind a staged NDJSON response to one admitted X1 request.
+#    Bind a staged response to one admitted X1 request with optional JSON projection.
 #
 # Syntax:
-#    ::tclllama::application::beginExecution app listener id connection status limits executor request
+#    ::tclllama::application::beginExecution app listener id connection status limits executor request ?mode? ?projectCmd?
 #
 # Arguments:
 #    app, listener, id and connection - Application, request and physical identities.
 #    status and limits - Selected HTTP status and route quotas.
 #    executor - Fully qualified command of the caller-owned X1 supervisor.
 #    request - Common execution request, including an ID allocated by the caller.
+#    mode - stream (default) or fixed. projectCmd - Optional trusted JSON projection prefix.
 #
 # Returns:
 #    Empty string.
@@ -970,7 +1006,9 @@ proc ::tclllama::application::transportEvent {app listener event id detail} {
 #    P1. Check admission budget and size the one-delta window.
 #    P2. Stage the transport and admit work.
 #    P3. Save the independent delivery and execution receipts.
-proc ::tclllama::application::beginExecution {app listener id connection status limits executor request} {
+proc ::tclllama::application::beginExecution {
+    app listener id connection status limits executor request {mode stream} {projectCmd {}}
+} {
     variable apps
 
     # --- P1. Bound correlations and provision data and control separately
@@ -979,6 +1017,10 @@ proc ::tclllama::application::beginExecution {app listener id connection status 
     }
     if {![string match ::* $executor]} {
         error "execution descriptor requires a fully qualified executor command"
+    }
+    if {$mode ni {stream fixed} || ($mode eq "fixed" && $projectCmd eq {}) ||
+            [string bytelength $projectCmd] > 4096} {
+        error "invalid execution projection"
     }
     set settings [dict get [$executor info] limits]
     set window [dict get $settings creditBytes]
@@ -989,14 +1031,18 @@ proc ::tclllama::application::beginExecution {app listener id connection status 
     if {[dict exists $request initialBytes]} {
         set window [dict get $request initialBytes]
     }
+    if {$mode eq "fixed"} {
+        set events 0
+        set window 0
+    }
     if {$events ni {0 1} || ![regexp {^(0|[1-9][0-9]{0,9})$} $window]
         || $window > [dict get $settings creditBytes]} {
         error "invalid execution stream credit window"
     }
     set payloadCap [expr {max([dict get $settings resultBytes],
         $events * min($window, [dict get $settings deltaBytes]))}]
-    if {[dict get $limits recordBytes] < 512 + 2 * $payloadCap
-        || [dict get $limits values] < 8 || [dict get $limits depth] < 2} {
+    if {$projectCmd eq {} && ([dict get $limits recordBytes] < 512 + 2 * $payloadCap
+        || [dict get $limits values] < 8 || [dict get $limits depth] < 2)} {
         error "route quotas cannot accommodate execution records"
     }
 
@@ -1017,7 +1063,7 @@ proc ::tclllama::application::beginExecution {app listener id connection status 
     dict set apps($app) streams $id [dict create cleanupCmd \
         [list ::tclllama::application::detachExecution $app $id] terminalError 0 \
         limits $limits committed 0 finish 0 pending {} offset 0 timer {} continuation {} \
-        ack {} events {}]
+        ack {} events {} mode $mode projectCmd $projectCmd result {}]
     dict set apps($app) executions $id [dict create executor $executor listener $listener \
         connection $connection id [dict get $reply id] epoch [dict get $reply epoch] \
         seq 0 terminal {} delivery active released 0]
@@ -1084,7 +1130,7 @@ proc ::tclllama::application::executionEvent {app listener id event} {
     }
     if {$type eq "terminal"} {
         dict set apps($app) executions $id terminal [dict get $event outcome]
-        set event [dict remove $event reason diagnostic]
+        set event [dict remove $event diagnostic]
     }
 
     # --- P3. Keep control slots available even while a delta waits for HTTP
@@ -1104,6 +1150,44 @@ proc ::tclllama::application::executionEvent {app listener id event} {
 }
 
 ##########
+# ::tclllama::application::projectExecution
+#
+# Description: Project a delta or terminal to JSON while preserving original credit.
+# Syntax: projectExecution app id event
+# Arguments: app and id - Live delivery. event - Next vetted X1 observation.
+# Returns: Record, fixed JSON, or an internal skip descriptor.
+# Errors: Projector errors propagate to the stream delivery policy.
+# Side effects: Holds one raw result, saves delta ACK cost and records projection time.
+# Processing flow: P1. Save a result or project a delta. P2. Project a terminal.
+proc ::tclllama::application::projectExecution {app id event} {
+    variable apps
+    set stream [dict get $apps($app) streams $id]
+    set projectCmd [dict get $stream projectCmd]
+    # --- P1. Buffer the single result or translate a credited delta
+    switch -- [dict get $event type] {
+        result {
+            dict set apps($app) streams $id result [dict get $event data]
+            return skip
+        }
+        delta {
+            set data [dict get $event data]
+            set item [timed $app project [list {*}$projectCmd $event {}]]
+            dict set apps($app) streams $id ack [list [dict get $event seq] [string length $data]]
+            return [list record [lindex $item 1]]
+        }
+    }
+    # --- P2. Commit the selected representation at terminal
+    lassign [timed $app project \
+        [list {*}$projectCmd $event [dict get $stream result]]] status node
+    dict set apps($app) streams $id result {}
+    if {[dict get $stream mode] eq "fixed" || ($status != 200 && ![dict get $stream committed])} {
+        return [list json $status $node]
+    }
+    dict set apps($app) streams $id finish 1
+    return [list record $node]
+}
+
+##########
 # ::tclllama::application::nextExecution
 #
 # Description:
@@ -1116,24 +1200,27 @@ proc ::tclllama::application::executionEvent {app listener id event} {
 #    app and id - Stream with a queued X1 event.
 #
 # Returns:
-#    A record descriptor containing a typed JSON object.
+#    Typed record, fixed JSON response or internal skip descriptor.
 #
 # Errors:
-#    Codec errors propagate to the stream delivery policy.
+#    Codec or projector errors propagate to the stream delivery policy.
 #
 # Side effects:
 #    Removes the event from its slot, retains the delta's cost until drain, or
 #    schedules finish after a terminal record.
 #
 # Processing flow:
-#    P1. Remove the event and encode its identity. P2. Encode payload or terminal fields.
+#    P1. Remove the event and select its projection. P2. Encode the legacy envelope if selected.
 proc ::tclllama::application::nextExecution {app id} {
     variable apps
     set events [dict get $apps($app) streams $id events]
     set event [lindex $events 0]
     dict set apps($app) streams $id events [lrange $events 1 end]
 
-    # --- P1. Preserve the X1 ordinal even when advisory events are omitted
+    # --- P1. Use a trusted projection or preserve the binary envelope
+    if {[dict get $apps($app) streams $id projectCmd] ne {}} {
+        return [projectExecution $app $id $event]
+    }
     set type [dict get $event type]
     set seq [dict get $event seq]
     set fields {}

@@ -86,6 +86,9 @@ proc ::applicationTest::reply {kind request} {
     switch -- $kind {
         empty {return {empty 204}}
         text {return [list json 200 [::tclllama::json::make string second]]}
+        expanded {
+            return [list json 200 {array {{number 1} {number 2} {number 3}}}]
+        }
         json - binary {return [list $kind 200 [dict get $request data]]}
         fail {error "private callback text"}
         stream - before - after - abort - emptyStream {
@@ -306,6 +309,8 @@ set routeOpts [list body json schema [list fields $fields] limits {requestBytes 
 ::tclllama::application::route $primary POST /raw [list $reply binary] {body binary}
 ::tclllama::application::route $primary POST /quota [list $reply json] \
     {body json schema {root array} limits {values 3}}
+::tclllama::application::route $primary POST /expanded [list $reply expanded] \
+    {body json schema {root array} requestValues 2 limits {values 4}}
 ::tclllama::application::route $primary POST /domain [list $reply json] \
     {body json schema {fields {items {type array required 1}} unknown allow}
         validateCmd ::applicationTest::checkDomain}
@@ -466,6 +471,12 @@ test application-quota-1.2 {value quota applies independently of octet count} -b
     }
     set output
 } -result {200 413 413}
+
+test application-quota-1.3 {request value cap leaves the response value budget available} -body {
+    lassign [{*}$parse [{*}$fetch $p POST /expanded $jsonHeader {[1]}]] status head body
+    set rejected [lindex [{*}$parse [{*}$fetch $p POST /expanded $jsonHeader {[1,2]}]] 0]
+    list $status $body $rejected
+} -result {200 {[1,2,3]} 413}
 
 test application-response-1.1 {error response suppresses private diagnostics} -body {
     lassign [{*}$parse [{*}$fetch $p GET /fail]] status head body

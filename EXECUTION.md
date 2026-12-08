@@ -64,7 +64,11 @@ matching a configured owner capability, and byte-array `data`. Optional
 fields are absolute `queueDeadline`, `runTimeout` in milliseconds from
 dispatch, `initialBytes`, `initialEvents`, and per-request overrides
 `cancelMilliseconds` and `releaseMilliseconds`. Zero disables the
-corresponding deadline or watchdog. The queue deadline applies until assignment is dispatched. The
+corresponding deadline or watchdog. A managed resident job can also supply
+`residentTtl`, in canonical milliseconds up to 2147483647 or `forever`.
+The supervisor applies it only on successful return and confirmed lease
+release. It remains with that loaded object until superseded or unloaded.
+The queue deadline applies until assignment is dispatched. The
 public `::tclllama::execution::now` uses Linux boot uptime with 10 ms
 resolution. A common-only consumer may inject a trusted monotonic clock
 prefix returning integer milliseconds in its adapter's clock domain.
@@ -303,8 +307,10 @@ application. Path authorization belongs to the caller.
 | `stream` | Boolean `0` or `1`. For `generate` and `chat`. Default 0. |
 | `stopIds` | Up to 128 vocabulary IDs for `generate` and `chat`. The binding validates them against the loaded model. |
 | `stops` | Up to eight nonempty stop strings of at most 128 UTF-8 bytes for `plan` and `vision`. |
+| `texts`, `truncate`, `dimensions` | Optional batch schema for `embed`. Use empty `text`, one or two nonempty strings totaling at most 4,096 UTF-8 bytes, Boolean 0 or 1, and width 0 (full) or 1–768 subject to model policy. |
 | `loadMode` | `mapped` (default) or `read`, selecting CPU tensor loading with or without mmap. |
 | `projector`, `rgb128` | Required for `vision`. The path has the bound of `model`. Pixels use canonical Base64 for exactly 49,152 RGB24 bytes (128 × 128). Raise the common request and queue byte limits to admit this envelope. |
+| `media` | Server generate/chat only, with a resident owner bound to a catalog projector. Maps zero-based user message indices (0 for generate) to ordered canonical Base64 images. Up to two strings of 32,768 characters each and 49,152 total. The worker decodes and closes the N4 resources before sending settled text. See SERVER.md for the HTTP profile. |
 
 `generate` returns the detailed binding result. `chat` uses one user
 message and the binding's basic chat path. Both return `{type text result
@@ -319,11 +325,22 @@ metadata. `embed` uses mean pooling and returns `{type embedding format
 f32le count ... data ...}`. Decode the Base64 value and use `binary scan
 $bytes r* values` to recover the little-endian IEEE 754 floats in order.
 
+With `texts`, the producer instead uses model pooling, L2 normalization,
+two sequence slots, and batch and microbatch capacity 256. It evaluates
+at most 128 tokens per text and returns `type embeddingBatch`, `format f32le`,
+`count` vectors, `width` components per vector, one Base64 `data` field in
+row order, acquisition `loadUs`, context creation `contextUs` and the
+binding's `telemetry` dictionary. The maximum raw result is 6,144 bytes
+and its Base64 field is 8,192 ASCII bytes. The owner returns
+`rejectedInput` for model width or token capacity errors and leaves the
+successful lease lifetime unchanged by the rejection.
+
 The codec accepts envelopes up to 128 KiB. The producer caps results
 at 16 KiB and embeddings at 1,024 components. Common limits also apply
 to request size, accumulated deltas, result size and outstanding credit.
-Contexts use one CPU thread, n_ctx 512 (2,048 for vision), batch 128 and
-microbatch 32 (128 for vision). Native contexts and models consume additional
+Contexts use one CPU thread, n_ctx 512, batch 128 and microbatch 32 by default.
+Both visual paths use 2,048 positions and microbatch 128. Server `media`
+uses two CPU threads. Native contexts and models consume additional
 memory according to the selected fixture. Application limits should account
 for the number of concurrently active owners.
 
@@ -334,6 +351,81 @@ common supervisor checks a 1,024-byte limit on the diagnostic. Its Tcl
 error code comes from the failed call, with at most six elements, and its
 message is truncated to 160 Tcl characters. Generic producers retain the
 existing `producerError` and `producerLimit` outcomes.
+
+Text requests can also select `render` for a single rendered generate turn,
+or pass `messages` for a chat history with empty `text`. The optional
+`temperature`, `topK`, and `topP` explicitly select basic sampling values.
+The optional `sampling` dictionary carries the extra closed scalar options
+in [SERVER.md](SERVER.md#generate-and-chat). The `format` field carries
+either the literal `json` or a serialized schema object of up to 4096 UTF-8
+bytes. The native sampler compiles the restriction before prefill. A rejected
+schema returns `rejectedInput` through a Thread owner.
+
+For a nonraw text request, optional `system` and `template` select the
+static-common renderer. The system string replaces or clears the leading
+system turn and is bounded to 2048 UTF-8 bytes. The template is a GGUF
+variant name, defaulting to `default`. The worker tokenizes the transient
+plan with structured provenance, closes it and passes the copied IDs into
+the same disposable text context. Rejected render inputs return
+`rejectedInput` through a Thread owner. The request fields carry no plan
+or context handle.
+
+`thinking on|off` selects the N2 render plan and N3 text decoder in
+the owner interpreter. It requires rendered text and a verified
+thinking template. It excludes active format, explicit stop IDs and
+preload. The plan and decoder remain request-local. A fixed result
+adds `reasoning` beside `output` inside the text result. A streaming
+job carries one ASCII selector byte followed by UTF-8 in each X1
+delta. Selector `1` carries reasoning and `0` carries content. Both
+the selector and the payload count against the existing 2048-byte
+delta cap and ACK cost. The producer sends only appended suffixes of
+the N3 projections and fails if the parser retracts a delivered prefix.
+The N3 final observation can supply a last suffix. X1 owns the terminal
+and release events.
+
+A chat job can carry `toolOptions` with N2 keys `tools`, `toolChoice`
+and `parallelTools`. An empty dictionary selects N2/N3 for structured history
+without a catalogue. The N2 worker contract validates the declaration
+configuration, selected template, and correlation by call ID. Advanced chat
+excludes preload, explicit stop IDs and active response format. A plan with
+tool declarations or history lacking structured provenance uses N2's
+`flatSpecial` policy with a render-time special-token check on data fields.
+
+N3 previews never become tool output. A complete N3 result can add
+`toolCalls` inside the native text result. Each record holds `id`, `name`
+and UTF-8 JSON as Tcl text after verifying the original argument octets
+round-trip. The server assigns IDs absent from the supplied history. In
+advanced chat streams, settled reasoning and content use the existing
+credited selectors. The call batch travels on the bounded X1 terminal.
+Budget termination can retain text and reasoning and yields no call batch.
+The model lease and plan stay owned by the existing X1/X2 path. The caller
+runs any requested tool and returns its result in a subsequent request.
+
+A generate job with `suffix` selects N5B FIM. It carries the literal
+prefix in `text` and the independent suffix in the new field. The worker
+checks the combined UTF-8 input budget and passes the output reservation
+to the disposable decoder. FIM requires `render 0` and excludes
+preload, stop IDs, media, structured rendering and logprob observation.
+Context capacity is bounded by the training context and 512 positions.
+FIM reports the native prefill and decoded-token counters. Streaming
+uses content selector `0` and the existing credit after the insertion
+has passed UTF-8 validation. The N5B control prefix polls the same X1
+generation checkpoint as ordinary work.
+
+`logprobs 1` and optional `topLogprobs` enable N5C on ordinary generate
+and chat, including the grammar-masked and pretokenized paths. The
+normalized bounds are 0 through 20 alternatives and 64 selected or
+alternative entries at the requested token ceiling. Plans, media,
+FIM, thinking, tools and preload exclude observation. The native sample
+list travels in `result logprobs` on the bounded X1 result. The payload
+preserves the octets as one code unit per byte through the Tcl envelope.
+Text callbacks and delta ACKs keep the same sequence and cost.
+
+`metrics 1` adds the native context telemetry and the acquisition interval
+(`loadUs`, zero when weights are reused). A resident text job with
+`preload 1` borrows the model and returns `{type preload loadUs ...}`
+without creating a context. These controls are driven by the server's closed
+HTTP schema in [SERVER.md](SERVER.md).
 
 ### Ownership and closure
 
@@ -675,7 +767,10 @@ Set `ttl` to integer milliseconds or `forever` (default). A trusted
 owner profile may override it. The timer begins when the supervisor
 confirms the most recent lease return using its monotonic clock.
 A local cancellation that never took a lease preserves the previous
-deadline. Active, acquiring and reserved owners have no running expiry.
+deadline. A successful job's `residentTtl`, when supplied, replaces the object's
+effective idle lifetime at release. A job without an override uses the current
+object lifetime, or the profile default on the first load. Active, acquiring
+and reserved owners have no running expiry.
 `ttl 0` makes a resident eligible on the same scheduling turn after
 lease release. At the exact deadline an idle owner expires before a
 new reservation can reuse it. Expired residents unload in the timer

@@ -763,6 +763,39 @@ static void tokenize(const llama_vocab *vocab, std::string_view text, bool add_s
 }
 
 /**
+ * @brief Enforce literal data before rendering a flat textual prompt.
+ * @param[in] request Validated messages and tools for the selected template.
+ * @param[in] vocab Borrowed model vocabulary.
+ * @throws Error Parsing special spellings changes the tokenization of a data field.
+ *
+ * JSON objects are serialized after decoding so escaped control spellings
+ * are checked in the same Unicode representation the template can render.
+ */
+static void check_special_data(const Request &request, const llama_vocab *vocab) {
+    // Compare both tokenization modes without inserting vocabulary BOS or EOS.
+    const auto check = [vocab](std::string_view text) {
+        std::vector<llama_token> literal;
+        std::vector<llama_token> special;
+        tokenize(vocab, text, false, false, literal);
+        tokenize(vocab, text, false, true, special);
+        if (literal != special) {
+            throw Error("INPUT", "chat data contains special token text");
+        }
+    };
+    for (const auto &message : request.inputs.messages) {
+        check(message.render_content());
+        check(message.reasoning_content);
+        for (const auto &call : message.tool_calls) {
+            check(common_json::parse(call.arguments).dump());
+        }
+    }
+    for (const auto &tool : request.inputs.tools) {
+        check(tool.description);
+        check(common_json::parse(tool.parameters).dump());
+    }
+}
+
+/**
  * @brief Describe one token interval and its source byte interval.
  * @param[in,out] spans Private mutable Tcl list of spans.
  * @param[in] origin Static origin label.
@@ -1899,6 +1932,9 @@ int tclllama_chat_render(Tcl_Interp *interp, Tcl_Obj *messages, Tcl_Obj *options
             request.inputs.json_schema.empty();
 
         // --- P2. Render once with the selected upstream policy
+        if (request.reject_special_data) {
+            check_special_data(request, vocab);
+        }
         common_chat_params native;
         try {
             native = common_chat_templates_apply(templates.get(), request.inputs);

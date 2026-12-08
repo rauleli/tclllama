@@ -121,7 +121,8 @@ proc ::tclllama::execution::thread::create {owners {options {}}} {
             set artifact [dict get $spec resident]
             if {$file ne [file join $directory execution_native.tcl] ||
                     $bridge ne "::tclllama::execution::native::signalBridge" ||
-                    [dict size [dict remove $artifact path identity store]] ||
+                    [dict size [dict remove $artifact path identity store projector]] ||
+                    ([dict exists $artifact projector] && ![dict exists $artifact store]) ||
                     ![dict exists $artifact path] || ![dict exists $artifact identity] ||
                     [llength $kinds] != 1} {
                 throw {EXECUTION CONFIG} "expected a resident ownerSpec with one capability"
@@ -129,9 +130,18 @@ proc ::tclllama::execution::thread::create {owners {options {}}} {
             if {[dict exists $artifact store]} {
                 lassign [dict get $artifact identity] profile digest size recipeOptions
                 set mode [expr {[dict get $recipeOptions load_mode] == 1 ? "mapped" : "read"}]
-                if {$artifact ne [::tclllama::resident::catalogRecipe \
-                        [dict get $artifact store] $digest $size $mode]} {
+                set store [dict get $artifact store]
+                if {[dict remove $artifact projector] ne
+                        [::tclllama::resident::catalogRecipe $store $digest $size $mode]} {
                     throw {EXECUTION CONFIG} "expected an exact catalog recipe"
+                }
+                if {[dict exists $artifact projector]} {
+                    set projector [dict get $artifact projector]
+                    lassign [dict get $projector identity] profile projectorDigest projectorSize
+                    if {$projector ne [::tclllama::resident::catalogRecipe \
+                            $store $projectorDigest $projectorSize]} {
+                        throw {EXECUTION CONFIG} "expected an exact catalog projector recipe"
+                    }
                 }
             }
             lappend residentKinds [lindex $kinds 0]

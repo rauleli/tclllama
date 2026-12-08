@@ -77,18 +77,32 @@ COMMON_FLAGS = $(CPPFLAGS) $(CFLAGS) $(PKG_CFLAGS) \
 ENGINE_LIBS = -Wl,--start-group $(ENGINE_ARCHIVES) -Wl,--end-group \
 	-fopenmp -ldl -lpthread -lm -lcrypto
 
+SERVER_SCRIPTS = execution.tcl execution_thread.tcl execution_thread_owner.tcl \
+    execution_native.tcl resident_policy.tcl http_transport.tcl http_wire.tcl \
+    http_chunked.tcl json_codec.tcl application.tcl application_schema.tcl \
+    server.tcl server_config.tcl server_inference.tcl server_cli.tcl
 LIBRARY_SCRIPTS = model_catalog.tcl catalog_blobs.tcl catalog_mutations.tcl \
     catalog_pull.tcl catalog_push.tcl catalog_modelfile.tcl catalog_create.tcl \
     registry_client.tcl registry_wire.tcl registry_tls.tcl registry_sha256.tcl \
     registry_transaction.tcl ollama_registry.tcl \
-    execution.tcl execution_thread.tcl execution_thread_owner.tcl execution_native.tcl \
-    model_resident.tcl resident_policy.tcl http_transport.tcl http_wire.tcl http_chunked.tcl \
-    json_codec.tcl application.tcl application_schema.tcl
+    model_resident.tcl $(SERVER_SCRIPTS)
 
 all: $(SHLIB) pkgIndex.tcl $(LIBRARY_SCRIPTS) $(HTTP_SOCKET_SHLIB) sha256
 
 $(LIBRARY_SCRIPTS): %: $(srcdir)/library/%
 	cp "$<" "$@"
+
+# Opt-in foreground launcher and its standalone Tcl package.
+.PHONY: server install-server
+server: tclllama-server pkgIndex.tcl $(SERVER_SCRIPTS) $(HTTP_SOCKET_SHLIB)
+
+tclllama-server: $(srcdir)/generic/server_launcher.c Makefile
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(LDFLAGS) -o "$@" -x c "$<" -x none
+
+install-server: server
+	install -d "$(PKG_INSTALL_DIR)"
+	install -m 755 tclllama-server $(HTTP_SOCKET_SHLIB) "$(PKG_INSTALL_DIR)/"
+	install -m 644 pkgIndex.tcl $(SERVER_SCRIPTS) "$(PKG_INSTALL_DIR)/"
 
 sha256: $(SHA256_SHLIB)
 
@@ -187,7 +201,7 @@ endif
 
 uninstall:
 	rm -f $(PKG_INSTALL_DIR)/$(SHLIB) $(PKG_INSTALL_DIR)/$(SHA256_SHLIB) $(PKG_INSTALL_DIR)/pkgIndex.tcl
-	rm -f $(PKG_INSTALL_DIR)/$(HTTP_SOCKET_SHLIB)
+	rm -f $(PKG_INSTALL_DIR)/$(HTTP_SOCKET_SHLIB) $(PKG_INSTALL_DIR)/tclllama-server
 	for file in $(srcdir)/library/*.tcl; do \
 		name=$${file##*/}; rm -f $(PKG_INSTALL_DIR)/$$name; \
 	done
@@ -198,7 +212,7 @@ clean:
 	rm -f $(OBJS) $(addprefix $(BUILD_DIR)/native-,$(addsuffix .o,$(SCHEMA_NAMES))) \
 		$(BUILD_DIR)/static_common.o $(BUILD_DIR)/chat_input.o $(BUILD_DIR)/chat_parser.o \
 		$(BUILD_DIR)/chat_render.o $(BUILD_DIR)/vision_media.o \
-		$(SHLIB) $(BUILD_DIR)/sha256.o $(SHA256_SHLIB) $(SHA256_FAULTS) $(HTTP_SOCKET_SHLIB)
+		$(SHLIB) $(BUILD_DIR)/sha256.o $(SHA256_SHLIB) $(SHA256_FAULTS) $(HTTP_SOCKET_SHLIB) tclllama-server
 
 distclean: clean
 	rm -f Makefile pkgIndex.tcl $(LIBRARY_SCRIPTS) tclllama_version.h native-build.txt config.status config.log config.cache

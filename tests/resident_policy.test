@@ -588,6 +588,34 @@ test resident-policy-1.18 {A stale lease observation alone cannot renew the live
     rename $::policyTest::executor {}
 } -result 110
 
+test resident-policy-1.19 {Only successful release applies the job lifetime to this object} -body {
+    policyTest::open {} {ttl 10}
+    set executor $::policyTest::executor
+    set consumer {lappend ::policyTest::events}
+    set invalid [$executor submit {id 1 kind a data {} residentTtl -1} $consumer]
+    $executor submit {id 1 kind a data {} residentTtl forever} $consumer
+    policyTest::pulse
+    policyTest::complete a
+    policyTest::pulse
+    set forever [policyTest::get residents a expiresAt]
+
+    set ::policyTest::stamp 110
+    $executor submit {id 2 kind a data {} residentTtl 0} $consumer
+    policyTest::pulse
+    policyTest::complete a failed
+    policyTest::pulse
+    set afterFailure [policyTest::get residents a expiresAt]
+
+    $executor submit {id 3 kind a data {} residentTtl 30} $consumer
+    policyTest::pulse
+    policyTest::complete a
+    policyTest::pulse
+    set finite [policyTest::get residents a expiresAt]
+    list [dict get $invalid code] $forever $afterFailure $finite
+} -cleanup {
+    rename $::policyTest::executor {}
+} -result {invalidRequest {} {} 140}
+
 set failed $::tcltest::numTests(Failed)
 ::tcltest::cleanupTests
 exit [expr {$failed != 0}]

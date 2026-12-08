@@ -525,7 +525,8 @@ static void read_options(Tcl_Obj *options, Request &request) {
     }
     // --- P1. Select the template and scalar options
     const auto fields = read_fields(options, {"template", "templateSource", "tail",
-        "thinking", "tools", "toolChoice", "parallelTools", "responseSchemaJson"});
+        "thinking", "tools", "toolChoice", "parallelTools", "responseSchemaJson",
+        "rejectSpecialData"});
     if (fields.count("template") && fields.count("templateSource")) {
         throw Error("INPUT", "template and templateSource are mutually exclusive");
     }
@@ -554,6 +555,14 @@ static void read_options(Tcl_Obj *options, Request &request) {
             throw Error("INPUT", "parallelTools must be a Tcl boolean");
         }
         input.parallel_tool_calls = flag != 0;
+    }
+
+    if (fields.count("rejectSpecialData")) {
+        int flag = 0;
+        if (Tcl_GetBooleanFromObj(nullptr, fields.at("rejectSpecialData"), &flag) != TCL_OK) {
+            throw Error("INPUT", "rejectSpecialData must be a Tcl boolean");
+        }
+        request.reject_special_data = flag != 0;
     }
 
     // --- P2. Validate typed documents and catalogue entries

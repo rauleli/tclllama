@@ -108,7 +108,10 @@ declaration options.
 | `values` | 512 | JSON values per input document, fixed result or record |
 | `depth` | 16 | JSON nesting per input document, fixed result or record |
 
-Route overrides only tighten these values. Global size ceilings are 16 MiB
+Route overrides only tighten these values. The optional `requestValues`
+route option further tightens the input value count independently of result
+and record counts. Its default is the effective route `values` limit.
+Global size ceilings are 16 MiB
 per size option, 250000 values and 128 levels. The transport body ceiling is the
 minimum of its explicit `body` option and the global request cap. Fixed
 responses also respect the transport's `responseBody` cap. The codec's other
@@ -123,8 +126,9 @@ values, subject to measurement for its actual corpus. Large embedding arrays
 can monopolize the interpreter even when they fit byte quotas. Treat the value
 budget and the cost of actual field validation and encoding as separate inputs
 to latency qualification. The adapter records count, last, maximum and total
-microseconds for decode, validation and encode. Those measurements include
-failed invocations of the corresponding stage and describe elapsed work. They provide no deadline or scheduling guarantee.
+microseconds for `decode`, schema/validator `validate`, handler `handle`,
+X1-to-JSON `project` and codec `encode`. The handler includes its own
+domain validation. Failed invocations contribute to elapsed stage counters. They provide no deadline or scheduling guarantee.
 
 ## Responses and producer lifecycle
 
@@ -136,7 +140,8 @@ Handlers return a Tcl list in one of these forms.
 | `{binary status bytes}` | ByteArray or octet-valued Tcl string |
 | `{empty status}` | An empty response |
 | `{stream status next cleanup terminalError}` | An NDJSON producer |
-| `{execution status executor request}` | An X1 job consumed as NDJSON |
+| `{execution status executor request}` | An X1 job consumed as binary-envelope NDJSON |
+| `{executionJson status executor request mode projectCmd}` | An X1 job projected by a trusted callback to fixed JSON or NDJSON |
 
 Use a final status in 200 through 599. Use `empty` for 204, 205 and 304.
 HEAD may return a fixed hypothetical representation to calculate its length.
@@ -146,7 +151,10 @@ For a valid stream descriptor, the adapter owns its two nonempty trusted
 prefixes (up to 4096 Tcl representation bytes each). `next` takes no added
 arguments and returns `{record node}` or `{finish}`. An error completion or
 invalid descriptor fails production. The producer should generate one node
-per pull and keep its own resources bounded. The adapter serializes a complete
+per pull and keep its own resources bounded. An uncommitted producer can
+return `wait` to defer the next pull by 10 ms under the existing HTTP response
+deadline, or return `{json status node}` to send one fixed representation.
+The adapter serializes a complete
 record before offering any of its bytes. An LF ends each record. Larger records
 span HTTP chunks of at most the transport chunk limit. Chunk boundaries and
 TCP segment boundaries carry no record semantics.
@@ -203,6 +211,17 @@ Once execution is admitted, its terminal outcome is part of this stream
 protocol, even if it was the first event selected for delivery. The last
 record precedes the HTTP terminating chunk. The client's delivery can
 still end before the terminal if the peer disconnects or fails to drain.
+
+For `executionJson`, `mode` is `stream` or `fixed`. The trusted
+`projectCmd event resultBytes` returns `{status node}`. It receives deltas
+with an empty `resultBytes`, and the terminal with the single buffered X1
+result or an empty value. Advisories and release stay internal. A stream
+delivers each projected delta and its terminal in order. A failed
+projection's returned status applies before commitment. After commitment a
+terminal with a non-200 status contributes its node as the final NDJSON record.
+The fixed mode grants zero delta credit and encodes only the projected
+terminal under the fixed response quota. The application still owns the
+correlation after a terminal until delivery ends and X1 confirms release.
 
 At most one delta can hold the data credit. A result and terminal can wait
 in separate event slots, and the delivery adapter serializes one record at

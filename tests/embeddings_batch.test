@@ -327,6 +327,37 @@ test embeddings-batch-native-1.3 {Empty lists are no-ops; invalid batches preser
     }
 } -result {0 1 1 1 1 1}
 
+# Verify the per-text token cap and check that binary prefix output preserves
+# component order and uses the selected components for L2 normalization.
+test embeddings-batch-limits-1.1 {Truncation and dimensions are independent} \
+        -constraints embeddingModel -body {
+    set model [llama::model_load $::env(TCLLLAMA_TEST_EMBEDDING_MODEL)]
+    try {
+        set context [llama::embedding_context_create $model 512 -options {
+            n_threads 1 n_batch 64 n_ubatch 64 n_seq_max 2
+        }]
+        try {
+            set texts [list [string repeat {one } 16] [string repeat {two } 16]]
+            catch {llama::embed_batch $context $texts -max_input_tokens 8} message options
+            set full [llama::embed_batch $context $texts -max_input_tokens 8 -truncate 1]
+            set short [llama::embed_batch $context $texts -max_input_tokens 8 \
+                -truncate 1 -dimensions 8 -format f32le -details 1]
+            set normalized [llama::embed_batch $context $texts -max_input_tokens 8 \
+                -truncate 1 -dimensions 8 -normalize l2]
+            set prefixes {}
+            foreach row $full bytes [dict get $short output] unit $normalized {
+                lappend prefixes [expr {$bytes eq [binary format r* [lrange $row 0 7]] &&
+                    abs([::embeddingBatch::norm $unit] - 1.0) < 1.0e-6}]
+            }
+            list [dict get $options -errorcode] [dict get $short telemetry input_tokens] $prefixes
+        } finally {
+            llama::context_free $context
+        }
+    } finally {
+        llama::model_free $model
+    }
+} -result {{TCLLLAMA EMBEDDING CAPACITY} 16 {1 1}}
+
 test embeddings-telemetry-1.1 {Per-call details preserve vectors and count successful inputs once} \
         -constraints embeddingModel -body {
     set model [llama::model_load $::env(TCLLLAMA_TEST_EMBEDDING_MODEL)]

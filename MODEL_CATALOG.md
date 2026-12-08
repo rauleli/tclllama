@@ -110,6 +110,13 @@ are outside this storage profile. The pinned Ollama source locations are
 `types/model/name.go`, `manifest/manifest.go`, `manifest/paths.go`, `manifest/layer.go`,
 `server/images.go`, `parser/parser.go` and `docs/modelfile.mdx`.
 
+The optional server resolves its authorized selectors at startup with
+`inspect` at `size` level. It records the resolved manifest digest and
+builds one resident recipe per selected single-weight blob. It does not
+re-resolve mutable names on request. X2's cold owner verifies the actual
+weight bytes under catalog blob protection. See [SERVER.md](SERVER.md) and
+[EXECUTION.md](EXECUTION.md).
+
 ## Storage and verification
 
 `check` accepts `existence`, `size` (the default) or `digest`. It controls

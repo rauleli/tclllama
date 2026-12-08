@@ -2217,6 +2217,7 @@ struct ParsedCallOptions {
     SamplingOptions sampling; ///< Candidate persistent sampling settings.
     const char *callback; ///< One Tcl command name, or null when absent.
     const char *system; ///< System prompt text for generate, or null.
+    Tcl_Obj *prompt_ids; ///< Borrowed pretokenized prompt for generate, or null.
     int reset; ///< Whether generate requests inference reset.
     int has_sampling; ///< Whether options or a token limit were supplied.
     std::vector<llama_token> stop_ids; ///< Vocabulary IDs that stop this call.
@@ -2241,7 +2242,7 @@ struct ParsedCallOptions {
  *   command name, -control prefix, -details boolean, -options dictionary,
  *   -max_tokens (converted value -1 or a positive int32 count), and -stop_ids from the
  *   vocabulary. Both accept -logprobs, -top_logprobs and -logprob_callback.
- *   Only generate accepts -reset boolean and -system text.
+ *   Only generate accepts -reset boolean, -system text and -prompt_ids list.
  * - P3. Enforce one token limit and validate observation dependencies and bounds.
  */
 static int ParseCallOptions(Tcl_Interp *interp,
@@ -2254,6 +2255,7 @@ static int ParseCallOptions(Tcl_Interp *interp,
     parsed->sampling = SamplingOptionsFromState(state);
     parsed->callback = NULL;
     parsed->system = NULL;
+    parsed->prompt_ids = NULL;
     parsed->reset = 0;
     parsed->has_sampling = 0;
     std::vector<std::string> seen;
@@ -2318,6 +2320,8 @@ static int ParseCallOptions(Tcl_Interp *interp,
             }
         } else if (strcmp(name, "-system") == 0 && !chat) {
             parsed->system = Tcl_GetString(objv[i + 1]);
+        } else if (strcmp(name, "-prompt_ids") == 0 && !chat) {
+            parsed->prompt_ids = objv[i + 1];
         } else if (strcmp(name, "-max_tokens") == 0) {
             int32_t max_tokens = parsed->sampling.n_predict;
             if (ParseOptionInt(interp, name, objv[i + 1], &max_tokens, -1, INT32_MAX) != TCL_OK) {
@@ -2449,6 +2453,12 @@ static int CommitCallSampling(
         if (sampler && ConsumeTestFailure(interp, "sampling_before_install"))
             throw std::bad_alloc();
 #endif
+    } catch (const std::invalid_argument &error) {
+        if (!parsed.sampling.json_schema.empty()) {
+            Tcl_SetErrorCode(interp, "TCLLLAMA", "GENERATION", "SCHEMA", nullptr);
+        }
+        Tcl_SetObjResult(interp, Tcl_NewStringObj(error.what(), -1));
+        return TCL_ERROR;
     } catch (const std::exception &e) {
         Tcl_SetObjResult(interp, Tcl_NewStringObj(e.what(), -1));
         return TCL_ERROR;
@@ -4812,6 +4822,10 @@ static int run_inference(Tcl_Interp *interp,
     return GenerationError(interp, "sampling_error");
 }
 
+/* See ParseNativeTokens below for checked vocabulary and capacity conversion. */
+static int ParseNativeTokens(Tcl_Interp *interp, LlamaState *state,
+    Tcl_Obj *obj, int capacity, std::vector<llama_token> *tokens);
+
 /**
  * @brief Implement llama::generate handle prompt with optional reset and streaming.
  * @param[in] cd Unused Tcl client data.
@@ -4826,6 +4840,10 @@ static int run_inference(Tcl_Interp *interp,
  * prompt only when the effective position is zero. Tokenization adds model
  * special tokens at that position and disables parsing of literal special tokens.
  * Tokenizer exceptions return a Tcl error before sampling or inference state changes.
+ * With -prompt_ids, pass an empty prompt string and omit -system. IDs are
+ * validated against the context vocabulary and decoded as supplied, without
+ * inserting specials. They must leave one free context position.
+ * Schema conversion errors use {TCLLLAMA GENERATION SCHEMA}.
  * A pending native fork needs new prompt tokens unless a reset was requested.
  * Prompt and existing positions must leave at least one slot for generation.
  * A prompt that produces no tokens is rejected before any state change.
@@ -4848,8 +4866,8 @@ static int run_inference(Tcl_Interp *interp,
  *
  * @par Processing flow
  * - P1. Validate and preserve the handle for the command.
- * - P2. Parse per-call switches and build the effective prompt.
- * - P3. Tokenize and validate capacity and pending-fork requirements.
+ * - P2. Parse per-call switches and determine the effective position.
+ * - P3. Convert prompt IDs or tokenize text and validate capacity and fork requirements.
  * - P4. Prepare the batch before applying sampling options or resetting.
  * - P5. Decode the prompt and pass its measurements to generation.
  *
@@ -4862,7 +4880,7 @@ static int run_inference(Tcl_Interp *interp,
 static int Llama_Generate_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) try {
     // --- P1. Validate and preserve the handle for the command
     if (objc < 3) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("Usage: llama::generate handle prompt ?-callback proc? ?-control commandPrefix? ?-details bool? ?-options dict? ?-reset bool? ?-stop_ids list? ?-system string? ?-max_tokens int? ?-logprobs bool? ?-top_logprobs int? ?-logprob_callback prefix?", -1));
+        Tcl_SetObjResult(interp, Tcl_NewStringObj("Usage: llama::generate handle prompt ?-callback proc? ?-control commandPrefix? ?-details bool? ?-options dict? ?-reset bool? ?-stop_ids list? ?-system string? ?-prompt_ids list? ?-max_tokens int? ?-logprobs bool? ?-top_logprobs int? ?-logprob_callback prefix?", -1));
         return TCL_ERROR;
     }
 
@@ -4875,7 +4893,7 @@ static int Llama_Generate_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_O
         return TCL_ERROR;
     LlamaOperation operation(state);
 
-    // --- P2. Parse per-call switches and build the effective prompt
+    // --- P2. Parse per-call switches and determine the effective position
     const int64_t start_prepare = ggml_time_us();
     const char *prompt = Tcl_GetString(objv[2]);
     ParsedCallOptions parsed;
@@ -4883,30 +4901,38 @@ static int Llama_Generate_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_O
         return TCL_ERROR;
     const int past = parsed.reset ? 0 : state->n_past;
 
-    std::string full_prompt;
-    if (parsed.system && parsed.system[0] && past == 0) {
-        full_prompt = std::string(parsed.system) + "\n\n" + std::string(prompt);
-    } else {
-        full_prompt = std::string(prompt);
-    }
-
-    // --- P3. Tokenize and validate capacity and pending-fork requirements
+    // --- P3. Resolve literal IDs or tokenize text, then check capacity
     std::vector<llama_token> tokens;
-    try {
-        tokens.resize(full_prompt.length() + 256);
-    } catch (const std::exception &) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("Unable to allocate tokenization buffer", -1));
-        return TCL_ERROR;
-    }
     int32_t n_tok;
-    if (TokenizeForTcl(interp, state->vocab, full_prompt.c_str(), full_prompt.length(),
-            tokens, past == 0, false, n_tok) != TCL_OK) {
-        return TCL_ERROR;
-    }
-
-    if (n_tok < 0) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("Tokenization failed", -1));
-        return TCL_ERROR;
+    if (parsed.prompt_ids) {
+        if (prompt[0] || parsed.system) {
+            Tcl_SetObjResult(interp, Tcl_NewStringObj(
+                "-prompt_ids requires an empty prompt and no -system", -1));
+            return TCL_ERROR;
+        }
+        if (ParseNativeTokens(interp, state, parsed.prompt_ids,
+                state->n_ctx - past - 1, &tokens) != TCL_OK) {
+            return TCL_ERROR;
+        }
+        n_tok = static_cast<int32_t>(tokens.size());
+    } else {
+        std::string full_prompt = (parsed.system && parsed.system[0] && past == 0)
+            ? std::string(parsed.system) + "\n\n" + prompt
+            : std::string(prompt);
+        try {
+            tokens.resize(full_prompt.length() + 256);
+        } catch (const std::exception &) {
+            Tcl_SetObjResult(interp, Tcl_NewStringObj("Unable to allocate tokenization buffer", -1));
+            return TCL_ERROR;
+        }
+        if (TokenizeForTcl(interp, state->vocab, full_prompt.c_str(), full_prompt.length(),
+                tokens, past == 0, false, n_tok) != TCL_OK) {
+            return TCL_ERROR;
+        }
+        if (n_tok < 0) {
+            Tcl_SetObjResult(interp, Tcl_NewStringObj("Tokenization failed", -1));
+            return TCL_ERROR;
+        }
     }
 
     if (state->sequence_fork_pending && !parsed.reset && n_tok == 0) {
@@ -9912,10 +9938,16 @@ static int Llama_Embed_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj 
  * The text list may be empty and then returns an empty list without evaluation.
  * A nonempty list must fit effective n_seq_max and contain nonempty texts.
  * A single sequence is bounded by effective context, per-sequence context,
- * batch and microbatch. The aggregate token count must fit context, batch,
- * microbatch and int32. The command does not split the batch automatically.
+ * batch and microbatch. An optional positive -max_input_tokens further
+ * tightens the per-sequence limit. The aggregate token count must fit context, batch,
+ * microbatch and int32. With -truncate true, keep the prefix of each
+ * tokenized sequence up to the per-sequence capacity, including any
+ * special tokens already present in that prefix. The default is false.
+ * The aggregate capacity still applies and the command never splits a batch.
  * It accepts effective mean, cls and last pooling and uses n_embd_out floats
- * per text. Evaluation route, tokenization and capacity checks precede native
+ * per text. A positive -dimensions requests an output prefix of that
+ * size up to n_embd_out. L2 normalization applies to the returned prefix.
+ * Callers select widths appropriate to the model. Evaluation route, tokenization and capacity checks precede native
  * memory clear. A tokenizer exception discards the pending batch as a Tcl error.
  *
  * Each text has its own sequence ID and positions starting at zero. Only the
@@ -9933,8 +9965,8 @@ static int Llama_Embed_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj 
  * code supplied by Tcl, if set. Tcl error codes on these paths include {TCL VALUE NUMBER} for
  * some scalar conversion failures; {TCL VALUE LIST BRACE} for an unmatched opening brace in list
  * input.
- * Binding checks that set only a diagnostic message assign no structured error code of their
- * own.
+ * {TCLLLAMA EMBEDDING CAPACITY} identifies per-sequence or combined
+ * token capacity errors. Other binding checks may supply only a diagnostic.
  *
  * With -details true, output is wrapped with operation-local token counts and
  * phase times. Errors return the existing Tcl diagnostic without telemetry.
@@ -9951,7 +9983,7 @@ static int Llama_EmbedBatch_Cmd(
     (void)cd;
     if (objc < 3) {
         Tcl_WrongNumArgs(interp, 1, objv,
-            "embedding_handle texts ?-normalize none|l2? ?-format list|f32le? ?-add_special boolean? ?-parse_special boolean? ?-details boolean?");
+            "embedding_handle texts ?-normalize none|l2? ?-format list|f32le? ?-add_special boolean? ?-parse_special boolean? ?-details boolean? ?-truncate boolean? ?-max_input_tokens count? ?-dimensions count?");
         return TCL_ERROR;
     }
     LlamaState *state = GetLlamaState(interp, objv[1], false, true);
@@ -9970,6 +10002,8 @@ static int Llama_EmbedBatch_Cmd(
     bool seen_normalize = false, seen_format = false, seen_add = false, seen_parse = false;
     bool details = false;
     bool seen_details = false;
+    bool truncate = false, seen_truncate = false;
+    int input_limit = 0, width = 0;
     for (int i = 3; i < objc;) {
         const char *option = Tcl_GetString(objv[i++]);
         if (i >= objc) {
@@ -10009,6 +10043,41 @@ static int Llama_EmbedBatch_Cmd(
                 return TCL_ERROR;
             }
             details = boolean_value != 0;
+        } else if (strcmp(option, "-dimensions") == 0) {
+            if (width != 0) {
+                Tcl_SetObjResult(interp, Tcl_NewStringObj("duplicate -dimensions", -1));
+                return TCL_ERROR;
+            }
+            if (GetExactIntFromObj(interp, objv[i++], &width) != TCL_OK) {
+                return TCL_ERROR;
+            }
+            if (width < 1) {
+                Tcl_SetObjResult(interp, Tcl_NewStringObj("-dimensions must be positive", -1));
+                return TCL_ERROR;
+            }
+        } else if (strcmp(option, "-max_input_tokens") == 0) {
+            if (input_limit != 0) {
+                Tcl_SetObjResult(interp, Tcl_NewStringObj("duplicate -max_input_tokens", -1));
+                return TCL_ERROR;
+            }
+            if (GetExactIntFromObj(interp, objv[i++], &input_limit) != TCL_OK) {
+                return TCL_ERROR;
+            }
+            if (input_limit < 1) {
+                Tcl_SetObjResult(interp, Tcl_NewStringObj("-max_input_tokens must be positive", -1));
+                return TCL_ERROR;
+            }
+        } else if (strcmp(option, "-truncate") == 0) {
+            if (seen_truncate) {
+                Tcl_SetObjResult(interp, Tcl_NewStringObj("duplicate -truncate", -1));
+                return TCL_ERROR;
+            }
+            seen_truncate = true;
+            int boolean_value;
+            if (Tcl_GetBooleanFromObj(interp, objv[i++], &boolean_value) != TCL_OK) {
+                return TCL_ERROR;
+            }
+            truncate = boolean_value != 0;
         } else if (strcmp(option, "-add_special") == 0 || strcmp(option, "-parse_special") == 0) {
             const bool add = strcmp(option, "-add_special") == 0;
             bool *seen = add ? &seen_add : &seen_parse;
@@ -10072,10 +10141,22 @@ static int Llama_EmbedBatch_Cmd(
         return TCL_ERROR;
     }
 
+    if (width > dimension) {
+        Tcl_SetErrorCode(interp, "TCLLLAMA", "EMBEDDING", "DIMENSIONS", nullptr);
+        Tcl_SetObjResult(interp, Tcl_NewStringObj("-dimensions exceeds the model output width", -1));
+        return TCL_ERROR;
+    }
+    if (width == 0) {
+        width = dimension;
+    }
+
     uint32_t per_sequence_capacity =
         std::min<uint32_t>(llama_n_ctx(state->ctx), llama_n_ctx_seq(state->ctx));
     per_sequence_capacity = std::min<uint32_t>(per_sequence_capacity, llama_n_batch(state->ctx));
     per_sequence_capacity = std::min<uint32_t>(per_sequence_capacity, llama_n_ubatch(state->ctx));
+    if (input_limit > 0) {
+        per_sequence_capacity = std::min(per_sequence_capacity, (uint32_t)input_limit);
+    }
     uint32_t total_capacity =
         std::min<uint32_t>(llama_n_ctx(state->ctx), llama_n_batch(state->ctx));
     total_capacity = std::min<uint32_t>(total_capacity, llama_n_ubatch(state->ctx));
@@ -10129,7 +10210,9 @@ static int Llama_EmbedBatch_Cmd(
         }
         if (count < 0) {
             int64_t needed = -(int64_t)count;
-            if (needed <= 0 || needed > max_tokens) {
+            if (needed > std::numeric_limits<int32_t>::max() ||
+                (!truncate && needed > max_tokens)) {
+                Tcl_SetErrorCode(interp, "TCLLLAMA", "EMBEDDING", "CAPACITY", nullptr);
                 Tcl_SetObjResult(interp,
                     Tcl_ObjPrintf("text at index %d exceeds per-sequence embedding capacity", i));
                 return TCL_ERROR;
@@ -10147,14 +10230,16 @@ static int Llama_EmbedBatch_Cmd(
                 return TCL_ERROR;
             }
         }
-        if (count <= 0 || count > max_tokens) {
+        if (count <= 0) {
             Tcl_SetObjResult(interp,
                 Tcl_ObjPrintf(
-                    "tokenization at index %d failed or exceeded per-sequence capacity", i));
+                    "tokenization at index %d did not produce tokens", i));
             return TCL_ERROR;
         }
+        count = std::min(count, max_tokens);
         token_lists[(size_t)i].resize((size_t)count);
         if (total_tokens > (size_t)total_capacity - (size_t)count) {
+            Tcl_SetErrorCode(interp, "TCLLLAMA", "EMBEDDING", "CAPACITY", nullptr);
             Tcl_SetObjResult(interp, Tcl_ObjPrintf(
                 "combined batch needs more than the context's %u-token n_ctx/n_batch/n_ubatch capacity; automatic sub-batching is disabled",
                 total_capacity));
@@ -10223,7 +10308,9 @@ static int Llama_EmbedBatch_Cmd(
                         "native embedding for batch sequence %d contains a non-finite value", i));
                 return TCL_ERROR;
             }
-            norm_squared += (double)begin[j] * (double)begin[j];
+            if (j < width) {
+                norm_squared += (double)begin[j] * (double)begin[j];
+            }
         }
         if (strcmp(normalization, "l2") == 0) {
             if (!(norm_squared > 0.0) || !std::isfinite(norm_squared)) {
@@ -10232,7 +10319,7 @@ static int Llama_EmbedBatch_Cmd(
                 return TCL_ERROR;
             }
             const double norm = std::sqrt(norm_squared);
-            for (int j = 0; j < dimension; ++j)
+            for (int j = 0; j < width; ++j)
                 begin[j] = (float)((double)begin[j] / norm);
         }
     }
@@ -10244,7 +10331,7 @@ static int Llama_EmbedBatch_Cmd(
                 throw std::bad_alloc();
 #endif
             const ScopedTclValue vector(interp, EmbeddingVectorObjFromData(
-                outputs.data() + (size_t)i * (size_t)dimension, (size_t)dimension, format));
+                outputs.data() + (size_t)i * (size_t)dimension, (size_t)width, format));
             if (Tcl_ListObjAppendElement(interp, result.obj, vector.obj) != TCL_OK)
                 return TCL_ERROR;
         }

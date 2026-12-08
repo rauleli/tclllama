@@ -89,6 +89,7 @@ struct Request {
     bool has_instruction = false;
     bool has_developer = false;
     bool has_parallel_history = false;
+    bool reject_special_data = false;
 };
 
 /**

@@ -328,6 +328,9 @@ oo::class create ::tclllama::execution::ResidentPolicy {
                 continue
             }
             set ttl [dict get $profiles $owner ttl]
+            if {[dict exists $entries $owner ttl]} {
+                set ttl [dict get $entries $owner ttl]
+            }
             if {!$ttlOnly || ($ttl ne "forever" && $stamp >= $idleAt + $ttl)} {
                 lappend eligible [list $idleAt $owner]
             }
@@ -471,13 +474,14 @@ oo::class create ::tclllama::execution::ResidentPolicy {
     # ::tclllama::execution::ResidentPolicy::release
     #
     # Description: Return work charges after acknowledged cleanup or local cancellation.
-    # Syntax: policy release owner stamp dispatched snapshot
+    # Syntax: policy release owner stamp dispatched snapshot ?ttl?
     # Arguments: owner - Assigned slot. stamp - Supervisor milliseconds.
     #    dispatched - Whether the work reached the adapter. snapshot - Settled owner status.
+    #    ttl - Empty to preserve the effective TTL, or the validated new lifetime.
     # Returns: Unspecified.
     # Errors: EXECUTION RESIDENT UNSAFE when the job and resource proof disagree.
     # Side effects: Renews lifetime only on an exact lease, or rolls back a cold reservation.
-    method release {owner stamp dispatched snapshot} {
+    method release {owner stamp dispatched snapshot {ttl {}}} {
         set entry [dict get $entries $owner]
         if {!$dispatched} {
             if {[dict get $entry work] eq {}} {
@@ -517,6 +521,9 @@ oo::class create ::tclllama::execution::ResidentPolicy {
                 dict incr counters reuses
             }
             dict set entries $owner idleAt $stamp
+            if {$ttl ne {}} {
+                dict set entries $owner ttl $ttl
+            }
         }
         dict set entries $owner acquisition 0
         dict set entries $owner object $object
@@ -672,6 +679,9 @@ oo::class create ::tclllama::execution::ResidentPolicy {
         dict for {owner entry} $entries {
             set idleAt [dict get $entry idleAt]
             set ttl [dict get $profiles $owner ttl]
+            if {[dict exists $entry ttl]} {
+                set ttl [dict get $entry ttl]
+            }
             set age {}
             set expiresAt {}
             if {$uncertain} {
