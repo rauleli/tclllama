@@ -11311,55 +11311,67 @@ static int GgufParseRange(Tcl_Interp *interp,
 // ---------- Read-only GGUF commands ----------
 
 /**
- * @brief Open read-only GGUF metadata through llama::gguf_open path.
+ * @brief Open read-only GGUF metadata from a path or a bounded byte prefix.
  * @details Tclllama_Init supplies NULL as the unnamed ClientData. This callback ignores it.
  * @param[in,out] interp Interpreter used for lookup, conversion, and results.
- * @param[in] objc Exactly two command words.
+ * @param[in] objc Two command words for a path or three for -prefix bytes.
  * @param[in,out] objv Borrowed Tcl arguments. Conversion may cache representations.
  * @retval TCL_OK The Tcl metadata handle command name.
- * @retval TCL_ERROR Invalid arity or path, failed native parse, allocation, identity, or
- *     registration failure.
+ * @retval TCL_ERROR Invalid arguments, native parse, allocation, identity, or registration failure.
  *
- * Rejects U+0000 and requires a Tcl path that can yield a native path pointer.
- * The borrowed pointer is valid through the native open. The pinned parser
- * loads metadata and tensor descriptors with no tensor data allocation.
- * A scoped owner holds the parsed metadata until command registration transfers
- * ownership. Operations on the resulting command are local to the interpreter.
- * Name allocation or native exceptions return a Tcl error and the scoped
- * owner releases the parsed metadata during unwinding.
+ * The prefix form accepts up to 8 MiB including all metadata and tensor descriptors.
+ * Neither form allocates a tensor data context. The native parser copies metadata
+ * before returning. A scoped owner releases the context unless transferred to Tcl.
  *
  * @par Tcl error codes
  * The command word-count guard uses Tcl_WrongNumArgs and {TCL WRONGARGS}.
- * Binding checks that set only a diagnostic message assign no structured error code of their
- * own.
+ * Binding checks that set only a diagnostic message assign no structured error code of their own.
  *
  * @par Processing flow
- * - P1. Validate and borrow a native path.
- * - P2. Parse the metadata and acquire its scoped owner.
+ * - P1. Select and validate the input.
+ * - P2. Parse metadata and acquire its scoped owner.
  * - P3. Reserve a command name and transfer the metadata to Tcl.
  */
 static int Llama_GgufOpen_Cmd(
     ClientData, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) try {
-    if (objc != 2) {
-        Tcl_WrongNumArgs(interp, 1, objv, "path");
+    // --- P1. Validate the input without opening the model
+    const bool fromPrefix = objc == 3 && !strcmp(Tcl_GetString(objv[1]), "-prefix");
+    if (objc != 2 && !fromPrefix) {
+        Tcl_WrongNumArgs(interp, 1, objv, "path | -prefix bytes");
         return TCL_ERROR;
     }
-    // --- P1. Validate and borrow a native path
-    if (TclObjectHasNul(objv[1])) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("GGUF path cannot contain NUL", -1));
-        return TCL_ERROR;
-    }
-    if (Tcl_FSConvertToPathType(interp, objv[1]) != TCL_OK)
-        return TCL_ERROR;
-    const char *native_path = (const char *)Tcl_FSGetNativePath(objv[1]);
-    if (!native_path) {
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("could not convert GGUF path", -1));
-        return TCL_ERROR;
+    const char *nativePath = nullptr;
+    int length = 0;
+    const unsigned char *prefix = nullptr;
+    if (fromPrefix) {
+        prefix = Tcl_GetByteArrayFromObj(objv[2], &length);
+        if (length < 1 || length > 8 * 1024 * 1024) {
+            Tcl_SetObjResult(interp,
+                Tcl_NewStringObj("GGUF prefix must contain 1 to 8388608 bytes", -1));
+            return TCL_ERROR;
+        }
+    } else {
+        if (TclObjectHasNul(objv[1])) {
+            Tcl_SetObjResult(interp, Tcl_NewStringObj("GGUF path cannot contain NUL", -1));
+            return TCL_ERROR;
+        }
+        if (Tcl_FSConvertToPathType(interp, objv[1]) != TCL_OK) {
+            return TCL_ERROR;
+        }
+        nativePath = static_cast<const char *>(Tcl_FSGetNativePath(objv[1]));
+        if (!nativePath) {
+            Tcl_SetObjResult(interp, Tcl_NewStringObj("could not convert GGUF path", -1));
+            return TCL_ERROR;
+        }
     }
     // --- P2. Parse the metadata and acquire its scoped owner
     std::unique_ptr<GgufOwner> owner(new GgufOwner{interp, nullptr, nullptr});
     struct gguf_init_params params = {true, nullptr};
-    owner->gguf = gguf_init_from_file(native_path, params);
+    if (fromPrefix) {
+        owner->gguf = gguf_init_from_buffer(prefix, static_cast<size_t>(length), params);
+    } else {
+        owner->gguf = gguf_init_from_file(nativePath, params);
+    }
     if (!owner->gguf) {
         Tcl_SetObjResult(interp, Tcl_NewStringObj("failed to open or parse GGUF metadata", -1));
         return TCL_ERROR;

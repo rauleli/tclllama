@@ -242,21 +242,25 @@ proc ::tclllamaStoreTxn::relativeTarget {root target} {
 # ::tclllamaStoreTxn::publish
 #
 # Description: Publish an exact manifest snapshot under the lock.
-# Syntax: ::tclllamaStoreTxn::publish root target bytes provider replace components
+# Syntax: ::tclllamaStoreTxn::publish root target bytes provider replace components ?controlCmd?
 # Arguments: root - Locked absolute root. target - Validated absolute manifest path.
 #    bytes - Verified manifest bytes. provider - SHA-256 flag. replace - Boolean.
 #    components - The verified manifest descriptor sequence.
+#    controlCmd - Optional trusted synchronous prefix receiving a phase and the manifest digest.
 # Returns: Dictionary with path and SHA-256 digest of the published bytes.
-# Errors: TCLLLAMA CATALOG COLLISION or RECOVERY, provider or I/O errors.
+# Errors: TCLLLAMA CATALOG COLLISION or RECOVERY, provider, callback or I/O errors.
 # Side effects: Stages and atomically renames the manifest. Revokes deferred collection
 #    for its components before rename. Keeps the intent on interruption.
+# Execution cycle: Calls controlCmd with prepare before journaling, rename just before
+#    publication, and committed immediately after rename. The writer lock remains held.
+#    The callback must not reenter the store. Its return value is ignored.
 # Dependencies: Shared SHA-256 and same-directory rename.
 # Preconditions: Caller owns the store lock and has verified all referenced bytes.
 # Processing flow:
 #    P1. Check the destination and prepare the publication intent.
 #    P2. Close the staged bytes and atomically publish the name.
 #    P3. Retire the committed intent.
-proc ::tclllamaStoreTxn::publish {root target bytes provider replace components} {
+proc ::tclllamaStoreTxn::publish {root target bytes provider replace components {controlCmd {}}} {
     # --- P1. Check the destination and prepare the publication intent
     set parts [relativeTarget $root $target]
     set before {}
@@ -273,6 +277,9 @@ proc ::tclllamaStoreTxn::publish {root target bytes provider replace components}
     }
     set digest "sha256:[::tclllamaRegistryHash::hashBytes $bytes $provider]"
     set intent [dict create version 1 operation publish parts $parts digest $digest previous $before]
+    if {$controlCmd ne {}} {
+        {*}$controlCmd prepare $digest
+    }
     set journal [start $root $intent]
 
     # --- P2. Close the staged bytes and atomically publish the name
@@ -283,10 +290,16 @@ proc ::tclllamaStoreTxn::publish {root target bytes provider replace components}
         set marker [deferredPath $root [dict get $component digest]]
         revokeDeferred $marker
     }
+    if {$controlCmd ne {}} {
+        {*}$controlCmd rename $digest
+    }
     if {$replace} {
         file rename -force -- $stage $target
     } else {
         file rename -- $stage $target
+    }
+    if {$controlCmd ne {}} {
+        {*}$controlCmd committed $digest
     }
     checkpoint after_publish
 

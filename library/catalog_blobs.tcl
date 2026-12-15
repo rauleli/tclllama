@@ -311,7 +311,8 @@ proc ::tclllama::catalog::readBlobStage {stage provider readCmd progressCmd fiel
 #    store - Value from openStore. digest - Expected canonical SHA-256. maxBytes -
 #        Required nonnegative signed 64-bit byte limit, including for an empty blob.
 #    readCmd - Nonempty Tcl command prefix receiving a maximum fragment size.
-#    options - Dict with optional -size (exact bytes) and -progress (callback prefix).
+#    options - Dict with optional -size (exact bytes), -progress (callback prefix)
+#        and -control (trusted prefix receiving rename or committed and the digest).
 #
 # Returns:
 #    Dict with status published or reused, path, digest and size in bytes.
@@ -334,6 +335,10 @@ proc ::tclllama::catalog::readBlobStage {stage provider readCmd progressCmd fiel
 #    P2. Receive, then verify the stream, closed stage and any occupied destination.
 #    P3. Publish atomically or reuse the verified destination, and retire resources.
 #
+# Execution cycle:
+#    The caller owns the source prefix. Each callback runs synchronously under the
+#    store lock. Control runs only for a new publication, before and after rename.
+#
 # Example:
 #    ::tclllama::catalog::receiveBlob $store $expectedDigest 1048576 [list readChunk $input]
 proc ::tclllama::catalog::receiveBlob {store digest maxBytes readCmd {options {}}} {
@@ -342,7 +347,7 @@ proc ::tclllama::catalog::receiveBlob {store digest maxBytes readCmd {options {}
     if {[catch {dict size $options}] || [catch {llength $readCmd} length] || $length == 0} {
         throw {TCLLLAMA BLOB OPTION} "expected a source prefix and an options dictionary"
     }
-    set settings [dict create -size {} -progress {}]
+    set settings [dict create -size {} -progress {} -control {}]
     dict for {key value} $options {
         if {![dict exists $settings $key]} {
             throw {TCLLLAMA BLOB OPTION} "unknown blob reception option"
@@ -351,7 +356,8 @@ proc ::tclllama::catalog::receiveBlob {store digest maxBytes readCmd {options {}
     }
     set expectedSize [blobByteCount [dict get $settings -size] 1]
     set progressCmd [dict get $settings -progress]
-    if {($expectedSize ne {} && $expectedSize > $maxBytes) ||
+    set controlCmd [dict get $settings -control]
+    if {[catch {llength $controlCmd}] || ($expectedSize ne {} && $expectedSize > $maxBytes) ||
         [catch {llength $progressCmd} progressLength]} {
         throw {TCLLLAMA BLOB OPTION} "invalid expected size or progress prefix"
     }
@@ -392,7 +398,13 @@ proc ::tclllama::catalog::receiveBlob {store digest maxBytes readCmd {options {}
             set status reused
             if {$existing eq {missing}} {
                 ::tclllamaStoreTxn::checkpoint before_receive_blob
+                if {$controlCmd ne {}} {
+                    {*}$controlCmd rename $digest
+                }
                 ::tclllamaStoreTxn::commitBlobStage $stage $target
+                if {$controlCmd ne {}} {
+                    {*}$controlCmd committed $digest
+                }
                 ::tclllamaStoreTxn::checkpoint after_receive_blob
                 set status published
             }

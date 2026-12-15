@@ -2,8 +2,8 @@
 
 The optional Linux service listens on `127.0.0.1` using IPv4. The launcher
 owns one Tcl host process. The host owns a service instance, its application
-and listener, and an X1 supervisor when workers are enabled. Each invocation
-has its own port, resource limits and counters. Loading the binding or any
+and listener, and an X1 supervisor when inference workers or catalog HTTP
+routes are enabled. Each invocation has its own port, resource limits and counters. Loading the binding or any
 package alone leaves the service stopped.
 
 ## Install and run
@@ -14,7 +14,9 @@ build, run `make -f Makefile.local install-server PREFIX="$PWD/service-install"`
 The local default prefix is `$(BUILD_DIR)/install`. Both targets support
 `DESTDIR` and install the launcher, Tcl service files and H3 socket module
 without running them. The server build needs the Tcl headers and stub
-library. The server target builds without linking llama.cpp. Use the regular
+library. The shared package index advertises the native binding, SHA-256,
+catalog and resident packages only when their entry files are installed
+alongside it. The server target builds without linking llama.cpp. Use the regular
 binding installation alongside it to enable inference. For example, install
 with `make install install-server` in a configured TEA build.
 
@@ -27,8 +29,8 @@ can be moved. For example, from an arbitrary working directory:
 
 The launcher uses `tclsh` from `PATH`, or the executable named by
 `TCLLLAMA_SERVER_TCLSH`. Use Tcl 8.6 on Linux with a mounted procfs.
-Enabling workers requires Thread 2.8. Their initialization does not load a
-model. The service prints `tclllama-server ready 127.0.0.1:<port>` on stdout
+Enabling workers or catalog HTTP routes requires Thread 2.8. Worker startup
+does not load a model. The service prints `tclllama-server ready 127.0.0.1:<port>` on stdout
 after the listener and requested workers are ready. Diagnostics go to stderr
 and omit request, model and environment data.
 
@@ -58,7 +60,11 @@ Port `0` requests an ephemeral port. The address is fixed.
 | `peers` | 64 | 1–4096 | Simultaneous physical TCP slots |
 | `maxRequests` | 100 | 1–10000 | Requests per persistent connection |
 | `headerBytes` | 8192 | 256–65536 | Request head octets |
-| `bodyBytes` | 0, or 8192 with models | 0–65536 | Decoded transport request body octets. Text serving has an 8192-byte cap. A visual allowlist enables the higher ceiling |
+| `bodyBytes` | 0, or 8192 with model or catalog routes | 0–65536 | Decoded transport request body octets. Text serving has an 8192-byte cap. A visual allowlist enables the higher ceiling |
+| `blobBytes` | 0 | 0–67108864 | Decoded upload and temporary reservation ceiling for blob POST. Zero selects the existing 8192-byte profile, subject to a lower `bodyBytes` |
+| `blobTransferMs` | 120000 | 1–600000 | Absolute blob ingress deadline after head validation with positive `blobBytes` |
+| `blobIdleMs` | 5000 | 1–60000 | Maximum interval without accepted ingress, including a stalled stage writer, with positive `blobBytes` |
+| `catalogVerifyMs` | 30000 | 1–120000 | Verification and execution budget for blob finalization, copy and create with positive `blobBytes` |
 | `headMs`, `bodyMs` | 900 each | 1–60000 | Request head and body deadlines in ms |
 | `idleMs` | 5000 | 1–60000 | Idle connection deadline in ms |
 | `drainMs` | 1000 | 1–10000 | HTTP retired drain window in ms |
@@ -66,6 +72,12 @@ Port `0` requests an ephemeral port. The address is fixed.
 | `workers` | 0 | 0–16 | Native Thread owner count without models. With models, maximum distinct weight/projector recipes. X2 reserves one extra CPU thread per visual owner |
 | `catalogRoot` | empty | up to 1024 characters | Operator-selected local catalog root, relative to the startup directory if relative |
 | `catalogLayout` | `registry` | `registry`, `ollama` | Local manifest directory layout |
+| `adminRoot` | empty | up to 1024 characters | Explicit local administrative store. A relative root is anchored at startup |
+| `adminLayout` | `registry` | `registry`, `ollama` | Administrative manifest directory layout |
+| `adminAliases` | empty | up to 16 alias/selector pairs and 4096 representation bytes | Operator aliases scoped to the administrative store |
+| `writeRoot` | empty | up to 1024 characters | Explicit writable catalog root, anchored at startup if relative |
+| `writeLayout` | `registry` | `registry`, `ollama` | Writable manifest directory layout |
+| `writeAliases` | empty | up to 16 alias/selector pairs and 4096 representation bytes | Aliases scoped to the writable store |
 | `models` | empty | Tcl list, up to 16 named references and 4096 representation bytes | Authorized catalog model names, optionally manifest-pinned |
 | `inferenceMs` | 60000 | 1000–600000 | Prepared HTTP and committed stream deadlines, applied separately. Also bounds X1 execution from dispatch |
 | `residentMiB` | 2048 | 1–32768 | Estimated X2 memory budget in MiB |
@@ -89,6 +101,13 @@ grace is longer.
 | HEAD `/api/version` | Same response metadata with no body |
 | GET `/api/status` | 200 JSON aggregate snapshot |
 | GET, HEAD `/api/ps` | 200 JSON resident model array in `models`, empty before the first load. HEAD sends metadata only |
+| GET, HEAD `/api/tags` | 200 JSON object with a `models` array when an administrative store is configured |
+| POST `/api/show` | 200 JSON inspection record when an administrative store is configured |
+| HEAD `/api/blobs/{digest}` | Empty 200 when the blob exists in the administrative store |
+| POST `/api/blobs/{digest}` | Empty 201 for publication or empty 200 for verified reuse in the writable store |
+| POST `/api/create` | 200 JSON creation receipt when a writable store is configured |
+| POST `/api/copy` | 200 JSON publication receipt when a writable store is configured |
+| DELETE `/api/delete` | 200 JSON deletion and cleanup receipt when a writable store is configured |
 | POST `/api/generate` | 200 completion result or NDJSON stream when model serving is configured |
 | POST `/api/chat` | 200 assistant result or NDJSON stream when model serving is configured |
 
@@ -103,6 +122,308 @@ can return 503 if they observe a fault before listener admission is closed.
 HTTP routing, framing and peer retirement follow
 [APPLICATION.md](APPLICATION.md) and [HTTP_TRANSPORT.md](HTTP_TRANSPORT.md).
 The service remains on loopback and does not set a browser CORS policy.
+
+## Authorize catalog queries
+
+Set `adminRoot` to make a trusted local store available to loopback clients.
+This setting is independent of `catalogRoot`, `models` and `workers`. The
+operator can use the same store for administration and inference. A discovered
+model or an administrative alias has no effect on the startup inference
+allowlist, manifest pins or resident weight/projector identities. Without
+`adminRoot`, the administrative routes are absent. A configured empty store
+returns `{"models":[]}`. Install both the regular package and the server.
+For example:
+
+```text
+port 0
+adminRoot /path/to/catalog
+adminLayout ollama
+adminAliases {small library/model:latest}
+```
+
+`GET /api/tags` orders rows by ASCII order of the canonical requested name,
+including aliases. HEAD returns the same status and representation metadata
+with no body. Rows carry both `name` and `model`, the requested `canonical`
+name, `resolved` name and `alias_chain` when available. The `digest` is the
+SHA-256 of the manifest bytes, including the `sha256:` prefix. `size` adds
+declared config and layer sizes. `modified_at` is the manifest timestamp in
+UTC. A row with no readable manifest can lack these three fields.
+
+`POST /api/show` takes a JSON object such as
+`{"model":"small","verbose":true}`. Accepts a name, alias, name pinned with
+`@sha256:…`, or a unique manifest digest. The result adds ordered component
+descriptors, `declared_capabilities` selected from stored configuration, and
+`model_info` with selected GGUF metadata from the first readable weight.
+`observed.gguf` records reader outcomes for eligible weights and projectors.
+With `verbose`, it also includes selected fields with their native types.
+Arrays report element type and count. Inference and projector compatibility
+remain `unknown`. `accredited_profiles` is empty because this query runs
+no profile validation. The service exposes neither storage paths nor raw
+manifest, template, system, message, license or tokenizer text.
+
+A readable manifest can report `incomplete`, `corrupt`, or `unsupported`
+with HTTP 200. Blob verification covers existence and declared size. GGUF
+read failures are reported separately from manifest and component status.
+A missing reference or mismatched manifest pin returns 404. Ambiguous
+digests, alias cycles and conflicting alias pins return 409. An invalid
+selector or field returns 400, and inspection or response quotas return 413.
+Failures use static diagnostic labels.
+
+The administrative worker is a dedicated disposable X1 owner. Its route
+admits one administrative job at a time with no administrative backlog.
+A busy or unavailable owner, an existing X1 queue, or exhausted application
+correlations can produce 503. Startup adds one application correlation slot for each catalog owner when
+inference is configured, up to the hard limit of 4096. A catalog-only service
+uses the configured slots for its first owner and one more for its second. Catalog traversal,
+manifest hashing, component reads, GGUF parsing and response quota validation
+run in the worker. The listener decodes the capped request and delivers a
+capped JSON document. The worker has a 4000 ms run budget from dispatch,
+with cancellation and release under the ordinary X1 watchdogs. A blocked
+filesystem operation must return before its worker can acknowledge release.
+
+| Administrative quota | Limit |
+| --- | ---: |
+| JSON request, model selector | 1024 bytes, 512 characters |
+| Traversal, list rows including aliases | 256 visited entries, 64 rows |
+| Manifest reads and size | 64 snapshots per query, 128 KiB each |
+| Manifest layers, config blob | 32 layers plus optional config, 64 KiB per configuration blob |
+| Eligible GGUF components, parser input | 2 components, 8 MiB prefix per component |
+| JSON response | 16 KiB, 1552 values, depth 8 |
+
+Enumeration counts entries before examining them. Tcl materializes one
+directory's glob results before the count check. Use a local store maintained
+by trusted writers. GGUF prefix exhaustion can be reported when the parser
+fails and the file extends beyond the prefix. The reader does not verify the
+weight blob hash or tensor payload.
+
+## Authorize catalog mutations
+
+Set `writeRoot` to enable the write routes for clients of this loopback
+listener. An empty `writeRoot` leaves the routes absent. The setting is
+independent of `adminRoot`, `catalogRoot` and the inference allowlist.
+Select `writeLayout` and any `writeAliases` for the writable store at
+startup. HTTP callers cannot select a root or change operator aliases.
+
+```text
+writeRoot /path/to/catalog
+writeLayout ollama
+writeAliases {small library/model:latest}
+```
+
+- POST `/api/copy` takes `{"source":"small","destination":"backup:latest"}`.
+  The source may be a name, an alias, a named manifest pin or a unique
+  manifest digest. The destination must be a new mutable name. After
+  verifying all components by size and SHA-256, copy publishes the exact
+  source manifest bytes and shares its blobs. A destination name or alias
+  collision returns 409, including an identical manifest.
+- DELETE `/api/delete` takes `{"model":"backup:latest"}`. The selector
+  must be a persisted name and can include a manifest pin. Deletion removes
+  that name atomically, then attempts collection only for blobs referenced
+  by the deleted manifest. Still-referenced and protected blobs are retained.
+  Verified, unreferenced blobs held by a resident are marked for deferred
+  collection. The configured inference recipes remain fixed. A mutation can
+  remove an artifact needed for a future cold acquisition, which then follows
+  the normal artifact-unavailable path. A copied or re-created name cannot
+  grant a new inference recipe.
+
+Copy, deletion and creation accept only their documented JSON fields. See
+[MODEL_CATALOG.md](MODEL_CATALOG.md) for the cooperative Linux locking
+requirements and the operator's `recover` and `collectDeferred` procedures.
+Run maintenance in a separate interpreter or process with the corresponding
+store and layout. Recovery reconciles the reserved intent. Deferred
+collection rechecks only marked candidates after confirmed release. The
+service does not run a background collector or retry an unknown mutation.
+
+| HTTP result | Meaning |
+| --- | --- |
+| 200 `status: published` | The copy was published and its exact manifest `digest` is known |
+| 200 `status: deleted` | The name was removed and its manifest `digest` is known. `cleanup` describes the follow-up, `removed` lists unlinked digests, and `retained` maps digests to retention reasons when a cleanup receipt exists |
+| 200 `cleanup: blocked` | The name was deleted. A complete reference scan or the verification budget could not be established, so this pass removed no blobs. `cleanup_error` is a static reason |
+| 200 `cleanup: pending`, `recovery_required: true` | The rename was witnessed. A subsequent step failed. Reconcile the journal before retrying |
+| 400, 404, 409, 413 | Invalid request, missing selector or mismatched pin, conflict or invalid manifest/blob, or quota exceeded before name mutation |
+| 503 `cancelled` | X1 observed cancellation before the transaction began |
+| 503 `recoveryRequired` | Reconcile the catalog before attempting another write |
+| 503 `outcomeUnknown` | Publication or removal could not be classified. Inspect the name and reconcile any intent before retrying |
+| 503 `unavailable` | Worker admission, a busy store, or retirement prevented dispatch or entry |
+
+A dedicated disposable X1 owner admits one mutation at a time, with no
+mutation backlog. The listener only admits and delivers bounded messages.
+The owner checks cancellation immediately before writing the journal.
+After this gate it classifies the local effect and returns any confirmed
+receipt even if cancellation arrives. X1 retirement deadlines still apply.
+A disconnect drops delivery and requests cancellation. An absent HTTP
+response leaves the outcome unknown to the caller.
+
+| Mutation quota | Limit |
+| --- | ---: |
+| Copy/delete JSON request and selector | 1024 bytes and 512 characters |
+| Strict traversal and manifest count per scan | 256 visited entries and 64 manifests |
+| Manifest size and descriptors | 128 KiB each, 32 layers plus optional config |
+| Blob verification per operation | 256 MiB of declared bytes across unique eligible digests |
+| JSON response | 16 KiB, 1552 values, depth 8 |
+| Execution | 4000 ms from dispatch. Copy uses `catalogVerifyMs` with positive `blobBytes`. X1 cancellation and release deadlines also apply |
+
+Tcl materializes one directory's glob before charging the entries.
+A filesystem or hash operation must return before the owner acknowledges
+release. The profile assumes trusted local storage and cooperative writers.
+
+## Receive blobs and create local models
+
+HEAD `/api/blobs/{digest}` uses `adminRoot` and checks for a regular file.
+It returns empty 200 if present and 404 if absent. HEAD checks existence
+at the time of the probe. POST uses `writeRoot`, verifies the complete
+body and the closed stage against the canonical lowercase SHA-256 in the
+target, and checks any existing destination before reuse. A conflicting
+or corrupt existing blob is preserved. Both routes take a digest of the
+form `sha256:` followed by 64 lowercase hexadecimal digits.
+
+POST accepts octets under `application/octet-stream` or the
+`application/json` media label used by the Ollama SDK. The latter
+still supplies raw bytes on this route. Use one Content-Type field and
+Content-Length or HTTP/1.1 chunked framing. H2 confirms the source EOF
+only after consuming the declared length or the terminal chunk and trailers.
+Malformed or truncated framing revokes delivery. The mutation owner cleans
+up the unfinished stage before releasing admission.
+
+POST `/api/create` accepts JSON with a required mutable `model` and
+exactly one source. The `from` field selects a local name, alias, named
+pin or unambiguous manifest digest in the writable store. The `files`
+object takes one GGUF basename mapped to a canonical digest. The filename
+is a label. Only the digest locates bytes in the writable store.
+
+```json
+{"model":"example:derived","from":"example:base","system":"Use plain language.","parameters":{"temperature":0.2,"stop":["<end>"]},"stream":false}
+```
+
+```json
+{"model":"example:local","files":{"weights.gguf":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}}
+```
+
+The optional `template` and `system` are literal strings.
+`parameters` accepts the L2A numeric keys and a nonempty string array
+for `stop`. `license` is an ordered string array. `messages` is a
+nonempty array of objects with `role` (`system`, `user` or `assistant`)
+and `content` (string). Literal values must fit the Modelfile quoting and
+newline rules. A supplied `stream` must be false. The response contains
+`status` (`published` or `unchanged`), `digest` and `weights_reused`.
+The same manifest is idempotent. A different manifest or a destination
+alias returns 409. A missing source returns 404, malformed data or
+GGUF returns 400, and a quota rejection returns 413. Inherited configuration
+follows the Modelfile precedence rules. Persistent configuration remains
+a declaration. Runtime options and model admission are operator policy.
+
+A writable service can enable the larger upload profile with
+`--set blobBytes 67108864`. The setting applies only to blob POST. Creation
+JSON keeps its smaller 8192-byte or `bodyBytes` limit. Blob framing allows
+up to 1 MiB per chunk and 4096 nonterminal chunks when the upload byte cap
+exceeds 8192. Chunk metadata and trailers remain subject to H2 framing quotas.
+Clients should omit `Expect` and use 64 KiB chunks for large chunked uploads.
+
+One mutation owner admits one operation at a time without a mutation
+backlog. A fixed upload reserves its declared length. A chunked upload
+reserves the full configured cap. This is a logical temporary byte
+reservation, backed by the exclusive writer lock and a single same-directory
+stage. Disk space is allocated when written. A filesystem error aborts
+reception and can require recovery if cleanup itself fails. Each handoff
+holds one binary offer of up to 8192 bytes. The listener waits for worker
+credit before reading again. The X1 job payload carries only bounded
+metadata and the transfer key.
+
+The default small profile uses `bodyMs` and the existing 4000 ms X1 run
+budget. In the larger profile, X1 allows `blobTransferMs + catalogVerifyMs`
+for the upload job and H2 allows `catalogVerifyMs + 1000` after framing
+completion. Copy and create use `catalogVerifyMs` from X1 dispatch with a
+route response deadline of `catalogVerifyMs + 1000`. Both retain the
+256 MiB source verification quota and creation retains an 8 MiB GGUF
+metadata prefix limit. A filesystem or native hash call must return before
+the owner can acknowledge cancellation and release.
+
+An HTTP error can arrive before X1 confirms release. Requests competing
+for the slot receive 503 until release. A pre-framing-completion deadline
+returns 408. A response-side deadline can leave the effect unknown.
+Read routes and explicitly authorized inference use independent owners.
+
+A blob publication closes the cancellation window immediately before
+the final commit and records success on return from the rename. Creation
+uses the same manifest journal gates and recovery receipts as copy. Blob
+uploads can remain reachable by digest before they are referenced by any
+name. The service does not enforce an aggregate per-store storage quota.
+A newly created name becomes eligible for inference only when the
+operator configures an authorized recipe at service startup.
+
+## Pull from an authorized registry
+
+POST `/api/pull` is enabled by a nonempty operator `pullSources` dictionary
+and a configured `writeRoot`. Each of up to eight entries binds an exact
+`authority/namespace/repository` to a profile. The request is JSON of up
+to 1024 bytes and accepts `model` and optional `stream` only. Supply a
+fully qualified model reference with an optional tag and named manifest
+pin. Tags default to `latest`. The registry layout uses the namespace and
+name in its local default host. The Ollama layout retains the remote host.
+An identical name verifies as `unchanged`. A different manifest at that
+name returns 409.
+
+Anonymous HTTP requires literal `127.0.0.1`. HTTPS requires an absolute
+`cafile` for TLS chain and hostname or IP verification. A Bearer profile
+also requires exact `realm`, `service` and absolute `credentials`. Its
+credential file must be a regular file owned by the service user with
+no group or other access. It contains a two-element UTF-8 Tcl list
+with username and password. The worker reads it on a matching challenge,
+validates the exact repository's `pull` scope, sends Basic credentials
+solely to the configured HTTPS issuer and uses the token solely against
+the registry for this job. Keep the file and its containing directories
+under operator control. Incoming HTTP fields and headers provide no
+upstream credentials or transport configuration. Redirects are rejected.
+
+Example declarative configuration file for a controlled fixture:
+
+```tcl
+writeRoot /var/lib/tclllama/models
+pullSources {
+    127.0.0.1:9180/team/sample {scheme http}
+}
+```
+
+```json
+{"model":"127.0.0.1:9180/team/sample:latest","stream":false}
+```
+
+| Setting | Default | Bounds and scope |
+| --- | ---: | --- |
+| `pullSources` | Empty | Eight exact repositories; a source profile selects the transport and issuer |
+| `pullBytes` | 67108864 | 1–67108864 declared bytes across unique blob digests, checked before any blob GET |
+| `pullMs` | 60000 | 1000–120000 ms from X1 dispatch; H2 uses this interval plus 1000 ms for precommit and stream phases |
+| `pullRequestMs` | 15000 | 100–60000 ms per upstream HTTP transaction, bounded by `pullMs` |
+| `pullRetries` | 1 | 0–2 additional attempts per resource; 100 ms delay; each starts at byte zero |
+
+The wire admits one final 32 KiB head, a manifest of up to 128 KiB
+and bounded binary blocks of up to 64 KiB. The mutation owner allows
+one acquisition or mutation at a time, with 503 on saturation. One
+reserved local stage is bounded by the active resource. L1C retries
+transient transport or eligible upstream status failures. Integrity,
+scope, redirect and transaction failures are terminal. An exact Bearer
+challenge can replay one definitively rejected GET with a scoped token.
+
+The default NDJSON representation reports progress with `status`,
+`event`, optional `digest`, `total` and `completed`, and attempt numbers.
+Interim byte progress is sampled every 256 KiB and at component end.
+X1 holds at most one credited delta for H2. A committed stream reports
+failure in its terminal record. Before commitment, failures can return
+the corresponding HTTP status. With `stream:false`, the response is
+fixed JSON. A successful terminal has `status: "success"`, `outcome`
+(`published` or `unchanged`), the manifest `digest`, and byte counts for
+declared, downloaded and reused data. Unknown or unverified data is
+never credited as published.
+
+A precommit cancellation closes the active registry request at a wire
+or worker checkpoint. The local effect gate precedes the journal. A
+confirmed rename can return `published` with `cleanup: "pending"`.
+An uncertain rename returns `outcomeUnknown`; an unfinished journal
+returns `recoveryRequired`. Inspect and run the trusted catalog
+`recover` command to reconcile an unfinished effect. The server does
+not retry publication. Acquisition and publication are independent
+of inference admission, which still requires an authorized startup
+recipe.
 
 ## Authorize and serve local models
 
@@ -577,10 +898,84 @@ and never replays jobs.
 
 For an embedding host, load `tclllama::server`, then call
 `::tclllama::server::start ?settings? ?factoryCmd?`. The optional trusted
-factory receives the positive worker count and X1 options and transfers a
-new executor command on success. Use `info service` for a Tcl snapshot,
+factory receives the worker count and X1 options, plus the trusted catalog
+owner specifications when catalog HTTP routes are configured. It transfers
+a new executor command on success. Use `info service` for a Tcl snapshot,
 `stop service` to initiate cancellation, and `poll service` from event turns
 to close admission on faults and advance shutdown. Call `destroy service`
 once `poll` reports `stopped`. If `poll` reports `escalated`, the independent
 embedding supervisor must collect the process. Call these procedures from
 the creating interpreter.
+
+## Push to an authorized registry
+
+Enable POST `/api/push` with `pushRoot` and a nonempty
+`pushDestinations` dictionary. Configure `pushLayout` as `registry`
+(default) or `ollama`. `pushAliases` accepts up to 16 local alias
+pairs within 4096 representation bytes. The source catalog must support
+the cooperating writer lock. These settings grant push access separately
+from `writeRoot`, `pullSources` and the inference allowlist.
+
+Each of up to eight destination entries authorizes one exact
+`authority/namespace/repository` and its tags. The request accepts
+`model`, optional `destination` and optional `stream`, within 1024 JSON
+bytes. A separate destination allows a local name, alias, pin or digest in
+`model`. When omitted, the fully qualified model name selects both ends.
+The destination must be fully qualified and unpinned. Tags default to
+`latest`. An occupied tag with a different manifest returns 409.
+
+HTTP permits anonymous access to literal `127.0.0.1`. HTTPS requires
+an absolute `cafile` and the exact `realm`, `service` and private
+`credentials` file described for pull. The push profile must authorize
+`repository:namespace/repository:pull,push` so the worker can verify the
+blobs and read back the manifest. The scoped token belongs to one push
+job. Incoming headers and JSON cannot provide upstream credentials or
+transport controls. The registry may return only same-origin upload
+locations under the authorized repository. Redirects are rejected.
+
+```tcl
+pushRoot /var/lib/tclllama/models
+pushDestinations {
+    127.0.0.1:9180/team/sample {scheme http}
+}
+```
+
+```json
+{"model":"local/sample","destination":"127.0.0.1:9180/team/sample","stream":false}
+```
+
+| Setting | Default | Bounds and scope |
+| --- | ---: | --- |
+| `pushBytes` | 67108864 | 1–67108864 bytes across unique local blob digests, checked before hashing and registry access |
+| `pushTransmitBytes` | 67108864 | 1–67108864 bytes handed to HTTP for blob uploads, including whole-body retries and authorization replays |
+| `pushMs` | 60000 | 1000–120000 ms from X1 dispatch. H2 allows this interval plus 1000 ms per response phase |
+| `pushRequestMs` | 15000 | 100–60000 ms per registry transaction, bounded by `pushMs` |
+| `pushRetries` | 1 | 0–2 additional whole-blob attempts with a 100 ms delay and a HEAD check before another body |
+
+The wire caps the final head at 32 KiB and each manifest sent or read
+back at 128 KiB. L2C verifies each local blob under the store lock and
+uploads in blocks up to 64 KiB. Push shares the disposable mutation
+owner with pull and local writes. A busy mutation owner returns 503.
+Inference owners retain their own resident resources.
+
+NDJSON is the default. Interim records report `event`, `status`,
+component `digest`, `total`, `completed` and attempt fields where
+applicable. X1 waits for H2 credit and samples byte progress every
+256 KiB and at the end of the body. `stream:false` returns fixed JSON.
+The terminal distinguishes declared bytes, transmitted blob bytes,
+confirmed blobs and reused blobs. `transmittedBytes` measures body bytes
+handed to HTTP. `confirmedBytes` and `confirmedBlobs` reflect digest and
+length acknowledged by a subsequent HEAD and include already present
+blobs. Manifest bytes are accounted for by their own cap.
+
+A success carries `publication: "confirmed"`, an exact manifest
+`digest`, and `outcome` of `published` or `unchanged`. A separate
+GET of the tag must match the local manifest bytes. A response lost
+during PUT can still be confirmed by GET. An unresolved attempt
+returns `outcomeUnknown` and `publication: "uncertain"`. The service
+does not repeat an ambiguous manifest PUT. A committed NDJSON stream
+carries any error in its terminal record. Disconnect or deadline stops
+work at the next cooperative checkpoint. If the manifest effect may
+already have occurred, the worker reports an uncertain outcome when it
+cannot confirm the remote tag. An already disconnected client receives
+no terminal receipt.

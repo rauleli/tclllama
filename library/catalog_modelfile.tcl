@@ -25,7 +25,7 @@ namespace eval ::tclllama::catalog {}
 ##########
 # ::tclllama::catalog::modelfileError
 #
-# Description: Report a diagnostic at the start line of a directive.
+# Description: Report a diagnostic at a one-based source line.
 # Syntax: ::tclllama::catalog::modelfileError kind line message
 # Arguments: kind - Diagnostic class. line - One-based line. message - Reason.
 # Returns: No normal result.
@@ -162,13 +162,15 @@ proc ::tclllama::catalog::modelfileParameter {key value line} {
 #    Dict with from, sourceLine and layers. Each layer is a pair of role suffix and raw bytes.
 #
 # Errors:
-#    TCLLLAMA CATALOG LIMIT or MODELFILE class line. Encoding errors propagate.
+#    TCLLLAMA CATALOG LIMIT or TCLLLAMA CATALOG MODELFILE class line. For NUL or
+#    a bare carriage return, line identifies the first offending character.
+#    Encoding errors propagate.
 #
 # Side effects:
 #    None.
 #
 # Processing flow:
-#    P1. Bound and normalize the recipe text.
+#    P1. Bound and normalize the recipe text, then reject invalid line characters.
 #    P2. Parse directives and collect replacement fields in first-appearance order.
 #    P3. Serialize bounded configuration payloads in that order.
 proc ::tclllama::catalog::parseModelfile {text} {
@@ -180,8 +182,10 @@ proc ::tclllama::catalog::parseModelfile {text} {
         throw {TCLLLAMA CATALOG LIMIT} "Modelfile exceeds the configuration byte limit"
     }
     set text [string map [list \r\n \n] $text]
-    if {[regexp {[\x00\r]} $text]} {
-        modelfileError SYNTAX 1 "NUL and bare carriage returns are unsupported"
+    if {[regexp -indices {[\x00\r]} $text invalidRange]} {
+        set precedingText [string range $text 0 [expr {[lindex $invalidRange 0] - 1}]]
+        set line [expr {1 + [regexp -all \n $precedingText]}]
+        modelfileError SYNTAX $line "NUL and bare carriage returns are unsupported"
     }
     set lines [split $text \n]
     set from {}

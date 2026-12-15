@@ -32,8 +32,10 @@ set port [::tclllama::application::start $app]
   includes all eight. `limits` overrides the application defaults.
   `executionSlots` bounds execution correlations across active and retired
   HTTP requests. It defaults to 16 and accepts integers from 1 through 4096.
-- `route app method target handler ?options?` adds one method and exact target
-  before start. Targets follow the HTTP transport's restricted origin form.
+- `route app method target handler ?options?` registers a method and target
+  before start. Exact targets follow the restricted origin form. Register
+  `/api/blobs/{digest}` to match the transport's canonical blob targets.
+  The request passed to the handler retains the actual target.
   Repeated registrations are errors. Method and target matching are
   case-sensitive. Register HEAD and OPTIONS explicitly. Unknown resources get
   404, registered resources with an unregistered implemented method get 405
@@ -74,6 +76,7 @@ the adapter. A route's byte limit applies to the decoded body.
 | `none` (default) | The body length must be zero | Empty value |
 | `json` | One `application/json` field, optionally with `charset=utf-8` | Typed JSON root |
 | `binary` | One `application/octet-stream` field | Original ByteArray |
+| `blob` | One `application/octet-stream` or `application/json` field, on the blob template only | Original ByteArray |
 
 Media types and the optional quoted or unquoted UTF-8 charset are
 case-insensitive. Repeated Content-Type fields in a JSON or binary route give
@@ -99,6 +102,13 @@ declaration options.
   code to reject domain data. Use this boundary for nested structures or
   cross-field rules. The declarative validator covers the root and direct
   object fields.
+
+A server using the incremental blob route admits its fixed X1 response
+bridge after H2 validates the head. The buffered handler covers ordinary
+routes. The framing receipt closes the binary source, while terminal
+delivery and X1 release continue to use independent receipts. A route
+may set `responseMs` to replace the default precommit deadline and,
+for a streaming response, the duration once the first record commits.
 
 | Application limit | Default | Scope |
 | --- | ---: | --- |
@@ -219,8 +229,11 @@ result or an empty value. Advisories and release stay internal. A stream
 delivers each projected delta and its terminal in order. A failed
 projection's returned status applies before commitment. After commitment a
 terminal with a non-200 status contributes its node as the final NDJSON record.
-The fixed mode grants zero delta credit and encodes only the projected
-terminal under the fixed response quota. The application still owns the
+The fixed mode grants zero delta credit and leaves the response uncommitted
+under the HTTP response deadline. It encodes only the projected terminal
+under the fixed response quota. A fixed projector may return a status
+with an absent node to deliver an empty body. On a HEAD route, the transport emits the
+projected status and representation headers and suppresses the body. The application still owns the
 correlation after a terminal until delivery ends and X1 confirms release.
 
 At most one delta can hold the data credit. A result and terminal can wait

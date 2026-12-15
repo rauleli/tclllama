@@ -141,13 +141,15 @@ proc ::tclllama::catalog::strictManifest {store bytes} {
 # ::tclllama::catalog::strictTree
 #
 # Description: Enumerate every entry in the configured manifest tree.
-# Syntax: ::tclllama::catalog::strictTree directory depth parts excluded
+# Syntax: ::tclllama::catalog::strictTree directory depth parts excluded budgetName
 # Arguments: directory - Absolute path. depth - Remaining levels. parts - Relative components so far.
 #    excluded - Exact journal tombstone path to omit, or empty.
+#    budgetName - Caller variable with remaining entries, or -1 for unlimited.
 # Returns: List of relative manifest path lists.
-# Errors: TCLLLAMA CATALOG PATH or filesystem errors on unreadable, linked or wrongly typed nodes.
+# Errors: TCLLLAMA CATALOG LIMIT, PATH or filesystem errors.
 # Side effects: Performs lstat and directory enumeration.
-proc ::tclllama::catalog::strictTree {directory depth parts excluded} {
+proc ::tclllama::catalog::strictTree {directory depth parts excluded budgetName} {
+    upvar 1 $budgetName remaining
     if {![file readable $directory] || ![file executable $directory]} {
         throw {TCLLLAMA CATALOG PATH} "cannot enumerate manifest directory: $directory"
     }
@@ -155,6 +157,12 @@ proc ::tclllama::catalog::strictTree {directory depth parts excluded} {
     foreach leaf [glob -nocomplain -tails -directory $directory -- * .*] {
         if {$leaf in {. ..}} {
             continue
+        }
+        if {$remaining == 0} {
+            throw {TCLLLAMA CATALOG LIMIT} "mutation entry quota exceeded"
+        }
+        if {$remaining > 0} {
+            incr remaining -1
         }
         set path "$directory/$leaf"
         if {$path eq $excluded} {
@@ -166,7 +174,7 @@ proc ::tclllama::catalog::strictTree {directory depth parts excluded} {
             lappend entries $next
         } else {
             pathStat $path directory
-            lappend entries {*}[strictTree $path [expr {$depth - 1}] $next $excluded]
+            lappend entries {*}[strictTree $path [expr {$depth - 1}] $next $excluded remaining]
         }
     }
     return $entries
@@ -203,7 +211,7 @@ proc ::tclllama::catalog::targetForParts {store parts} {
 # Syntax: ::tclllama::catalog::strictIdentities store excluded
 # Arguments: store - Store configuration. excluded - Exact owned tombstone path or empty.
 # Returns: List of normalized identities.
-# Errors: TCLLLAMA CATALOG UNSUPPORTED for an alternate manifest tree, or path errors.
+# Errors: TCLLLAMA CATALOG LIMIT, UNSUPPORTED for an alternate manifest tree, or path errors.
 # Side effects: Reads directory entries only.
 proc ::tclllama::catalog::strictIdentities {store excluded} {
     set root [dict get $store root]
@@ -216,7 +224,15 @@ proc ::tclllama::catalog::strictIdentities {store excluded} {
     }
     set depth [expr {[dict get $store layout] eq {registry} ? 3 : 4}]
     set identities {}
-    foreach parts [strictTree $directory $depth {} $excluded] {
+    set entryBudget -1
+    if {[dict exists $store limits]} {
+        set entryBudget [dict get $store limits entries]
+    }
+    set paths [strictTree $directory $depth {} $excluded entryBudget]
+    if {[dict exists $store limits] && [llength $paths] > [dict get $store limits rows]} {
+        throw {TCLLLAMA CATALOG LIMIT} "mutation manifest count exceeded"
+    }
+    foreach parts $paths {
         lappend identities [targetForParts $store $parts]
     }
     return $identities
@@ -324,19 +340,51 @@ proc ::tclllama::catalog::protectedList {digests} {
 # ---------- Public operations and recovery ----------
 
 ##########
+# ::tclllama::catalog::checkMutationHashBudget
+#
+# Description: Bound the maximum bytes a mutation may hash before touching blob contents.
+# Syntax: checkMutationHashBudget store components
+# Arguments: store - Catalog store. components - Candidate descriptors.
+# Returns: Empty string.
+# Errors: TCLLLAMA CATALOG LIMIT if the unique candidate sizes exceed the policy.
+# Side effects: None.
+proc ::tclllama::catalog::checkMutationHashBudget {store components} {
+    if {![dict exists $store limits hashBytes]} {
+        return
+    }
+    set remaining [dict get $store limits hashBytes]
+    set seen {}
+    foreach component $components {
+        set digest [dict get $component digest]
+        if {![dict exists $seen $digest]} {
+            dict set seen $digest 1
+            incr remaining -[dict get $component size]
+            if {$remaining < 0} {
+                throw {TCLLLAMA CATALOG LIMIT} "mutation blob verification quota exceeded"
+            }
+        }
+    }
+}
+
+##########
 # ::tclllama::catalog::verifyManifestBlobs
 #
 # Description: Verify the size and digest of all referenced blobs before publication.
-# Syntax: ::tclllama::catalog::verifyManifestBlobs manifest provider requireWeights
+# Syntax: ::tclllama::catalog::verifyManifestBlobs manifest provider requireWeights ?checkpointCmd?
 # Arguments: manifest - Strict decoded manifest. provider - SHA-256 flag.
 #    requireWeights - Boolean requiring a recognized weight descriptor.
+#    checkpointCmd - Optional trusted prefix checked before each descriptor.
 # Returns: Empty string.
 # Errors: TCLLLAMA CATALOG INTEGRITY when a blob or required weight is invalid.
+#    Checkpoint errors propagate.
 # Side effects: Reads referenced blob bytes with a call-local digest cache.
-proc ::tclllama::catalog::verifyManifestBlobs {manifest provider requireWeights} {
+proc ::tclllama::catalog::verifyManifestBlobs {manifest provider requireWeights {checkpointCmd {}}} {
     set cache {}
     set weights 0
     foreach component [dict get $manifest descriptors] {
+        if {$checkpointCmd ne {}} {
+            {*}$checkpointCmd
+        }
         set checked [checkBlob $component digest $provider cache]
         if {[dict get $checked verification] ne {digest}} {
             throw {TCLLLAMA CATALOG INTEGRITY} "cannot publish an unverified blob"
@@ -371,17 +419,19 @@ proc ::tclllama::catalog::checkStagedBlob {component stage provider} {
 # ::tclllama::catalog::copyModel
 #
 # Description: Publish a new named snapshot with shared verified blobs.
-# Syntax: ::tclllama::catalog::copyModel store source destination
-# Arguments: store - Store configuration. source - Name, alias or digest. destination - New mutable name.
+# Syntax: ::tclllama::catalog::copyModel store source destination ?controlCmd?
+# Arguments: store - Store configuration. source - Name, alias or digest.
+#    destination - New mutable name. controlCmd - Optional trusted transaction phase callback.
 # Returns: Dictionary with status published, path and digest.
-# Errors: TCLLLAMA CATALOG COLLISION, REFERENCE, INTEGRITY, BUSY, PENDING or storage errors.
+# Errors: TCLLLAMA CATALOG COLLISION, REFERENCE, INTEGRITY, LIMIT, BUSY, PENDING,
+#    or storage and callback errors.
 # Side effects: Holds the writer lock. Publishes exact bytes and reuses every referenced blob.
 # Processing flow:
 #    P1. Resolve the source and check destination availability under lock.
 #    P2. Verify the strict manifest and every referenced blob.
 #    P3. Stage and commit the exact source bytes.
 # Example: ::tclllama::catalog::copyModel $store team/model:stable team/model:backup
-proc ::tclllama::catalog::copyModel {store source destination} {
+proc ::tclllama::catalog::copyModel {store source destination {controlCmd {}}} {
     # --- P1. Resolve source and destination under the shared lock
     set targetId [normalize $destination]
     set canonical [dict get $targetId canonical]
@@ -401,11 +451,12 @@ proc ::tclllama::catalog::copyModel {store source destination} {
         set manifest [strictManifest $store $bytes]
 
         # --- P2. Verify all descriptors before intent or publication
+        checkMutationHashBudget $store [dict get $manifest descriptors]
         verifyManifestBlobs $manifest $provider 1
 
         # --- P3. Stage and commit the exact source bytes
         set published [::tclllamaStoreTxn::publish $root $target $bytes $provider 0 \
-            [dict get $manifest descriptors]]
+            [dict get $manifest descriptors] $controlCmd]
         return [dict merge [dict create status published] $published]
     } finally {
         close $lock
@@ -458,8 +509,19 @@ proc ::tclllama::catalog::collectDeleted {store tombstone manifest provider prot
 
     # --- P2. Check ownership, reference count and contents of each candidate
     set candidates {}
+    set unreferenced {}
     foreach component [dict get $manifest descriptors] {
-        dict set candidates [dict get $component digest] $component
+        set digest [dict get $component digest]
+        dict set candidates $digest $component
+        if {![dict exists $references $digest] && $digest ni $protected} {
+            lappend unreferenced $component
+        }
+    }
+    try {
+        checkMutationHashBudget $store $unreferenced
+    } trap {TCLLLAMA CATALOG LIMIT} {message options} {
+        set diagnostic [dict create code [dict get $options -errorcode] message $message]
+        return [dict create cleanup blocked removed {} retained {} diagnostic $diagnostic]
     }
     set cache {}
     set removed {}
@@ -612,7 +674,11 @@ proc ::tclllama::catalog::collectDeferred {store {protectedDigests {}}} {
 proc ::tclllama::catalog::finishDelete {store tombstone journal intent provider protected} {
     # --- P1. Read and authenticate the still-owned tombstone
     variable MANIFEST_LIMIT
-    set bytes [readBytes $tombstone $MANIFEST_LIMIT]
+    set limit $MANIFEST_LIMIT
+    if {[dict exists $store limits]} {
+        set limit [dict get $store limits manifest]
+    }
+    set bytes [readBytes $tombstone $limit]
     set actual "sha256:[::tclllamaRegistryHash::hashBytes $bytes $provider]"
     if {$actual ne [dict get $intent digest]} {
         throw {TCLLLAMA CATALOG RECOVERY} "delete tombstone digest does not match its journal"
@@ -637,18 +703,22 @@ proc ::tclllama::catalog::finishDelete {store tombstone journal intent provider 
 # ::tclllama::catalog::deleteModel
 #
 # Description: Remove one persisted name and optionally collect unreferenced components.
-# Syntax: ::tclllama::catalog::deleteModel store reference ?mode? ?protectedDigests?
+# Syntax: ::tclllama::catalog::deleteModel store reference ?mode? ?protectedDigests? ?controlCmd?
 # Arguments: store - Store configuration. reference - Direct name, optionally pinned.
 #    mode - retain (default) or collect. protectedDigests - Active digest list, default empty.
+#    controlCmd - Optional trusted synchronous phase prefix as for registry transaction publish.
 # Returns: Dictionary with status, digest, cleanup, removed and retained.
-# Errors: TCLLLAMA CATALOG REFERENCE, ALIAS, DIGEST, PROTECTION, BUSY, PENDING or storage errors.
+# Errors: TCLLLAMA CATALOG REFERENCE, ALIAS, DIGEST, PROTECTION, BUSY, PENDING,
+#    or storage and callback errors.
 # Side effects: Atomically hides the name under the shared lock, with journaled cleanup.
 # Processing flow:
 #    P1. Validate selector, policy and manifest.
 #    P2. Journal intent and atomically remove the visible name.
 #    P3. Apply the cleanup policy and retire the intent.
 # Example: ::tclllama::catalog::deleteModel $store team/model:backup collect $activeDigests
-proc ::tclllama::catalog::deleteModel {store reference {mode retain} {protectedDigests {}}} {
+proc ::tclllama::catalog::deleteModel {
+    store reference {mode retain} {protectedDigests {}} {controlCmd {}}
+} {
     # --- P1. Validate selector, policy, and target before committing any name change
     if {$mode ni {retain collect}} {
         throw {TCLLLAMA CATALOG PROTECTION} "expected retain or collect"
@@ -683,9 +753,18 @@ proc ::tclllama::catalog::deleteModel {store reference {mode retain} {protectedD
         set parts [::tclllamaStoreTxn::relativeTarget $root $target]
         set intent [dict create version 1 operation delete parts $parts digest $digest \
             mode $mode protected $protected]
+        if {$controlCmd ne {}} {
+            {*}$controlCmd prepare $digest
+        }
         set journal [::tclllamaStoreTxn::start $root $intent]
         ::tclllamaStoreTxn::checkpoint before_delete
+        if {$controlCmd ne {}} {
+            {*}$controlCmd rename $digest
+        }
         file rename -- $target $tombstone
+        if {$controlCmd ne {}} {
+            {*}$controlCmd committed $digest
+        }
         ::tclllamaStoreTxn::checkpoint after_delete
 
         # --- P3. Apply the cleanup policy and retire the intent

@@ -101,6 +101,18 @@ publication can leave the outcome successful. Producers should let the
 cancellation unwind promptly and use `try ... finally` for cleanup during the
 call.
 
+A trusted disposable Thread producer may call
+`::tclllama::execution::beginEffect` before entering a journaled local
+operation. The alias checks cancellation first. Once it returns, producer
+and wrapper checkpoints leave completion classification to the producer. The
+push producer uses this boundary before a remote manifest PUT. Its wire calls
+use `checkpoint 1` to abort on cancellation or deadline after the boundary
+without replacing the effect receipt with X1's sticky cancellation result.
+The caller distinguishes a confirmed local effect from an uncertain result.
+X1 still enforces its watchdogs and may report loss if the producer fails
+to return or release. Resident producers retain their ordinary checkpoint
+contract.
+
 `$executor status id` provides a copied dict for a live or retained job, or
 the empty dict. Time fields are `acceptedAt`, `assignedAt`, `startedAt`,
 `cancelAt`, `cancelSeenAt`, `returnedAt`, `terminalAt`, and `releasedAt`.

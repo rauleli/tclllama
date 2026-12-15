@@ -59,10 +59,19 @@ referenced blob.
 
 | Command | Contract |
 | --- | --- |
-| `openStore root ?aliases? ?layout?` | Capture a root, a dictionary of caller-configured aliases, and a layout. Relative roots are anchored at open time. An absent root is an empty store. |
+| `openStore root ?aliases? ?layout? ?policy?` | Capture a root, caller-configured aliases, layout and the optional read policy. Relative roots are anchored at open time. An absent root is an empty store. |
 | `normalize reference` | Return a dictionary with `host`, `namespace`, `name`, `tag`, `canonical` and `manifestDigest`. A mutable name has an empty digest field. A standalone digest has an empty canonical name. |
 | `listModels store ?check?` | Return summaries in ASCII order by the canonical requested name, including aliases. |
 | `inspect store reference ?check? ?gguf?` | Resolve one record and read its requested configuration. The optional GGUF boolean defaults to false. |
+
+The `default` policy retains the local Tcl contracts. The server selects
+`administrative` for its read-only HTTP endpoints. That policy caps traversal,
+manifest snapshots, descriptors and configuration reads, and accepts
+`existence` or `size` verification. It caps GGUF input and returns selected
+typed fields when metadata is requested. Quotas produce
+`TCLLLAMA CATALOG LIMIT` for the whole query. See [SERVER.md](SERVER.md) for the
+limits and HTTP projection. The read policy does not grant or revoke access to
+the Tcl mutation commands.
 
 Short names use `registry.ollama.ai`, `library` and `latest`. The accepted
 named forms are `name[:tag]`, `namespace/name[:tag]`, and
@@ -209,6 +218,10 @@ values.
 These commands require Linux with util-linux `flock` on `PATH` and a trusted
 local filesystem that supports advisory locks and atomic same-directory
 rename. Copy and delete operate on the configured flat layout.
+The [HTTP mutation routes](SERVER.md#authorize-catalog-mutations) use a
+separately authorized store and bounded workers. HTTP deletion selects
+`collect`. The operator retains responsibility for `recover` and
+`collectDeferred`, which use the same writer lock as the service.
 
 | Command | Success result |
 | --- | --- |
@@ -422,9 +435,13 @@ The optional `-progress` command prefix receives one event dict with
 chunk accepted into the stage and digest, and `verify` follows verification
 of the closed stage and any existing blob. Return `continue` or an empty
 result to proceed, or `cancel` to abort before publication. There is no
-post-commit callback. The Tcl return value signals successful completion.
+post-commit progress event. The optional trusted `-control` prefix
+receives `rename digest` before the publication attempt and
+`committed digest` after a successful rename. Reuse invokes neither
+phase. Control callback errors propagate. A committed callback error
+can follow a successful publication.
 
-Both prefixes run synchronously in the invoking interpreter with the writer
+All prefixes run synchronously in the invoking interpreter with the writer
 lock held. Callbacks must complete normally without yielding and must leave
 the store's files alone. A callback can inspect a blob. Reentry into a
 writer for the same store, including recovery, fails with
@@ -522,9 +539,10 @@ Creation derives the blob path from the store and verifies the digest and
 the existing single-file GGUF structure under the writer lock. It reuses the
 same bytes and adds the named manifest and optional Modelfile configuration.
 Without `-blob`, a bare digest in `FROM` continues to select a **manifest**
-digest. A future server must authorize blob digests for the application and
-store before composing a model. A client-supplied file label can describe a
-role. It cannot serve as a filesystem path.
+digest. The HTTP adapter authorizes the source in its operator-selected
+writable store. A client-supplied filename is only a GGUF label. See
+[SERVER.md](SERVER.md#receive-blobs-and-create-local-models) for the
+transport, source and execution limits.
 
 ### Integration boundaries
 
@@ -639,6 +657,14 @@ set record [::tclllama::catalog::inspect $store $destination digest]
 puts [dict get $record configuration requested]
 ```
 
+A trusted `-control` prefix receives `verified` with an empty digest
+after verification and collision checks and before installing any new
+configuration blobs. On manifest publication it receives `prepare`,
+`rename` and `committed` with the manifest digest. Callbacks run under
+the writer lock and their errors propagate. A confirmed manifest rename
+can precede a failure. A completed content-addressed configuration blob
+can survive an aborted name publication.
+
 Derivation verifies every inherited descriptor and reads its existing
 configuration before publication. It keeps the config descriptor, when
 present, and the original layer order, digests and labels. New
@@ -658,6 +684,8 @@ are case-insensitive. Blank lines and lines beginning with `#` after
 indentation are ignored. An unquoted operand runs to end of line and keeps
 literal `#` characters. Double quotes delimit a single-line literal, and
 triple double quotes delimit a literal that can span lines. CRLF becomes LF.
+The first NUL or bare carriage return raises a syntax error with its one-based
+source line, including within multiline literals.
 Quoted content preserves spaces and line breaks. Backslashes, template
 expressions and Tcl syntax are literal. The parser performs no substitutions
 or execution and never reads a Modelfile or expands a filename on its own.
@@ -745,6 +773,10 @@ digest is insufficient to select the remote repository and tag.
 | `-retries` | `2` | Additional full attempts per resource, from 0 to 8. |
 | `-retryDelay` | `200` | Delay between attempts in milliseconds. |
 | `-timeout` | `300000` | Positive request timeout in milliseconds. Once streaming starts, the reader limits idle time to at most 30 seconds. |
+| `-maxBytes` | Empty | Optional nonnegative signed 64-bit cap on the sum of unique declared blob sizes. The plan is charged before fetching blobs. |
+| `-redirects` | `4` | Same-origin redirect limit from 0 through 4. Zero rejects all redirects. |
+| `-checkpoint` | Empty | Optional no-argument prefix. An error cancels at wire entry or a 25 ms wire poll. This profile admits one final CRLF-framed head up to 32 KiB. |
+| `-control` | Empty | Trusted publication phase prefix receiving `prepare`, `rename` or `committed` and the manifest digest while locked. |
 
 Save this example as `pull_store.tcl` and run it with the installed package on
 `TCLLIBPATH`. Pass the explicit store root and registry reference. The
@@ -879,7 +911,7 @@ contract, with HTTP encoding still owned by the server layer.
 | `importGGUF` | Copies an authorized file, compares the closed stage with the independently checked source and publishes the manifest after the complete blob is available. |
 | `receiveBlob` | `receivedBytes` counts binary input for this call, including input used to prove reuse. The receiver checks the stream, the closed stage and any existing destination before returning `published` or `reused`. The input channel remains caller-owned. |
 | `pullModel` | `attemptBytes` counts body bytes in the current blob attempt. `downloadedBytes` credits installed, verified blobs and `reusedBytes` credits verified cached blobs. The two add up to `declaredBytes` on success. |
-| `pushModel` | `transmittedBytes` counts blob bytes handed to HTTP, including repeats. `confirmedBytes` credits complete blobs identified by registry metadata and includes `reusedBytes`. Tag confirmation requires a separate GET of the manifest. |
+| `pushModel` | `transmittedBytes` counts blob bytes handed to HTTP, including repeats. `confirmedBytes` and `confirmedBlobs` credit complete blobs identified by registry metadata, including reused blobs. Tag confirmation requires a separate GET of the manifest. |
 
 Pull and push count distinct blob digests. Their totals exclude manifest
 bodies, HTTP overhead and token exchanges. The writer lock covers each
@@ -910,6 +942,11 @@ must protect the store from writers outside the cooperating lock.
 | `-retries` | `2` | Additional whole-blob attempts (0–8). HTTP 408, 429, 5xx and interrupted transport are eligible. |
 | `-retryDelay` | `200` | Delay between blob attempts in milliseconds. |
 | `-timeout` | `300000` | Timeout for each HTTP request in milliseconds. |
+| `-maxBytes` | Empty | Optional quota on declared bytes across distinct local blob digests. |
+| `-maxTransmitBytes` | Empty | Optional blob body quota including retries and auth replay. Before each body starts, its full length must fit the remaining budget. |
+| `-manifestBytes` | `4194304` | Maximum local publication and remote readback manifest bytes, in the range 1–4194304. |
+| `-checkpoint` | Empty | Trusted prefix checked before each descriptor and during the bounded wire request. A raised error requests cancellation. |
+| `-beginPublish` | Empty | Trusted, synchronous prefix invoked after the publish event and just before the manifest request. A raised error prevents the PUT. |
 
 The tested profile sends flat catalog manifests using the Docker schema 2
 media type. The loopback fixture accepts the flat, config-less envelopes

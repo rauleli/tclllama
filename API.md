@@ -930,6 +930,7 @@ values and structured errors.
 ::tclllama::catalog::copyModel store source destination
 ::tclllama::catalog::deleteModel store reference ?mode? ?protectedDigests?
 ::tclllama::catalog::recover store ?protectedDigests?
+::tclllama::catalog::collectDeferred store ?protectedDigests?
 ```
 
 The [catalog reference](MODEL_CATALOG.md) specifies selector and verification
@@ -949,7 +950,9 @@ needed. Both provide structured progress. Push distinguishes
 confirmed, rejected and uncertain publication and checks remote state
 before sending a manifest on a later call. See
 [MODEL_CATALOG.md](MODEL_CATALOG.md#push-a-verified-model) for the Tcl
-contracts and fixture profile. Local creation uses these Tcl commands:
+contracts, byte budgets and fixture profile. The operator can expose this
+command through POST `/api/push` as described in [SERVER.md](SERVER.md).
+Local creation uses these Tcl commands:
 
 ```tcl
 ::tclllama::catalog::importGGUF store source destination ?options?
@@ -979,7 +982,9 @@ publishes or reuses the blob. The return dictionary contains `status`,
 `path`, `digest` and `size`. Input channels remain caller-owned. Use
 `createModel` with `-blob` to authorize a verified local GGUF by digest.
 The [catalog reference](MODEL_CATALOG.md#inspect-and-receive-blobs-by-digest)
-defines the callback protocol, limits and recovery.
+defines the callback protocol, limits and recovery. The
+[HTTP service contract](SERVER.md#receive-blobs-and-create-local-models)
+covers blob HEAD and POST and fixed creation from local sources.
 
 The package registers these public commands:
 
@@ -1405,8 +1410,12 @@ llama::gguf_close $gguf
 
 `llama::gguf_open path` parses metadata with the public `gguf_init_from_file`
 API using no tensor context; it does not load model weights or initialize
-inference. The returned opaque command belongs to its creating Tcl interpreter
-and is also released automatically when that interpreter is destroyed.
+inference. `llama::gguf_open -prefix bytes` parses a caller-supplied byte array
+of 1 to 8,388,608 bytes using the equivalent bounded buffer reader. Supply
+the complete metadata and tensor descriptors, including padding up to the
+data offset. An incomplete or malformed prefix returns a Tcl error. The
+returned opaque command belongs to its creating Tcl interpreter and is also
+released automatically when that interpreter is destroyed.
 `llama::gguf $handle info` returns `version`, `alignment`, `key_count`,
 `tensor_count` and `data_offset`. `keys ?-offset n? ?-limit n?` returns a
 native-order slice of keys; `get $key` returns a dictionary `{type value}` for

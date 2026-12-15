@@ -94,8 +94,13 @@ proc ::tclllama::catalog::remote::settings {base repository operation options} {
             throw {TCLLLAMA REGISTRY AUTH POLICY} "authorization does not match the registry operation"
         }
     }
+    set checkpointCmd {}
+    if {[dict exists $options -checkpoint]} {
+        set checkpointCmd [dict get $options -checkpoint]
+    }
     return [dict merge $target [dict create repository $repository operation $operation \
-        auth $auth caFile $caFile timeout [dict get $options -timeout] token {} expiresAt 0 authRetries 0]]
+        auth $auth caFile $caFile timeout [dict get $options -timeout] token {} expiresAt 0 \
+        authRetries 0 checkpointCmd $checkpointCmd]]
 }
 
 ##########
@@ -177,14 +182,22 @@ proc ::tclllama::catalog::remote::header {response name} {
 # Description: Run a single request and contain exceptions that might carry credentials.
 # Syntax: ::tclllama::catalog::remote::wireRequest wire timeout method url request headers
 # Arguments: wire, timeout - Operation HTTP interpreter and deadline. method, url - Request target.
-#    request - Body, sink, progress and byte-limit settings. headers - Internal header pairs.
+#    request - Body, sink, progress, checkpoint and byte-limit settings.
+#    headers - Internal header pairs.
 # Returns: Pair of a fixed status symbol and optional response.
 # Errors: Internal exceptions are converted to TRANSPORT.
-# Side effects: Shares the upload channel and sets temporary callback aliases.
+# Side effects: Shares the upload channel when supplied and sets temporary callback aliases.
 proc ::tclllama::catalog::remote::wireRequest {wire timeout method url request headers} {
     set channel [dict get $request channel]
     set sinkCmd [dict get $request sink]
     set progressCmd [dict get $request progress]
+    set checkpointCmd {}
+    if {[dict exists $request checkpointCmd]} {
+        set checkpointCmd [dict get $request checkpointCmd]
+    }
+    if {$checkpointCmd ne {} && [catch {{*}$checkpointCmd}]} {
+        return {{PULL CANCELLED}}
+    }
     if {[catch {
         if {$channel ne {}} {
             interp share {} $channel $wire
@@ -193,10 +206,16 @@ proc ::tclllama::catalog::remote::wireRequest {wire timeout method url request h
         if {$sinkCmd ne {}} {
             interp alias $wire ::registrySink {} {*}$sinkCmd
         }
+        if {$checkpointCmd ne {}} {
+            interp alias $wire ::registryCheckpoint {} {*}$checkpointCmd
+        }
         try {
             interp eval $wire [list ::registryWire::request $method $url $headers $channel \
                 [dict get $request payload] $timeout [dict get $request limit] [expr {$sinkCmd ne {}}]]
         } finally {
+            if {$checkpointCmd ne {}} {
+                interp alias $wire ::registryCheckpoint {}
+            }
             if {$channel ne {}} {
                 catch {interp eval $wire [list close $channel]}
                 interp alias $wire ::registryProgress {}
@@ -280,7 +299,8 @@ proc ::tclllama::catalog::remote::exchange {client context credentials started} 
             service [dict get $context service] scope [dict get $context scope]]]
         set url "[dict get $context realm]?$query"
         lassign [wireRequest $wire [dict get $client timeout] GET $url \
-            [dict create channel {} payload {} progress {} sink {} limit 65536] \
+            [dict create channel {} payload {} progress {} sink {} limit 65536 \
+                checkpointCmd [dict get $client checkpointCmd]] \
             [list Authorization "Basic $encoded" Accept application/json]] status response
         if {$status ne {OK} || [dict get $response status] ne {200}} {
             error issuer
@@ -375,6 +395,7 @@ proc ::tclllama::catalog::remote::renew {clientName context} {
 proc ::tclllama::catalog::remote::request {clientName method suffix {settings {}}} {
     upvar 1 $clientName client
     set request [dict merge {channel {} payload {} progress {} sink {} limit 65536 headers {}} $settings]
+    dict set request checkpointCmd [dict get $client checkpointCmd]
     if {[dict get $client auth] ne {} &&
         ![string match "/v2/[dict get $client repository]/*" $suffix]} {
         throw {TCLLLAMA REGISTRY LOCATION} "request is outside the authorized repository"

@@ -162,11 +162,12 @@ proc ::tclllama::application::create {{options {}}} {
 ##########
 # ::tclllama::application::route
 #
-# Description: Register one method and exact target with a body policy and callback.
+# Description: Register an exact target or the canonical blob template with a body policy.
 # Syntax: ::tclllama::application::route app method target handlerCmd ?options?
 # Arguments: app - Configuring instance; method and target - Route key;
 #    handlerCmd - Trusted request callback; options - Body, schema, validator,
-#        limits and an optional requestValues cap no greater than limits values.
+#        limits, an optional requestValues cap no greater than limits values, and
+#        responseMs for a route-specific precommit deadline in milliseconds.
 # Returns: Empty string.
 # Errors: Invalid options, repeated route, unsupported key or frozen configuration.
 # Side effects: Retains the route in the instance only after validation.
@@ -177,17 +178,23 @@ proc ::tclllama::application::route {app method target handlerCmd {options {}}} 
     # --- P1. Check route ownership and exact key
     if {[dict get $apps($app) state] ne "configured"
         || $method ni [dict get $apps($app) methods]
-        || ![regexp {^/(?:[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*)?$} $target]
+        || ($target ne {/api/blobs/{digest}}
+            && ![regexp {^/(?:[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*)?$} $target])
         || ![llength $handlerCmd] || [dict exists $apps($app) routes $target $method]} {
         error "invalid, duplicate or frozen route"
     }
 
     # --- P2. Compile the body policy and tighten instance limits
     set route [schema::options \
-        {body none schema {} validateCmd {} limits {} requestValues {}} $options]
+        {body none schema {} validateCmd {} limits {} requestValues {} responseMs {}} $options]
+    set deadline [dict get $route responseMs]
+    if {$deadline ne {} && (![regexp {^[1-9][0-9]{0,5}$} $deadline] || $deadline > 121000)} {
+        error "invalid route response deadline"
+    }
     set body [dict get $route body]
     set declaration [dict get $route schema]
-    if {$body ni {none json binary} || ($body ne "json" && $declaration ne {})} {
+    if {$body ni {none json binary blob} || ($body ne "json" && $declaration ne {})
+        || ($body eq "blob" && $target ne {/api/blobs/{digest}})} {
         error "invalid route body policy"
     }
     llength [dict get $route validateCmd]
@@ -381,7 +388,7 @@ proc ::tclllama::application::timed {app phase callbackCmd} {
 #
 # Description: Require one media type matching the selected body policy.
 # Syntax: ::tclllama::application::contentType headers mode
-# Arguments: headers - Ordered HTTP field pairs; mode - json or binary.
+# Arguments: headers - Ordered HTTP field pairs; mode - json, binary or blob.
 # Returns: Empty string.
 # Errors: Invalid request for repeated fields, unsupported media for a missing or unmatched type.
 # Side effects: None.
@@ -397,8 +404,8 @@ proc ::tclllama::application::contentType {headers mode} {
         reject invalidRequest
     }
     set type [lindex $types 0]
-    if {$mode eq "binary"} {
-        if {$type ne "application/octet-stream"} {
+    if {$mode in {binary blob}} {
+        if {$type ne "application/octet-stream" && !($mode eq "blob" && $type eq "application/json")} {
             reject unsupportedMedia
         }
     } elseif {![regexp {^application/json(?:[ \t]*;[ \t]*charset[ \t]*=[ \t]*(?:utf-8|"utf-8"))?$} $type]} {
@@ -525,18 +532,21 @@ proc ::tclllama::application::respondError {listener id code {headers {}}} {
 # Returns: Empty string.
 # Errors: Converts request and unexpected callback failures to controlled responses.
 # Side effects: Calls trusted code and may install a producer.
-# Processing flow: P1. Select method and exact target. P2. Prepare and invoke. P3. Deliver.
+# Processing flow: P1. Select method and route key. P2. Prepare and invoke. P3. Deliver.
 # Execution cycle: Called synchronously once per request generation in the owning event loop.
 proc ::tclllama::application::dispatch {app request} {
     variable apps
 
-    # --- P1. Decide method, resource and allowed methods independently
+    # --- P1. Select the method, route key and allowed methods
     set listener [dict get $request listener]
     set id [dict get $request id]
     set target [dict get $request target]
     set method [dict get $request method]
     if {$method ni [dict get $apps($app) methods]} {
         return [respondError $listener $id notImplemented]
+    }
+    if {[regexp {^/api/blobs/sha256:[0-9a-f]{64}$} $target]} {
+        set target {/api/blobs/{digest}}
     }
     if {![dict exists $apps($app) routes $target]} {
         return [respondError $listener $id notFound]
@@ -565,6 +575,9 @@ proc ::tclllama::application::dispatch {app request} {
     }
 
     # --- P3. Consume the response descriptor before returning to the event loop
+    if {[dict get $route responseMs] ne {}} {
+        ::tclllama::http::responseDeadline $listener $id [dict get $route responseMs]
+    }
     if {[catch {
         deliver $app $listener $id [dict get $request connection] [dict get $route limits] $response
     }]} {
@@ -801,8 +814,9 @@ proc ::tclllama::application::step {app listener id} {
                 dict set apps($app) streams $id deferred 1
                 return [schedule $app $listener $id 10]
             }
+            empty -
             json {
-                if {[llength $item] != 3 || [dict get $stream committed]} {
+                if {[dict get $stream committed]} {
                     error "invalid fixed response after preparation"
                 }
                 return [deliver $app $listener $id {} [dict get $stream limits] $item]
@@ -947,7 +961,7 @@ proc ::tclllama::application::retire {app id reason} {
 ##########
 # ::tclllama::application::transportEvent
 #
-# Description: Retire the producer on request end or an uncommitted deferred timeout.
+# Description: Retire the producer on request end, rejected ingress or a deferred timeout.
 # Syntax: ::tclllama::application::transportEvent app listener event id detail
 # Arguments: app - Listener owner; listener, event, id and detail - HTTP observation.
 # Returns: Empty string.
@@ -962,10 +976,9 @@ proc ::tclllama::application::transportEvent {app listener event id detail} {
     }
     if {$event eq "ended"} {
         retire $app $id [lindex $detail 0]
-    } elseif {$event eq "rejected" && $detail eq "503"
-        && ([dict exists $apps($app) executions $id] ||
-            [dict exists $apps($app) streams $id deferred])} {
-        retire $app $id responseTimeout
+    } elseif {$event eq "rejected" && ([dict exists $apps($app) executions $id] ||
+        ($detail eq "503" && [dict exists $apps($app) streams $id deferred]))} {
+        retire $app $id [expr {$detail eq "503" ? "responseTimeout" : "ingressRejected"}]
     }
     return {}
 }
@@ -996,7 +1009,7 @@ proc ::tclllama::application::transportEvent {app listener event id detail} {
 #    Exhausted bridge slots and X1 admission rejections produce a fixed 503.
 #
 # Side effects:
-#    Stages the HTTP head, submits at most once and retains one correlated receipt.
+#    Stages the head for stream mode, submits once and retains a correlated receipt.
 #
 # Preconditions:
 #    The executor belongs to this interpreter and obeys the common X1 contract.
@@ -1046,9 +1059,10 @@ proc ::tclllama::application::beginExecution {
         error "route quotas cannot accommodate execution records"
     }
 
-    # --- P2. Validate response staging before submitting
-    if {[::tclllama::http::beginStream $listener $id $status \
-        {Content-Type application/x-ndjson}] eq "closed"} {
+    # --- P2. Stage only streaming responses before submitting
+    if {$mode eq "stream" &&
+            [::tclllama::http::beginStream $listener $id $status \
+                {Content-Type application/x-ndjson}] eq "closed"} {
         return {}
     }
     dict set request initialBytes $window
@@ -1180,6 +1194,9 @@ proc ::tclllama::application::projectExecution {app id event} {
     lassign [timed $app project \
         [list {*}$projectCmd $event [dict get $stream result]]] status node
     dict set apps($app) streams $id result {}
+    if {[dict get $stream mode] eq "fixed" && $node eq {}} {
+        return [list empty $status]
+    }
     if {[dict get $stream mode] eq "fixed" || ($status != 200 && ![dict get $stream committed])} {
         return [list json $status $node]
     }

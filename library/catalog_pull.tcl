@@ -40,8 +40,18 @@ namespace eval ::tclllama::catalog {
 # Side effects: None.
 proc ::tclllama::catalog::pullOptions {options} {
     set defaults [dict create -destination {} -replace 0 -scheme https -progress {} \
-        -retries 2 -retryDelay 200 -timeout 300000 -auth {} -cafile {}]
-    return [remote::transferOptions $options $defaults PULL]
+        -retries 2 -retryDelay 200 -timeout 300000 -auth {} -cafile {} \
+        -maxBytes {} -redirects 4 -checkpoint {} -control {}]
+    set settings [remote::transferOptions $options $defaults PULL]
+    set maximum [dict get $settings -maxBytes]
+    if {($maximum ne {} && (![regexp {^(0|[1-9][0-9]{0,18})$} $maximum] ||
+            $maximum > 9223372036854775807)) ||
+        [dict get $settings -redirects] ni {0 1 2 3 4} ||
+        [catch {llength [dict get $settings -checkpoint]}] ||
+        [catch {llength [dict get $settings -control]}]} {
+        throw {TCLLLAMA PULL OPTIONS} "invalid budget, redirect limit or control prefix"
+    }
+    return $settings
 }
 
 ##########
@@ -154,17 +164,17 @@ proc ::tclllama::catalog::pullWireChunk {channel provider context callbackCmd li
 # Description: Stream a bounded response and accept only same-origin redirects.
 # Syntax: ::tclllama::catalog::pullWireAttempt clientName url path policy provider callbackCmd
 # Arguments: clientName - Client variable. url - Scoped URL. path - Owned stage.
-#    policy - Framing limits. provider - SHA selector. callbackCmd - Optional progress prefix.
+#    policy - Framing and redirect limits. provider - SHA selector; callbackCmd - Progress prefix.
 # Returns: Byte count and hexadecimal digest.
 # Errors: Pull or shared registry errors.
-# Side effects: Owns a stage channel and may follow up to four redirects.
+# Side effects: Owns a stage channel and follows redirects within the selected limit.
 proc ::tclllama::catalog::pullWireAttempt {clientName url path policy provider callbackCmd} {
     upvar 1 $clientName client
     set origin [dict get $client origin]
     set authenticated [expr {[dict get $client auth] ne {}}]
     set suffix [dict get [remote::splitUrl $url] path]
     set limit [dict get $policy limit]
-    for {set redirect 0} {$redirect < 5} {incr redirect} {
+    for {set redirect 0} {$redirect <= [dict get $policy redirects]} {incr redirect} {
         set channel [open $path {WRONLY CREAT TRUNC} 0600]
         set context {}
         try {
@@ -202,7 +212,8 @@ proc ::tclllama::catalog::pullWireAttempt {clientName url path policy provider c
         if {$status ni {301 302 303 307 308}} {
             throw [list TCLLLAMA PULL HTTP $status] "unexpected registry HTTP response"
         }
-        if {[catch {remote::sameOriginPath $origin [remote::header $response Location]} suffix] ||
+        if {$redirect == [dict get $policy redirects] ||
+            [catch {remote::sameOriginPath $origin [remote::header $response Location]} suffix] ||
             ($authenticated && ![string match "/v2/[dict get $client repository]/*" $suffix])} {
             throw {TCLLLAMA PULL REDIRECT} "registry redirect is outside the supported origin or path"
         }
@@ -233,7 +244,7 @@ proc ::tclllama::catalog::pullRequest {clientName id url stage provider options 
     if {!$exact} {
         lappend headers Accept application/vnd.docker.distribution.manifest.v2+json
     }
-    set policy [dict create limit $limit exact $exact headers $headers]
+    set policy [dict create limit $limit exact $exact headers $headers redirects [dict get $options -redirects]]
     set attempts [expr {1 + [dict get $options -retries]}]
 
     # --- P2. Retry transient failures with fresh byte counts and a clean stage
@@ -397,6 +408,10 @@ proc ::tclllama::catalog::pullLocked {clientName id store location options} {
     if {!$weights} {
         throw {TCLLLAMA PULL INTEGRITY} "pull requires a manifest with weights"
     }
+    set maximum [dict get $options -maxBytes]
+    if {$maximum ne {} && $total > $maximum} {
+        throw {TCLLLAMA PULL LIMIT} "pull descriptor bytes exceed the transfer budget"
+    }
     dict set PULLS $id manifestDigest $digest
     dict set PULLS $id declaredBytes $total
     pullEvent $id manifest_resolved [dict create components [dict get $manifest descriptors]]
@@ -410,7 +425,7 @@ proc ::tclllama::catalog::pullLocked {clientName id store location options} {
     pullEvent $id publish [dict create path $target]
     dict set PULLS $id publication pending
     ::tclllamaStoreTxn::publish $root $target $bytes $provider [dict get $options -replace] \
-        [dict get $manifest descriptors]
+        [dict get $manifest descriptors] [dict get $options -control]
     dict set PULLS $id publication published
     return published
 }
@@ -421,7 +436,8 @@ proc ::tclllama::catalog::pullLocked {clientName id store location options} {
 # Description: Pull and verify a remote flat manifest and its content-addressed blobs.
 # Syntax: ::tclllama::catalog::pullModel store reference ?options?
 # Arguments: store - Store returned by openStore. reference - Named remote reference, optionally pinned.
-#    options - Dictionary of settings described in MODEL_CATALOG.md.
+#    options - Dictionary described in MODEL_CATALOG.md, including optional byte budget,
+#        redirect ceiling, wire cancellation and manifest transaction control.
 # Returns: Terminal event dictionary with status published or unchanged, identity and byte counts.
 # Errors: TCLLLAMA PULL, catalog or filesystem errors propagate, followed by a terminal callback.
 # Side effects: Holds the cooperating writer lock through transfers. Closes state and cleans the pull stage.

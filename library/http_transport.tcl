@@ -61,7 +61,7 @@ namespace eval ::tclllama::http {
     variable timerSerial 0
     variable CREDIT_PREFIX_BYTES 4096
     variable DEFAULTS {
-        port 0 eventCmd {} peers 16 read 2048 header 4096 fields 24 line 1024 body 8192
+        port 0 eventCmd {} blobIngress {} peers 16 read 2048 header 4096 fields 24 line 1024 body 8192
         requestChunk 8192 chunkLine 1024 chunkCount 1024 chunkFraming 32768
         trailerLine 1024 trailerFields 16 trailerBytes 4096
         responseHeader 2048 responseFields 16 responseBody 8192 chunk 4096 output 12288
@@ -101,7 +101,21 @@ proc ::tclllama::http::listen {handlerCmd {options {}}} {
         if {![dict exists $DEFAULTS $key]} {
             error "unknown listener option $key"
         }
-        if {$key eq "eventCmd"} {
+        if {$key eq "blobIngress"} {
+            if {$value eq {}} {
+                continue
+            }
+            if {[lsort [dict keys $value]] ne {bodyMs bytes idleMs openCmd responseMs}
+                || ![llength [dict get $value openCmd]]} {
+                error "invalid binary ingress profile"
+            }
+            foreach {field maximum} {bytes 67108864 bodyMs 600000 idleMs 60000 responseMs 121000} {
+                set number [dict get $value $field]
+                if {![regexp {^[1-9][0-9]{0,8}$} $number] || $number > $maximum} {
+                    error "invalid binary ingress limit $field"
+                }
+            }
+        } elseif {$key eq "eventCmd"} {
             llength $value
         } elseif {![regexp {^(0|[1-9][0-9]{0,9})$} $value]
             || $value > 1073741824
@@ -189,7 +203,7 @@ proc ::tclllama::http::info {listener} {
         set phase [expr {$occupied ? "stopping" : "stopped"}]
     }
     return [dict create state $phase address 127.0.0.1 port [dict get $state port] \
-        limits [dict remove [dict get $state limits] eventCmd] \
+        limits [dict remove [dict get $state limits] eventCmd blobIngress] \
         occupied $occupied connections $connections accepted [dict get $state accepted] \
         requests [dict get $state requests] completed [dict get $state completed]]
 }
@@ -300,7 +314,7 @@ proc ::tclllama::http::accept {listener channel address remotePort} {
     dict set listeners($listener) peers $id [dict create channel $channel connection $connection \
         phase head buffer {} request {} decoder {} headSize 0 method {} staged {} timers {} \
         pending 0 peak 0 blocked 0 creditCmd {} drainExpired 0 requests 0 ahead {} \
-        readEof 0 readPaused 0 closeReason {}]
+        readEof 0 readPaused 0 closeReason {} streamOverride {}]
     dict incr listeners($listener) accepted
     chan event $channel readable [list ::tclllama::http::readable $listener $id]
     arm $listener $id phase headMs
@@ -350,19 +364,21 @@ proc ::tclllama::http::cancelTimer {listener id key} {
 # ::tclllama::http::arm
 #
 # Description: Replace a named deadline using the configured interval.
-# Syntax: ::tclllama::http::arm listener id key limit
+# Syntax: ::tclllama::http::arm listener id key limit ?milliseconds?
 # Arguments: listener and id - Live generation; key - Timer kind; limit - Interval key
-#    or an empty string for the next notifier turn.
+#    or empty for the next notifier turn; milliseconds - Optional explicit delay override.
 # Returns: Empty string.
 # Errors: Internal keys must exist.
 # Side effects: Schedules a one-shot Tcl timer.
-proc ::tclllama::http::arm {listener id key limit} {
+proc ::tclllama::http::arm {listener id key limit {milliseconds {}}} {
     variable listeners
     variable timerSerial
     cancelTimer $listener $id $key
-    set ms [expr {$limit eq {} ? 0 : [dict get $listeners($listener) limits $limit]}]
+    if {$milliseconds eq {}} {
+        set milliseconds [expr {$limit eq {} ? 0 : [dict get $listeners($listener) limits $limit]}]
+    }
     set receipt [incr timerSerial]
-    set token [after $ms [list ::tclllama::http::expire $listener $id $key $receipt]]
+    set token [after $milliseconds [list ::tclllama::http::expire $listener $id $key $receipt]]
     dict set listeners($listener) peers $id timers $key [list $receipt $token]
     return {}
 }
@@ -389,6 +405,8 @@ proc ::tclllama::http::expire {listener id key receipt} {
     switch -- $key {
         next {nextRequest $listener $id}
         credit {notifyCredit $listener $id}
+        ingressCredit {resumeIngress $listener $id}
+        ingressIdle {failRequest $listener $id 408}
         linger {
             release $listener $id
         }
@@ -491,13 +509,14 @@ proc ::tclllama::http::cancelTimers {listener id} {
 # Side effects: Cancels events, drops request and credit state, and may invoke the observer.
 proc ::tclllama::http::endRequest {listener id phase reason pending} {
     variable listeners
+    closeIngress $listener $id
     set peer [dict get $listeners($listener) peers $id]
     set channel [dict get $peer channel]
     chan event $channel readable {}
     chan event $channel writable {}
     cancelTimers $listener $id
     dict set listeners($listener) peers $id [dict replace $peer phase $phase pending $pending \
-        timers {} request {} decoder {} buffer {} staged {} headSize 0 creditCmd {} readPaused 0]
+        timers {} request {} decoder {} buffer {} staged {} headSize 0 creditCmd {} readPaused 0 streamOverride {}]
     if {[dict get $peer phase] ni {idle between}} {
         emit $listener ended $id [list $reason [dict get $peer peak] [dict get $peer blocked] \
             $pending [dict get $peer connection]]
@@ -660,6 +679,11 @@ proc ::tclllama::http::readable {listener id} {
     set channel [dict get $peer channel]
     set limits [dict get $listeners($listener) limits]
     set limit [dict get $limits read]
+    if {$phase eq "body" && [dict exists $peer sink]} {
+        set limit [expr {min(8192, [dict get $limits readAhead])}]
+    } elseif {$phase in {head idle} && [dict get $limits blobIngress] ne {}} {
+        set limit [expr {min(8192, $limit)}]
+    }
     set legacy [expr {[dict get $limits maxRequests] == 1}]
     set producing [expr {$phase in {response prepared stream drain}}]
     set retain [expr {$producing && [dict get $peer closeReason] eq {}}]
@@ -773,16 +797,139 @@ proc ::tclllama::http::saveAhead {listener id bytes} {
 }
 
 ##########
+# ::tclllama::http::openIngress
+#
+# Description: Admit a trusted binary sink after validating the HTTP head.
+# Syntax: openIngress listener id request profile
+# Arguments: listener and id - Active peer. request - Framing metadata.
+#    profile - Validated binary ingress limits and admission prefix.
+# Returns: 1 for admission, 0 if the callback responded or failed.
+# Errors: Admission exceptions are mapped to HTTP 500.
+# Side effects: Arms independent absolute and inactivity deadlines.
+# Execution cycle: Invoked once per eligible head. The admission prefix may send
+#    a fixed error synchronously, or return one sink prefix without reentering Tcl.
+proc ::tclllama::http::openIngress {listener id request profile} {
+    variable listeners
+    dict set listeners($listener) peers $id sink {}
+    dict set listeners($listener) peers $id received 0
+    set request [dict merge $request [dict create listener $listener id $id         connection [dict get $listeners($listener) peers $id connection]]]
+    if {[catch {
+        set sink [{*}[dict get $profile openCmd] $request $profile]
+        set hasSink [llength $sink]
+    }]} {
+        failRequest $listener $id 500
+        return 0
+    }
+    if {[phaseOf $listener $id] ne "body"} {
+        return 0
+    }
+    if {!$hasSink} {
+        failRequest $listener $id 500
+        return 0
+    }
+    dict set listeners($listener) peers $id sink $sink
+    arm $listener $id phase {} [dict get $profile bodyMs]
+    arm $listener $id ingressIdle {} [dict get $profile idleMs]
+    return 1
+}
+
+##########
+# ::tclllama::http::offerIngress
+#
+# Description: Offer up to one decoded read and suspend socket reads until acknowledgment.
+# Syntax: offerIngress listener id bytes complete delta
+# Arguments: listener and id - Request generation; bytes - Bounded fragment;
+#    complete - H2 accepted the exact final delimiter; delta - Raw read for idle accounting.
+# Returns: 1 if accepted, 0 after failure.
+# Errors: Sink failures reject with HTTP 500.
+# Side effects: Resets inactivity on input, publishes data or EOF, and removes read interest.
+# Execution cycle: Runs at most once per H2 parser turn. Framing-only reads require no credit.
+proc ::tclllama::http::offerIngress {listener id bytes complete delta} {
+    variable listeners
+    if {$delta ne {}} {
+        arm $listener $id ingressIdle {} [dict get $listeners($listener) limits blobIngress idleMs]
+    }
+    if {$bytes eq {} && !$complete} {
+        return 1
+    }
+    set sink [dict get $listeners($listener) peers $id sink]
+    if {[catch {{*}$sink offer [binary format a* $bytes] $complete}]} {
+        failRequest $listener $id 500
+        return 0
+    }
+    if {!$complete} {
+        chan event [dict get $listeners($listener) peers $id channel] readable {}
+        dict set listeners($listener) peers $id readPaused 1
+        arm $listener $id ingressCredit {} 2
+    }
+    return 1
+}
+
+##########
+# ::tclllama::http::resumeIngress
+#
+# Description: Restore read interest only after the sink releases the previous credit.
+# Syntax: resumeIngress listener id
+# Arguments: listener and id - Original request generation.
+# Returns: Empty string.
+# Errors: Sink failures reject with HTTP 500. Stale callbacks are ignored.
+# Side effects: Restores readability or schedules another credit check.
+# Execution cycle: One 2 ms timer at a time while backpressured. Closing the
+#    ingress cancels the timer and invalidates its generation.
+proc ::tclllama::http::resumeIngress {listener id} {
+    variable listeners
+    if {[phaseOf $listener $id] ne "body" || ![dict exists $listeners($listener) peers $id sink]} {
+        return {}
+    }
+    set sink [dict get $listeners($listener) peers $id sink]
+    if {[catch {{*}$sink credit} ready]} {
+        failRequest $listener $id 500
+    } elseif {$ready} {
+        set channel [dict get $listeners($listener) peers $id channel]
+        dict set listeners($listener) peers $id readPaused 0
+        chan event $channel readable [list ::tclllama::http::readable $listener $id]
+    } else {
+        arm $listener $id ingressCredit {} 2
+    }
+    return {}
+}
+
+##########
+# ::tclllama::http::closeIngress
+#
+# Description: Revoke a request's binary handoff and discard any unconsumed offer.
+# Syntax: closeIngress listener id
+# Arguments: listener and id - Active request generation.
+# Returns: Empty string.
+# Errors: Sink cleanup errors are contained.
+# Side effects: Removes the sink and cancels its timers before invoking its cleanup.
+# Execution cycle: Called by rejection, early response or retirement. Idempotent.
+proc ::tclllama::http::closeIngress {listener id} {
+    variable listeners
+    if {[dict exists $listeners($listener) peers $id sink]} {
+        set sink [dict get $listeners($listener) peers $id sink]
+        dict unset listeners($listener) peers $id sink
+        dict unset listeners($listener) peers $id received
+        cancelTimer $listener $id ingressCredit
+        cancelTimer $listener $id ingressIdle
+        if {$sink ne {}} {
+            catch {{*}$sink close}
+        }
+    }
+    return {}
+}
+
+##########
 # ::tclllama::http::appendInput
 #
-# Description: Assemble the head and dispatch only after validating the exact body boundary.
+# Description: Parse one ingress fragment and confirm only a validated body boundary.
 # Syntax: ::tclllama::http::appendInput listener id delta atEof
 # Arguments: listener and id - Ingress identity; delta - Binary read; atEof - End-of-input flag.
 # Returns: Empty string.
 # Errors: Parser errors become HTTP responses.
-# Side effects: Bounds retained input and invokes dispatch once on completion.
-# Processing flow: P1. Delimit and validate the head. P2. Complete the selected body
-#    framing or return for more input. P3. Dispatch the completed request.
+# Side effects: Bounds retained input, optionally opens a sink, and completes ingress once.
+# Processing flow: P1. Validate the head and select the ingress policy.
+#    P2. Advance the selected framing. P3. Save surplus and deliver data or completion.
 proc ::tclllama::http::appendInput {listener id delta atEof} {
     variable listeners
     set limits [dict get $listeners($listener) limits]
@@ -830,58 +977,89 @@ proc ::tclllama::http::appendInput {listener id delta atEof} {
             dict set listeners($listener) peers $id closeReason $reason
         }
         dict unset request closeAfter
+        dict set listeners($listener) peers $id headSize [expr {$boundary + 4}]
+        dict set listeners($listener) peers $id phase body
+        arm $listener $id phase bodyMs
+        set profile [dict get $limits blobIngress]
+        if {$profile ne {} && [wire::blobPost [dict get $request method] [dict get $request target]]} {
+            if {![openIngress $listener $id $request $profile]} {
+                return {}
+            }
+            dict set limits body [dict get $profile bytes]
+            if {[dict get $limits body] > 8192} {
+                dict set limits requestChunk 1048576
+                dict set limits chunkCount 4096
+            }
+        }
         if {[dict get $request framing] eq "chunked"} {
             set decoder [chunked::initialize $limits [dict get $request connectionFields]]
             dict set listeners($listener) peers $id decoder $decoder
         }
         dict unset request connectionFields
         dict set listeners($listener) peers $id request $request
-        dict set listeners($listener) peers $id headSize [expr {$boundary + 4}]
-        dict set listeners($listener) peers $id phase body
-        arm $listener $id phase bodyMs
     }
 
     # --- P2. Advance the selected framing
     set request [dict get $listeners($listener) peers $id request]
     set bytes [dict get $listeners($listener) peers $id buffer]
     dict set listeners($listener) peers $id buffer {}
+    set streaming [dict exists $listeners($listener) peers $id sink]
     if {[dict get $request framing] eq "chunked"} {
         set consumed [receiveChunked $listener $id $delta $atEof bytes]
-        if {$consumed < 0} {
+        if {$consumed == -2} {
             return {}
         }
-        dict set request length [string length $bytes]
+        set complete [expr {$consumed >= 0}]
+        if {$complete && !$streaming} {
+            dict set request length [string length $bytes]
+        }
     } else {
-        set expected [dict get $request length]
-        set remaining [expr {$expected - [string length $bytes]}]
+        set received [string length $bytes]
+        if {$streaming} {
+            set received [dict get $listeners($listener) peers $id received]
+        }
+        set remaining [expr {[dict get $request length] - $received}]
         set consumed [expr {min($remaining, [string length $delta])}]
-        if {$atEof && $consumed < $remaining} {
+        set complete [expr {$consumed == $remaining}]
+        if {$atEof && !$complete} {
             failRequest $listener $id 400
             return {}
         }
         append bytes [string range $delta 0 [expr {$consumed - 1}]]
-        if {$consumed < $remaining} {
-            dict set listeners($listener) peers $id buffer $bytes
-            return {}
+        if {$streaming} {
+            dict set listeners($listener) peers $id received [expr {$received + $consumed}]
         }
     }
 
-    # --- P3. Save surplus before dispatch, since the handler may finish synchronously
+    # --- P3. Validate the boundary before signaling completion to a handler or sink
     set legacy [expr {[dict get $limits maxRequests] == 1}]
-    set surplus [string range $delta $consumed end]
-    if {$legacy && $surplus ne {}} {
-        failRequest $listener $id 400
-        return {}
+    if {$complete} {
+        set surplus [string range $delta $consumed end]
+        if {$legacy && $surplus ne {}} {
+            failRequest $listener $id 400
+            return {}
+        }
+        if {[dict get $listeners($listener) peers $id closeReason] eq {}} {
+            saveAhead $listener $id $surplus
+        }
     }
-    if {[dict get $listeners($listener) peers $id closeReason] eq {}} {
-        saveAhead $listener $id $surplus
+    if {$streaming} {
+        if {![offerIngress $listener $id $bytes $complete $delta]} {
+            return {}
+        }
+        if {$complete} {
+            dispatch $listener $id $request 0
+        }
+    } elseif {$complete} {
+        dict unset request framing
+        dict set request body [binary format a* $bytes]
+        dict set request listener $listener
+        dict set request id $id
+        dict set request connection [dict get $listeners($listener) peers $id connection]
+        dispatch $listener $id $request
+    } else {
+        dict set listeners($listener) peers $id buffer $bytes
     }
-    dict unset request framing
-    dict set request body [binary format a* $bytes]
-    dict set request listener $listener
-    dict set request id $id
-    dict set request connection [dict get $listeners($listener) peers $id connection]
-    dispatch $listener $id $request
     if {$legacy && $atEof && [phaseOf $listener $id] in {response prepared stream}} {
         endPeer $listener $id peerEof
     }
@@ -895,9 +1073,9 @@ proc ::tclllama::http::appendInput {listener id delta atEof} {
 # Syntax: ::tclllama::http::receiveChunked listener id delta atEof bytesName
 # Arguments: listener and id - Active peer; delta - Binary read; atEof - Input closure;
 #    bytesName - Caller-owned body accumulator detached from the peer buffer.
-# Returns: Count consumed from delta on completion; -1 if incomplete or rejected.
+# Returns: Count consumed on completion, -1 for incomplete, or -2 after rejection.
 # Errors: Protocol failures are sent as HTTP errors; unexpected parser errors yield 500.
-# Side effects: Updates the accumulator; retains state on incomplete input or sends rejection.
+# Side effects: Updates the caller's accumulator and retains decoder state while incomplete.
 proc ::tclllama::http::receiveChunked {listener id delta atEof bytesName} {
     variable listeners
     upvar 1 $bytesName decodedBody
@@ -907,16 +1085,15 @@ proc ::tclllama::http::receiveChunked {listener id delta atEof bytesName} {
         set consumed [chunked::feed decoder decodedBody $delta $atEof]
     } trap {TCLLLAMA_HTTP REQUEST} {message opts} {
         failRequest $listener $id [lindex [dict get $opts -errorcode] 2]
-        return -1
+        return -2
     } on error {message opts} {
         failRequest $listener $id 500
-        return -1
+        return -2
     }
     if {[dict get $decoder stage] eq "complete"} {
         return $consumed
     }
     dict set listeners($listener) peers $id decoder $decoder
-    dict set listeners($listener) peers $id buffer $decodedBody
     return -1
 }
 
@@ -934,6 +1111,7 @@ proc ::tclllama::http::failRequest {listener id status} {
     if {[phaseOf $listener $id] ni {head body response prepared}} {
         return {}
     }
+    closeIngress $listener $id
     dict set listeners($listener) peers $id phase response
     dict set listeners($listener) peers $id closeReason rejected
     dict set listeners($listener) peers $id ahead {}
@@ -951,17 +1129,36 @@ proc ::tclllama::http::failRequest {listener id status} {
 }
 
 ##########
+# ::tclllama::http::responseDeadline
+#
+# Description: Set the route-specific precommit and subsequent stream deadline.
+# Syntax: responseDeadline listener id milliseconds
+# Arguments: listener and id - Request generation; milliseconds - Positive trusted delay.
+# Returns: Empty string.
+# Errors: Stale or already committed generations are ignored.
+# Side effects: Replaces the precommit timer and records the stream interval for this request.
+proc ::tclllama::http::responseDeadline {listener id milliseconds} {
+    variable listeners
+    if {[phaseOf $listener $id] eq "response"} {
+        dict set listeners($listener) peers $id streamOverride $milliseconds
+        arm $listener $id phase {} $milliseconds
+    }
+    return {}
+}
+
+##########
 # ::tclllama::http::dispatch
 #
 # Description: Hand a copied request dictionary to the configured prefix.
-# Syntax: ::tclllama::http::dispatch listener id request
-# Arguments: listener and id - Request generation; request - Validated values and ByteArray.
+# Syntax: ::tclllama::http::dispatch listener id request ?invoke?
+# Arguments: listener and id - Request generation; request - Validated values.
+#    invoke - Boolean, default 1, to call the buffered handler. For a sink, enter response only.
 # Returns: Empty string.
 # Errors: Handler failure yields 500 before commit or retirement after commit.
-# Side effects: Arms the response deadline and relinquishes buffered request state.
-# Execution cycle: Invoked synchronously on completion; the handler may use public calls or return
-#    before responding.
-proc ::tclllama::http::dispatch {listener id request} {
+# Side effects: Arms the response deadline and relinquishes framing state.
+# Execution cycle: Invoked synchronously on completion. The buffered handler may use public
+#    calls or return before responding. An incremental sink already owns its delivery.
+proc ::tclllama::http::dispatch {listener id request {invoke 1}} {
     variable listeners
     set method [dict get $request method]
     if {$method ni {GET HEAD POST PUT DELETE OPTIONS TRACE PATCH}} {
@@ -978,10 +1175,15 @@ proc ::tclllama::http::dispatch {listener id request} {
     dict set listeners($listener) peers $id request {}
     dict set listeners($listener) peers $id decoder {}
     dict set listeners($listener) peers $id headSize 0
-    arm $listener $id phase responseMs
+    if {$invoke} {
+        arm $listener $id phase responseMs
+    } else {
+        cancelTimer $listener $id ingressIdle
+        responseDeadline $listener $id [dict get $listeners($listener) limits blobIngress responseMs]
+    }
     set handlerCmd [dict get $listeners($listener) handlerCmd]
     emit $listener dispatched $id [list $method [dict get $request target]]
-    if {[phaseOf $listener $id] ne "response"} {
+    if {!$invoke || [phaseOf $listener $id] ne "response"} {
         return {}
     }
     if {[catch {{*}$handlerCmd $request}]} {
@@ -1023,7 +1225,9 @@ proc ::tclllama::http::octetLength {bytes maximum} {
 # Side effects: Writes one frame and begins drain. Replaces any staged stream before commit.
 proc ::tclllama::http::respond {listener id status headers body} {
     variable listeners
-    if {[phaseOf $listener $id] ni {response prepared}} {
+    set phase [phaseOf $listener $id]
+    if {$phase ni {response prepared} &&
+        !($phase eq "body" && $status >= 400 && [dict exists $listeners($listener) peers $id sink])} {
         return closed
     }
     set limits [dict get $listeners($listener) limits]
@@ -1036,6 +1240,10 @@ proc ::tclllama::http::respond {listener id status headers body} {
         set framing {}
     }
     set head [wire::responseHead $status $headers $framing $limits]
+    if {$phase eq "body"} {
+        closeIngress $listener $id
+        dict set listeners($listener) peers $id closeReason rejected
+    }
     set head [selectHead $listener $id $head]
     if {[dict get $listeners($listener) peers $id method] eq "HEAD"} {
         set body {}
@@ -1161,7 +1369,7 @@ proc ::tclllama::http::send {listener id bytes} {
     if {$phase eq "prepared"} {
         dict set listeners($listener) peers $id staged {}
         dict set listeners($listener) peers $id phase stream
-        arm $listener $id phase streamMs
+        arm $listener $id phase streamMs [dict get $listeners($listener) peers $id streamOverride]
     }
     set prefix "$head[format %x $size]\r\n"
     return [writeFrame $listener $id [binary format a*a*a* $prefix $bytes "\r\n"]]

@@ -27,10 +27,10 @@ namespace eval ::tclllama::http::wire {
     variable TOKEN {[!#$%&'*+.^_\x60|~0-9A-Za-z-]+}
     variable STATUS_TEXT {
         200 OK 201 Created 202 Accepted 204 {No Content} 205 {Reset Content}
-        304 {Not Modified} 400 {Bad Request} 404 {Not Found} 405 {Method Not Allowed}
+        304 {Not Modified} 400 {Bad Request} 403 Forbidden 404 {Not Found} 405 {Method Not Allowed}
         408 {Request Timeout} 411 {Length Required} 413 {Content Too Large}
         414 {URI Too Long} 417 {Expectation Failed} 431 {Request Header Fields Too Large}
-        500 {Internal Server Error} 501 {Not Implemented} 503 {Service Unavailable}
+        500 {Internal Server Error} 501 {Not Implemented} 502 {Bad Gateway} 503 {Service Unavailable}
         505 {HTTP Version Not Supported}
     }
 }
@@ -83,7 +83,8 @@ proc ::tclllama::http::wire::parseHead {bytes port limits} {
     if {$version ne "1.1"} {
         reject 505
     }
-    if {![regexp {^/(?:[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*)?$} $path]} {
+    if {![regexp {^/(?:[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*)?$} $path]
+        && ![regexp {^/api/blobs/sha256:[0-9a-f]{64}$} $path]} {
         reject 400
     }
 
@@ -154,6 +155,10 @@ proc ::tclllama::http::wire::parseHead {bytes port limits} {
         }
         set digits [string trimleft $value 0]
         set maximum [dict get $limits body]
+        if {[dict exists $limits blobIngress] && [dict get $limits blobIngress] ne {} &&
+            [blobPost $method $path]} {
+            set maximum [dict get $limits blobIngress bytes]
+        }
         if {[string length $digits] > [string length $maximum]
             || ($digits ne {} && $digits > $maximum)} {
             reject 413
@@ -176,6 +181,19 @@ proc ::tclllama::http::wire::parseHead {bytes port limits} {
     return [dict create method $method target $path version $version headers $headers \
         framing $framing length $length connectionFields [dict keys $options] \
         closeAfter [dict exists $options close]]
+}
+
+##########
+# ::tclllama::http::wire::blobPost
+#
+# Description: Select the exact request eligible for the binary ingress profile.
+# Syntax: blobPost method target
+# Arguments: method - Validated HTTP method. target - Validated origin-form target.
+# Returns: Boolean.
+# Errors: None.
+# Side effects: None.
+proc ::tclllama::http::wire::blobPost {method target} {
+    return [expr {$method eq "POST" && [regexp {^/api/blobs/sha256:[0-9a-f]{64}$} $target]}]
 }
 
 ##########

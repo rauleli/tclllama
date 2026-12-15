@@ -40,7 +40,7 @@ namespace eval ::tclllama::catalog {
 proc ::tclllama::catalog::pushEvent {id event fields} {
     variable PUSHES
     set state [dict get $PUSHES $id]
-    set payload [dict merge [dict remove $state callback callbackFailure wireBytes] \
+    set payload [dict merge [dict remove $state callback callbackFailure wireBytes transmitLimit] \
         $fields [dict create event $event]]
     set callbackCmd [dict get $state callback]
     if {$callbackCmd eq {}} {
@@ -62,19 +62,39 @@ proc ::tclllama::catalog::pushEvent {id event fields} {
 }
 
 ##########
+# ::tclllama::catalog::pushBodyBudget
+#
+# Description: Reserve room for a whole blob body before starting a session or replay.
+# Syntax: pushBodyBudget id size
+# Arguments: id - Operation ID. size - Verified blob length in bytes.
+# Returns: Empty string when the optional remaining budget covers the body.
+# Errors: TCLLLAMA PUSH LIMIT.
+# Side effects: Records the public failure category for callback transport.
+proc ::tclllama::catalog::pushBodyBudget {id size} {
+    variable PUSHES
+    set limit [dict get $PUSHES $id transmitLimit]
+    if {$limit ne {} && $size > $limit - [dict get $PUSHES $id transmittedBytes]} {
+        dict set PUSHES $id callbackFailure LIMIT
+        throw {TCLLLAMA PUSH LIMIT} "push wire quota exceeded"
+    }
+    return {}
+}
+
+##########
 # ::tclllama::catalog::pushProgress
 #
 # Description: Count bytes handed to Tcl HTTP, including replay after authentication.
 # Syntax: ::tclllama::catalog::pushProgress id fields bytes
 # Arguments: id - Operation ID. fields - Component metadata. bytes - Cumulative bytes for this body.
 # Returns: Empty string.
-# Errors: Callback failure or cancellation.
+# Errors: Callback failure, push wire quota or cancellation.
 # Side effects: Updates progress totals and calls the progress prefix synchronously.
 proc ::tclllama::catalog::pushProgress {id fields bytes} {
     variable PUSHES
     set previous [dict get $PUSHES $id wireBytes]
     if {$bytes == 0} {
         set previous 0
+        pushBodyBudget $id [dict get $fields componentBytes]
     }
     dict set PUSHES $id wireBytes $bytes
     dict set PUSHES $id transmittedBytes \
@@ -136,6 +156,7 @@ proc ::tclllama::catalog::pushUpload {id clientName base component fields} {
     upvar 1 $clientName client
     variable PUSHES
     set digest [dict get $component digest]
+    pushBodyBudget $id [dict get $component size]
     set response [remote::request client POST "$base/blobs/uploads/"]
     set status [dict get $response status]
     if {$status ne {202}} {
@@ -215,6 +236,7 @@ proc ::tclllama::catalog::pushComponent {id clientName base component settings} 
                 dict set PUSHES $id reusedBlobs [expr {[dict get $PUSHES $id reusedBlobs] + 1}]
             }
             dict set PUSHES $id confirmedBytes [expr {[dict get $PUSHES $id confirmedBytes] + $size}]
+            dict set PUSHES $id confirmedBlobs [expr {[dict get $PUSHES $id confirmedBlobs] + 1}]
             pushEvent $id blob_ready [dict merge $fields [dict create reused [expr {!$uploadStarted}]]]
             return {}
         }
@@ -241,10 +263,9 @@ proc ::tclllama::catalog::pushComponent {id clientName base component settings} 
 # Side effects: Sends a scoped GET.
 proc ::tclllama::catalog::pushReadManifest {clientName path provider} {
     upvar 1 $clientName client
-    variable MANIFEST_LIMIT
     set mediaType application/vnd.docker.distribution.manifest.v2+json
     set response [remote::request client GET $path \
-        [dict create headers [list Accept $mediaType] limit $MANIFEST_LIMIT]]
+        [dict create headers [list Accept $mediaType] limit [dict get $client manifestLimit]]]
     set status [dict get $response status]
     if {$status eq {404}} {
         return {}
@@ -281,16 +302,20 @@ proc ::tclllama::catalog::pushCheckPolicy {current expected replace} {
 # ::tclllama::catalog::pushPublish
 #
 # Description: Publish once, then resolve the outcome by reading the remote name.
-# Syntax: ::tclllama::catalog::pushPublish id clientName path snapshot provider
+# Syntax: ::tclllama::catalog::pushPublish id clientName path snapshot provider beginCmd
 # Arguments: id - Operation ID. clientName - Client variable. path - Manifest request path.
 #    snapshot - Verified local manifest bytes and digest. provider - SHA-256 selection.
+#    beginCmd - Optional trusted boundary prefix before the manifest PUT.
 # Returns: published after exact digest readback.
 # Errors: TCLLLAMA PUSH REJECTED or UNCERTAIN, or a pre-commit callback error.
 # Side effects: May change the remote tag. Never repeats an ambiguous PUT.
-proc ::tclllama::catalog::pushPublish {id clientName path snapshot provider} {
+proc ::tclllama::catalog::pushPublish {id clientName path snapshot provider beginCmd} {
     upvar 1 $clientName client
     variable PUSHES
     pushEvent $id publish {}
+    if {$beginCmd ne {}} {
+        {*}$beginCmd
+    }
     dict set PUSHES $id publication pending
     set code [catch {
         remote::request client PUT $path [dict create \
@@ -342,8 +367,10 @@ proc ::tclllama::catalog::pushLocked {id store reference destination settings cl
     # --- P1. Verify the manifest and every declared local component
     set provider [::tclllamaRegistryHash::provider]
     set snapshot [sourceSnapshot $store $reference $provider]
+    if {[string length [dict get $snapshot bytes]] > [dict get $settings -manifestBytes]} {
+        throw {TCLLLAMA PUSH LIMIT} "push manifest quota exceeded"
+    }
     set manifest [strictManifest $store [dict get $snapshot bytes]]
-    verifyManifestBlobs $manifest $provider 1
     set components {}
     set declaredBytes 0
     foreach component [dict get $manifest descriptors] {
@@ -356,9 +383,17 @@ proc ::tclllama::catalog::pushLocked {id store reference destination settings cl
     set expected [dict get $snapshot digest]
     dict set PUSHES $id manifestDigest $expected
     dict set PUSHES $id declaredBytes $declaredBytes
+    if {[dict get $settings -maxBytes] ne {} && $declaredBytes > [dict get $settings -maxBytes]} {
+        throw {TCLLLAMA PUSH LIMIT} "push snapshot quota exceeded"
+    }
+    set checkpointCmd [dict get $settings -checkpoint]
+    verifyManifestBlobs $manifest $provider 1 $checkpointCmd
     pushEvent $id manifest_resolved [dict create components [dict keys $components]]
 
     # --- P2. Confirm the destination policy before sending any blobs
+    if {$checkpointCmd ne {}} {
+        {*}$checkpointCmd
+    }
     set base "/v2/[dict get $client repository]"
     set path "$base/manifests/[dict get $destination tag]"
     set replace [dict get $settings -replace]
@@ -376,7 +411,7 @@ proc ::tclllama::catalog::pushLocked {id store reference destination settings cl
         dict set PUSHES $id publication confirmed
         return unchanged
     }
-    return [pushPublish $id client $path $snapshot $provider]
+    return [pushPublish $id client $path $snapshot $provider [dict get $settings -beginPublish]]
 }
 
 ##########
@@ -389,6 +424,7 @@ proc ::tclllama::catalog::pushLocked {id store reference destination settings cl
 # Returns: Terminal dictionary with published or unchanged status, identity and byte counts.
 # Errors: TCLLLAMA PUSH, REGISTRY, catalog or file errors.
 # Side effects: Holds the store writer lock until remote confirmation or failure.
+# Processing flow: P1. Validate caller policy. P2. Own the transfer and report its disposition.
 # Execution cycle: Invokes a terminal callback after closing the transport and releasing the lock.
 # Example:
 #    With store from openStore and port from the loopback fixture:
@@ -397,8 +433,27 @@ proc ::tclllama::catalog::pushLocked {id store reference destination settings cl
 proc ::tclllama::catalog::pushModel {store reference destination {options {}}} {
     variable PUSHES
     variable PUSH_SEQUENCE
+    variable MANIFEST_LIMIT
     set settings [remote::transferOptions $options [dict create -scheme https -auth {} -cafile {} \
-        -replace 0 -progress {} -retries 2 -retryDelay 200 -timeout 300000] PUSH]
+        -replace 0 -progress {} -retries 2 -retryDelay 200 -timeout 300000 \
+        -maxBytes {} -maxTransmitBytes {} -manifestBytes $MANIFEST_LIMIT -checkpoint {} \
+        -beginPublish {}] PUSH]
+    # --- P1. Validate optional quotas and trusted callback prefixes
+    foreach key {-maxBytes -maxTransmitBytes -manifestBytes} {
+        set value [dict get $settings $key]
+        if {$value eq {} && $key ne "-manifestBytes"} {
+            continue
+        }
+        if {![regexp {^(0|[1-9][0-9]{0,18})$} $value] || $value > 9223372036854775807 ||
+            ($key eq "-manifestBytes" && ($value < 1 || $value > $MANIFEST_LIMIT))} {
+            throw {TCLLLAMA PUSH OPTIONS} "invalid push byte budget"
+        }
+    }
+    foreach key {-checkpoint -beginPublish} {
+        if {[catch {llength [dict get $settings $key]}]} {
+            throw {TCLLLAMA PUSH OPTIONS} "invalid push callback prefix"
+        }
+    }
     if {![regexp {^[^/]+/[^/]+/[^/:]+:[^/:]+$} $destination] ||
         [catch {normalize $destination} target] || [dict get $target manifestDigest] ne {}} {
         throw {TCLLLAMA PUSH DESTINATION} "push requires registry/owner/model:tag"
@@ -406,11 +461,14 @@ proc ::tclllama::catalog::pushModel {store reference destination {options {}}} {
     set repository "[dict get $target namespace]/[dict get $target name]"
     set base "[dict get $settings -scheme]://[dict get $target host]/v2/$repository"
     set client [remote::settings $base $repository push $settings]
+    dict set client manifestLimit [dict get $settings -manifestBytes]
     set id [incr PUSH_SEQUENCE]
     dict set PUSHES $id [dict create callback [dict get $settings -progress] callbackFailure {} \
         local $reference remote [dict get $target canonical] manifestDigest {} publication none \
         declaredBytes 0 confirmedBytes 0 reusedBytes 0 reusedBlobs 0 transmittedBytes 0 \
-        retries 0 authRetries 0 wireBytes 0]
+        retries 0 authRetries 0 wireBytes 0 confirmedBlobs 0 \
+        transmitLimit [dict get $settings -maxTransmitBytes]]
+    # --- P2. Run one locked operation and report the witnessed result
     try {
         set code [catch {
             set lock [::tclllamaStoreTxn::acquire [dict get $store root] 0 0]

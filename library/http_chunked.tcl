@@ -102,8 +102,8 @@ proc ::tclllama::http::chunked::validateTrailer {line forbidden} {
 #    Updates decoderVar and bodyVar. On failure the decoder enters error, releases
 #    its partial line and empties bodyVar. Discard both variables after failure.
 # Preconditions:
-#    The caller owns both variables and calls feed serially. No data is delivered
-#    to the application before the decoder reaches complete.
+#    The caller owns both variables and calls feed serially. It may detach the decoded
+#    fragment after each successful call. Only the complete state confirms source EOF.
 # Processing flow:
 #    P1. Advance the fragment cursor through data and charged framing.
 #    P2. Resolve completion, truncation and error cleanup.

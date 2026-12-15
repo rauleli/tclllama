@@ -16,7 +16,7 @@ LLAMA_ARCHIVES = $(LLAMA_BUILD)/src/libllama.a $(LLAMA_BUILD)/ggml/src/libggml.a
 SERVER_SCRIPTS = execution.tcl execution_thread.tcl execution_thread_owner.tcl \
     execution_native.tcl resident_policy.tcl http_transport.tcl http_wire.tcl \
     http_chunked.tcl json_codec.tcl application.tcl application_schema.tcl \
-    server.tcl server_config.tcl server_inference.tcl server_cli.tcl
+    server.tcl server_config.tcl server_inference.tcl server_catalog.tcl server_pull.tcl server_push.tcl server_cli.tcl
 LIBRARY_SCRIPTS = model_catalog.tcl catalog_blobs.tcl catalog_mutations.tcl \
     catalog_pull.tcl catalog_push.tcl catalog_modelfile.tcl catalog_create.tcl \
     registry_client.tcl registry_wire.tcl registry_tls.tcl registry_sha256.tcl \

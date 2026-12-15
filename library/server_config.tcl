@@ -29,6 +29,10 @@ namespace eval ::tclllama::server::config {
         maxRequests     {100 1 10000}
         headerBytes     {8192 256 65536}
         bodyBytes       {0 0 65536}
+        blobBytes       {0 0 67108864}
+        blobTransferMs  {120000 1 600000}
+        blobIdleMs      {5000 1 60000}
+        catalogVerifyMs {30000 1 120000}
         headMs          {900 1 60000}
         bodyMs          {900 1 60000}
         idleMs          {5000 1 60000}
@@ -46,6 +50,26 @@ namespace eval ::tclllama::server::config {
         catalogRoot     {}
         catalogLayout   registry
         models          {}
+        adminRoot       {}
+        adminLayout     registry
+        adminAliases    {}
+        writeRoot       {}
+        writeLayout     registry
+        writeAliases    {}
+        pullSources     {}
+        pullBytes       {67108864 1 67108864}
+        pullMs          {60000 1000 120000}
+        pullRequestMs   {15000 100 60000}
+        pullRetries     {1 0 2}
+        pushRoot        {}
+        pushLayout      registry
+        pushAliases     {}
+        pushDestinations {}
+        pushBytes       {67108864 1 67108864}
+        pushTransmitBytes {67108864 1 67108864}
+        pushMs          {60000 1000 120000}
+        pushRequestMs   {15000 100 60000}
+        pushRetries     {1 0 2}
     }
 }
 
@@ -69,12 +93,22 @@ proc ::tclllama::server::config::values {pairs} {
             return -code error -errorcode {SERVER CONFIG} "unknown or duplicate setting"
         }
         switch -- $key {
-            catalogRoot {
+            adminRoot - writeRoot - pushRoot - catalogRoot {
                 set valid [expr {[string length $value] <= 1024 &&
                     [string first \u0000 $value] < 0}]
             }
-            catalogLayout {
+            adminLayout - writeLayout - pushLayout - catalogLayout {
                 set valid [expr {$value in {registry ollama}}]
+            }
+            pullSources - pushDestinations {
+                set valid [expr {[string bytelength $value] <= 6144}]
+            }
+            adminAliases - writeAliases - pushAliases {
+                set valid [expr {![catch {llength $value} count] && $count <= 32 &&
+                    $count % 2 == 0 && [string bytelength $value] <= 4096}]
+                if {$valid} {
+                    set valid [expr {[dict size $value] == $count / 2}]
+                }
             }
             models {
                 set valid [expr {![catch {llength $value} count] && $count <= 16 &&
@@ -97,7 +131,7 @@ proc ::tclllama::server::config::values {pairs} {
 ##########
 # ::tclllama::server::config::effective
 #
-# Description: Apply defaults and verify inference settings and retirement windows.
+# Description: Apply defaults and verify model, administrative and retirement settings.
 # Syntax: effective overrides
 # Arguments: overrides - One list of setting pairs.
 # Returns: Complete configuration dict.
@@ -114,12 +148,40 @@ proc ::tclllama::server::config::effective {overrides} {
         if {![dict get $settings workers] || [dict get $settings catalogRoot] eq {}} {
             throw {SERVER CONFIG} "models require catalogRoot and workers"
         }
+    }
+    if {[dict get $settings adminRoot] eq {} && [dict get $settings adminAliases] ne {}} {
+        throw {SERVER CONFIG} "adminAliases requires adminRoot"
+    }
+    if {[dict get $settings writeRoot] eq {} && [dict get $settings writeAliases] ne {}} {
+        throw {SERVER CONFIG} "writeAliases requires writeRoot"
+    }
+    if {[llength [dict get $settings models]] || [dict get $settings adminRoot] ne {} ||
+            [dict get $settings writeRoot] ne {} || [dict get $settings pushDestinations] ne {}} {
         if {![dict exists $overrides bodyBytes]} {
             dict set settings bodyBytes 8192
         }
         if {![dict get $settings bodyBytes]} {
-            throw {SERVER CONFIG} "models require a positive bodyBytes"
+            if {[llength [dict get $settings models]]} {
+                throw {SERVER CONFIG} "models require a positive bodyBytes"
+            }
+            throw {SERVER CONFIG} "catalog routes require a positive bodyBytes"
         }
+    }
+    if {[dict get $settings pullSources] ne {} &&
+        ([dict get $settings writeRoot] eq {} ||
+            [dict get $settings pullRequestMs] > [dict get $settings pullMs])} {
+        throw {SERVER CONFIG} "pull requires writeRoot and a request deadline within pullMs"
+    }
+    if {([dict get $settings pushAliases] ne {} || [dict get $settings pushDestinations] ne {}) &&
+        [dict get $settings pushRoot] eq {}} {
+        throw {SERVER CONFIG} "push requires pushRoot"
+    }
+    if {[dict get $settings pushDestinations] ne {} &&
+        [dict get $settings pushRequestMs] > [dict get $settings pushMs]} {
+        throw {SERVER CONFIG} "push requires a request deadline within pushMs"
+    }
+    if {[dict get $settings blobBytes] && [dict get $settings writeRoot] eq {}} {
+        throw {SERVER CONFIG} "blobBytes requires writeRoot"
     }
     if {[dict get $settings drainMs] > [dict get $settings shutdownMs]} {
         return -code error -errorcode {SERVER CONFIG} "drainMs exceeds shutdownMs"

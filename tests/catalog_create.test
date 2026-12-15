@@ -447,6 +447,29 @@ SYSTEM changed} {-replace 1}}]
             [dict get $before digest]}] [dict get [recover $store] status]
     } -result {{FIXTURE CONFIG} 1 idle}
 
+    test create-recipe-2.10 {report the physical line of NUL after CRLF and LF} -body {
+        set store [creationFixture parser-nul]
+        set recipe "FROM base\r\n# comment\nSYSTEM a\x00z"
+        catch {createModel $store model $recipe} message options
+        list [dict get $options -errorcode] $message
+    } -result [list {TCLLLAMA CATALOG MODELFILE SYNTAX 3} \
+        {Modelfile line 3: NUL and bare carriage returns are unsupported}]
+
+    test create-recipe-2.11 {report the first invalid character inside a multiline value} -body {
+        set store [creationFixture parser-cr]
+        set recipe "FROM base\nSYSTEM \"\"\"first\r\nsecond\rthird\nlast\x00\"\"\""
+        catch {createModel $store model $recipe} message options
+        list [dict get $options -errorcode] $message
+    } -result [list {TCLLLAMA CATALOG MODELFILE SYNTAX 3} \
+        {Modelfile line 3: NUL and bare carriage returns are unsupported}]
+
+    test create-recipe-2.12 {accept CRLF in directives and multiline text} -body {
+        set lf "FROM base\nSYSTEM \"\"\"first\nsecond\"\"\"\n"
+        set crlf [string map [list \n \r\n] $lf]
+        expr {[::tclllama::catalog::parseModelfile $lf] eq
+            [::tclllama::catalog::parseModelfile $crlf]}
+    } -result 1
+
     foreach {phase wanted status count} {
         before_import_blob old idle 1
         after_import_blob old idle 2

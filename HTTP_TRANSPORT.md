@@ -68,8 +68,10 @@ puts [dict get [::tclllama::http::info $listener] port]
 HTTP/1.1 connections are persistent by default. Set `maxRequests 1` for
 the one-request compatibility profile. The request-target must be `/` or
 slash-separated nonempty segments of ASCII letters, digits, underscore and
-hyphen. Query strings, percent escapes, fragments, dot segments, trailing slash
-on non-root paths and other characters are outside this profile. Absolute-,
+hyphen. The blob resource also accepts `/api/blobs/sha256:` followed by
+exactly 64 lowercase hexadecimal digits. Query strings, percent escapes,
+fragments, dot segments, trailing slash on non-root paths and other
+characters are outside this profile. Absolute-,
 authority- and asterisk-form targets and protocol upgrades are unsupported.
 
 The transport combines repeated `Connection` fields into a case-insensitive
@@ -246,7 +248,7 @@ closes the delivery contract and may have emitted a partial frame.
 | --- | ---: | --- |
 | `port` | 0 | IPv4 loopback port |
 | `peers` | 16 | Admitted socket slots, including pending releases |
-| `read` | 2048 | Maximum bytes per read and Tcl channel buffer size |
+| `read` | 2048 | Buffered-route read size and Tcl channel buffer size |
 | `readAhead` | 8192 | Raw retained surplus in the persistent profile, 1 through 1048576 octets |
 | `maxRequests` | 100 | Maximum handler admissions per connection, 1 through 1073741824 |
 | `idleMs` | 5000 | Maximum wait between requests when no successor input is staged |
@@ -261,6 +263,7 @@ closes the delivery contract and may have emitted a partial frame.
 | `responseMs`, `streamMs` | 5000, 12000 | Time from dispatch to commitment, then absolute streaming duration |
 | `stallMs`, `drainMs`, `lingerMs` | 1000, 1000, 180 | Pending write without observed progress, final response drain and separate retired drain window, final read-side linger |
 | `eventCmd` | empty | Optional trusted observability callback |
+| `blobIngress` | empty | Trusted incremental ingress profile for blob POST |
 
 Size and timer settings use canonical decimal integers. The listener validates
 options before opening a socket. Bounds include 4096 connection slots, 16–65536
@@ -272,6 +275,20 @@ framing at 1 MiB and both line bounds at 8192 octets. A zero chunk size or
 count budget permits only a terminal chunk. A zero trailer field budget
 permits the empty trailer section. Total framing counts each size line,
 extension, delimiter, terminal line and trailer including the final CRLF.
+For canonical blob POST, a configured `blobIngress` profile supplies
+`bytes` (maximum 64 MiB), `bodyMs`, `idleMs`, `responseMs` and a trusted
+`openCmd`. Every other route uses ordinary body buffering and quotas.
+The prefix takes the validated head with transport identities and the
+profile. It returns a sink command prefix or writes a fixed error. Sinks
+accept `offer bytes complete`, `credit` and `close`. Offers are bounded
+to 8192 decoded octets per read. With an outstanding offer, H2 removes
+read interest and probes for credit every 2 ms. Completion means the
+full framing boundary passed validation. A completed upload enters the
+response phase without calling the buffered handler, and persistent
+connections still keep their bounded successor lookahead. On rejection
+or retirement, H2 cancels ingress timers and closes the sink.
+An ingress rejection can occur before the owner has closed its stage.
+
 The output budget must include the maximum response head plus room for either
 the maximum fixed body or a maximum chunk plus its framing. Head validation
 reserves space for `Connection: close` even when the field can be omitted. Use Tcl `after`

@@ -34,7 +34,7 @@ namespace eval ::tclllama::catalog {
 #
 # Description: Validate options for derivation or file ingestion.
 # Syntax: ::tclllama::catalog::recipeOptions options
-# Arguments: options - Dict with optional -file, -blob, -size, -digest and -replace.
+# Arguments: options - Dict with optional -file, -blob, -size, -digest, -replace and -control.
 # Returns: Complete option dict with absent expectations set to empty.
 # Errors: TCLLLAMA CATALOG OPTION for an invalid option dictionary or value.
 # Side effects: None.
@@ -42,7 +42,7 @@ proc ::tclllama::catalog::recipeOptions {options} {
     if {[catch {dict size $options}]} {
         throw {TCLLLAMA CATALOG OPTION} "creation options must be a dictionary"
     }
-    set defaults [dict create -file {} -blob {} -size {} -digest {} -replace 0]
+    set defaults [dict create -file {} -blob {} -size {} -digest {} -replace 0 -control {}]
     dict for {key value} $options {
         if {![dict exists $defaults $key]} {
             throw {TCLLLAMA CATALOG OPTION} "unknown creation option"
@@ -51,7 +51,8 @@ proc ::tclllama::catalog::recipeOptions {options} {
     set options [dict merge $defaults $options]
     set digest [dict get $options -digest]
     set size [dict get $options -size]
-    if {![string is boolean -strict [dict get $options -replace]] ||
+    if {[catch {llength [dict get $options -control]}] ||
+        ![string is boolean -strict [dict get $options -replace]] ||
         ($digest ne {} && ![regexp {^sha256:[0-9a-f]{64}$} $digest]) ||
         ($size ne {} && (![regexp {^(0|[1-9][0-9]{0,18})$} $size] ||
             $size > 9223372036854775807))} {
@@ -191,10 +192,11 @@ proc ::tclllama::catalog::stageGGUF {source stage options provider} {
 #    Check the single-file GGUF header and the declared tensor byte ranges.
 #
 # Syntax:
-#    ::tclllama::catalog::validateImportGGUF path size
+#    ::tclllama::catalog::validateImportGGUF path size ?prefixBytes?
 #
 # Arguments:
-#    path - Closed stage path. size - Expected byte length.
+#    path - Verified path. size - Expected byte length. prefixBytes - Optional
+#        limit in bytes for the N5A buffer reader, up to 8388608.
 #
 # Returns:
 #    Empty string on structural acceptance.
@@ -204,16 +206,26 @@ proc ::tclllama::catalog::stageGGUF {source stage options provider} {
 #    a split or explicitly non-model file. Binding and channel errors may propagate.
 #
 # Side effects:
-#    Loads the binding on demand; opens and closes an N5A inspection handle.
+#    Loads the binding on demand; opens and closes an N5A inspection handle and,
+#    in prefix mode, a bounded input channel.
 #
 # Processing flow:
 #    P1. Open the header with N5A.
 #    P2. Check the profile and header bounds.
 #    P3. Page tensor descriptors and reject incomplete ranges.
-proc ::tclllama::catalog::validateImportGGUF {path size} {
+proc ::tclllama::catalog::validateImportGGUF {path size {prefixBytes {}}} {
     # --- P1. Open metadata without loading weights
     package require tclllama 0.1.0
-    if {[catch {::llama::gguf_open $path} handle]} {
+    set input [list $path]
+    if {$prefixBytes ne {}} {
+        set channel [open $path rb]
+        try {
+            set input [list -prefix [read $channel $prefixBytes]]
+        } finally {
+            close $channel
+        }
+    }
+    if {[catch {::llama::gguf_open {*}$input} handle]} {
         throw {TCLLLAMA CATALOG GGUF} "cannot read GGUF header: $handle"
     }
     try {
@@ -383,18 +395,29 @@ proc ::tclllama::catalog::publishRecipe {store target source layers options stag
         } else {
             set digest $source
             set cache {}
-            set checked [checkBlob [blobComponent $store $digest {}] digest $provider cache]
-            set status [dict get $checked verification]
+            set component [blobComponent $store $digest {}]
+            set inspected [checkBlob $component size {} cache]
+            set status [dict get $inspected verification]
             if {$status eq {missing}} {
                 throw {TCLLLAMA CATALOG NOT_FOUND} "authorized source blob does not exist"
             }
-            if {$status ne {digest}} {
+            if {$status ne {size}} {
+                throw {TCLLLAMA CATALOG INTEGRITY} "authorized source blob is unreadable"
+            }
+            set size [dict get $inspected actualSize]
+            dict set component size $size
+            checkMutationHashBudget $store [list $component]
+            set checked [checkBlob $component digest $provider cache]
+            if {[dict get $checked verification] ne {digest}} {
                 throw {TCLLLAMA CATALOG INTEGRITY} "authorized source blob failed verification"
             }
             set path [dict get $checked path]
-            set size [dict get $checked actualSize]
         }
-        validateImportGGUF $path $size
+        set prefixBytes {}
+        if {[dict exists $store limits ggufPrefixBytes]} {
+            set prefixBytes [dict get $store limits ggufPrefixBytes]
+        }
+        validateImportGGUF $path $size $prefixBytes
         set json [::rl_json::json new object schemaVersion {number 2} \
             mediaType [list string $MANIFEST_MEDIA] format {string gguf} layers {array}]
         set layer [recipeDescriptor model $digest $size]
@@ -407,6 +430,7 @@ proc ::tclllama::catalog::publishRecipe {store target source layers options stag
         set snapshot [sourceSnapshot $store $source $provider]
         set raw [dict get $snapshot bytes]
         set inherited [strictManifest $store $raw]
+        checkMutationHashBudget $store [dict get $inherited descriptors]
         verifyManifestBlobs $inherited $provider 1
         foreach component [dict get $inherited descriptors] {
             if {[dict get $component role] in {config parameters messages template system license}} {
@@ -447,6 +471,10 @@ proc ::tclllama::catalog::publishRecipe {store target source layers options stag
             throw {TCLLLAMA CATALOG COLLISION} "creation destination already exists"
         }
     }
+    set controlCmd [dict get $options -control]
+    if {$controlCmd ne {}} {
+        {*}$controlCmd verified {}
+    }
     if {[llength $pending]} {
         file mkdir [file dirname $stage]
     }
@@ -462,7 +490,7 @@ proc ::tclllama::catalog::publishRecipe {store target source layers options stag
         return [dict create status unchanged path $target digest $digest weightsReused $weightsReused]
     }
     set publication [::tclllamaStoreTxn::publish $root $target $bytes $provider $replace \
-        [dict get $manifest descriptors]]
+        [dict get $manifest descriptors] $controlCmd]
     return [dict merge [dict create status published weightsReused $weightsReused] $publication]
 }
 
@@ -575,7 +603,8 @@ proc ::tclllama::catalog::createRecipe {store destination source layers options}
 # Example:
 #    ::tclllama::catalog::importGGUF $store /path/to/model.gguf local:base
 proc ::tclllama::catalog::importGGUF {store source destination {options {}}} {
-    if {[catch {dict exists $options -file} hasFile] || $hasFile || [dict exists $options -blob]} {
+    if {[catch {dict exists $options -file} hasFile] || $hasFile ||
+            [dict exists $options -blob] || [dict exists $options -control]} {
         throw {TCLLLAMA CATALOG OPTION} "import takes the authorized file as its source argument"
     }
     if {$source eq {}} {
@@ -599,7 +628,8 @@ proc ::tclllama::catalog::importGGUF {store source destination {options {}}} {
 #    modelfile - Tcl string containing the supported recipe syntax. options -
 #        Dict with -replace (default 0), optional -file (exact authorized FROM
 #        operand) or -blob (exact authorized local digest operand). File input also
-#        accepts optional -size in bytes and -digest.
+#        accepts optional -size in bytes and -digest. -control is a trusted
+#        prefix for verified, prepare, rename and committed phase notifications.
 #
 # Returns:
 #    Dict with status published or unchanged, manifest path and digest, and
@@ -616,6 +646,10 @@ proc ::tclllama::catalog::importGGUF {store source destination {options {}}} {
 #
 # Dependencies:
 #    Modelfile parser, catalog writers and SHA-256. A file or blob source also needs N5A.
+#
+# Execution cycle:
+#    An optional control prefix runs synchronously with the writer lock held. It
+#    must preserve the store and must not reenter a writer for the same root.
 #
 # Example:
 #    ::tclllama::catalog::createModel $store local:derived "FROM local:base\nSYSTEM Be concise"

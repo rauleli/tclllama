@@ -9,17 +9,21 @@ temporary in-memory inference snapshots. The selected llama.cpp revision and
 backend determine which models can run; this project does not claim that every
 GGUF architecture or backend has been tested.
 
+For HTTP clients, the optional **tclllama-server** runs on Linux IPv4
+loopback. It serves explicitly authorized local models and provides catalog
+and registry operations. The launcher starts the server explicitly.
+
 ## Project vision
 
 The goal of tclllama is to expose the functional capabilities of llama.cpp
 systematically through a native Tcl binding. Tcl projects can use the binding
 directly, without relying on Ollama or an external service. Complementary Tcl
-utilities can add functionality, as the existing model manager does. A later,
-optional module is planned to provide the Ollama-compatible services that can
-be implemented with tclllama.
+utilities add model management and an optional HTTP interface for selected
+Ollama workflows.
 
-This vision extends beyond the capabilities implemented today, which are listed
-in the following section. See [ROADMAP.md](ROADMAP.md) for the work ahead.
+The binding and server are in development at `0.1.0`. The first joint
+release is planned as `1.0.0`. See [ROADMAP.md](ROADMAP.md) for the
+longer-term goals.
 
 ## Why Tcl?
 
@@ -35,6 +39,11 @@ At this point, switching languages would be the experimental choice.
 
 - [API.md](API.md) — current commands and contracts.
 - [BUILDING.md](BUILDING.md) — verified build and tests.
+- [SERVER.md](SERVER.md) — startup, model authorization, HTTP routes and limits.
+- [MODEL_CATALOG.md](MODEL_CATALOG.md) — local stores, integrity and transfers.
+- [EXECUTION.md](EXECUTION.md) — workers, cancellation and model residency.
+- [APPLICATION.md](APPLICATION.md) and [HTTP_TRANSPORT.md](HTTP_TRANSPORT.md)
+  — request handling, streaming and transport limits.
 - [ROADMAP.md](ROADMAP.md) — pending capabilities and direction.
 - [DECISIONS.md](DECISIONS.md) — architectural decisions and contracts.
 - [CHARACTERIZATION.md](CHARACTERIZATION.md) — experimental evidence and limits.
@@ -84,20 +93,82 @@ targeted inference with a synthetic GGUF. See the
 tested configurations, regression outcomes and scope. GPU, macOS and Windows
 execution remain outside these results.
 
-## Prerequisites and build status
+## Optional HTTP server
 
-The verified local build uses Tcl 8.6 development headers, a C++ compiler and
-the static PIC llama.cpp libraries from commit
-`1719dbb0ee7bdaf56de083079d3613bb670160a5`. See
-[BUILDING.md](BUILDING.md) for the exact local command and its limits.
+The server implements a subset of the Ollama HTTP API. It listens on
+`127.0.0.1`. Start with [SERVER.md](SERVER.md) for the accepted fields,
+defaults, limits and error responses.
 
-### Legacy TEA build notes
+| Task | Routes | Scope |
+| --- | --- | --- |
+| Check the service | `/api/version`, `/api/status`, `/api/ps` | Package version, service counters and resident models |
+| Generate text or chat | `/api/generate`, `/api/chat` | Fixed JSON or streaming NDJSON, sampling and constrained output |
+| Embed text | `/api/embed` | One or two texts per request, with model-specific dimensions |
+| Inspect the catalog | `/api/tags`, `/api/show` | List names and inspect manifests, components and metadata |
+| Manage local models | `/api/blobs/{digest}`, `/api/create`, `/api/copy`, `/api/delete` | Check or upload a blob, create from a GGUF or a local model, copy a manifest or remove a name |
+| Transfer models | `/api/pull`, `/api/push` | Transfer flat manifests and verified blobs to or from authorized repositories |
 
-The repository still contains `configure.ac`, `Makefile.in` and Tcl Extension
-Architecture (TEA) support. The inherited instructions for shared-library
-detection, OpenSSL and cross-platform builds are retained in the source
-history, but that path has not been revalidated against the current binding and
-llama.cpp API. Do not treat those legacy instructions as the verified build.
+Inference and administration are disabled by default. For inference, set
+`catalogRoot`, `models` and `workers`. Startup binds each allowed name to a
+manifest digest. Configure reads with `adminRoot` and local mutations with
+`writeRoot`. Pull also requires `pullSources`. Push has its own `pushRoot`
+and `pushDestinations`. Creating or pulling a model does not grant permission
+to run it.
+
+Advanced features depend on the model and build. Tested profiles include
+tool calls with Llama 3.2 1B and Qwen3 1.7B, thinking with Qwen3 1.7B
+and image input with SmolVLM-256M-Instruct Q8_0 and its Idefics3 Q8_0
+projector. The server supports preselection log probabilities for ordinary
+generation and chat. StarCoder2 insertion has been exercised with synthetic
+weights.
+
+Ollama v0.40.18 is the API reference for comparison. Request options,
+templates, resource limits and responses differ. Transfer tests used
+controlled registries on loopback. Interoperability with public registries
+and full client compatibility remain unverified.
+
+## Build and install
+
+The verified Linux x86_64 CPU build uses Tcl 8.6 development files, C and
+C++ compilers, OpenSSL and static PIC libraries from llama.cpp commit
+`1719dbb0ee7bdaf56de083079d3613bb670160a5`.
+
+### Binding and server
+
+Follow the [TEA configuration instructions](BUILDING.md#tea-configuration-installation-and-load-check)
+to configure a separate build directory with a private prefix. For advanced
+chat, see the [static common profile](BUILDING.md#opt-in-static-commonchat-profile-on-linux-elf).
+Vision also requires the [MTMD profile](BUILDING.md#optional-static-mtmd-composition).
+
+From the configured build directory, run `make install` for the binding and
+Tcl libraries. Add the launcher with `make install-server`. This command installs
+both in the same prefix.
+
+```sh
+make install install-server
+```
+
+Thread 2.8 is required for workers and catalog routes. See the
+[catalog dependencies](MODEL_CATALOG.md) for `rl_json`, SHA-256 and
+the HTTP and TLS packages used for transfers.
+
+### Standalone server
+
+For a listener with service status routes, run `make install-server` alone
+in a configured TEA build, or use the local recipe below from the source
+root. The local target builds the launcher and socket module with Tcl
+headers and the stub library, without a llama.cpp build. Set `TCL_INCLUDE`
+and `TCL_LIB_DIR` if your Tcl installation differs from the defaults.
+
+```sh
+make -f Makefile.local install-server PREFIX="$PWD/service-install"
+"$PWD/service-install/lib/tclllama0.1.0/tclllama-server" --set port 0
+```
+
+The launcher uses `tclsh` from `PATH` or `TCLLLAMA_SERVER_TCLSH` and prints
+the assigned port. The standalone installation omits the native binding,
+SHA-256 module, catalog and resident packages. Use the complete installation
+for inference and catalog operations. Each installation can be moved as a unit.
 
 ## Quick Start
 
@@ -348,8 +419,7 @@ try {
 
 Each sequence retains its own sampler and logits. A round uses one public
 `llama_decode` call for the ordinary tokens selected in that round. Applications
-drive subsequent rounds themselves; tclllama does not schedule requests or run
-generation asynchronously.
+drive subsequent rounds themselves through the synchronous binding API.
 
 ### Model Information Query
 
@@ -374,9 +444,9 @@ try {
 
 ### Build cannot find llama.cpp or Tcl headers
 
-Use the `LLAMA_DIR`, `LLAMA_BUILD` and `TCL_INCLUDE` overrides documented in
-[BUILDING.md](BUILDING.md). A missing shared library concerns the legacy shared
-build path, which is not the current verified build.
+For TEA, verify `--with-tcl`, `--with-llama` and `--with-llama-build`.
+For `Makefile.local`, check `TCL_INCLUDE`, `LLAMA_DIR` and `LLAMA_BUILD`.
+See [BUILDING.md](BUILDING.md) for the required static archives.
 
 ### Model load or generation fails
 
@@ -402,6 +472,10 @@ diagnostics.
 
 ## Architecture
 
+The diagram shows direct use of the binding. The optional server adds an
+HTTP listener, Tcl request handlers and worker interpreters. Applications
+can also use the catalog directly from Tcl.
+
 ```
 ┌─────────────────────────────────────┐
 │   Tcl Scripts (.tcl)                │
@@ -426,13 +500,25 @@ diagnostics.
 
 ```
 tclllama/
+├── examples/                # Tcl examples, including vision, insertion and RAG
 ├── generic/
+│   ├── server_launcher.c    # Foreground server launcher
+│   ├── http_socket.c        # Linux HTTP socket module
 │   ├── tclllama.c           # Tcl binding and native inference
 │   ├── sampling_guard.h     # Candidate validation helpers
 │   ├── schema_adapter.cpp   # llama.cpp JSON Schema bridge
 │   ├── stream_buffer.h      # UTF-8 and streaming buffer
 │   └── sha256.c             # Standalone Tcl SHA-256 extension backed by OpenSSL EVP
 ├── library/
+│   ├── server.tcl                 # Service lifecycle and routing
+│   ├── server_inference.tcl       # Inference requests and results
+│   ├── server_catalog.tcl         # Catalog queries and mutations
+│   ├── server_pull.tcl           # Authorized registry pulls
+│   ├── server_push.tcl           # Authorized registry pushes
+│   ├── application.tcl           # HTTP request handling
+│   ├── http_transport.tcl        # Listener, framing and streaming
+│   ├── execution.tcl             # Job scheduling and cancellation
+│   ├── model_resident.tcl        # Resident model ownership
 │   ├── catalog_blobs.tcl          # Digest lookup and binary reception
 │   ├── catalog_create.tcl         # GGUF import and local creation
 │   ├── catalog_modelfile.tcl      # Modelfile data parser
@@ -450,10 +536,12 @@ tclllama/
 │   └── lab/                  # Portable host inspection and lab runner
 ├── tests/                   # Tcl and native regression tests
 ├── tclconfig/               # Existing TEA configuration macros
-├── configure.ac             # Legacy TEA configuration input
-├── Makefile.in              # Legacy TEA build template
+├── configure.ac             # TEA configuration input
+├── Makefile.in              # TEA build and installation template
 ├── Makefile.local           # Verified local Linux build recipe
-├── pkgIndex.tcl.in          # Legacy TEA package-index template
+├── pkgIndex.tcl.in          # Shared TEA and local package-index template
+├── SERVER.md                # Service configuration and HTTP API
+├── MODEL_CATALOG.md         # Local model and transfer contracts
 ├── API.md                   # Current API contract
 ├── BUILDING.md              # Build and test notes
 └── LICENSE                  # MIT License
@@ -525,7 +613,8 @@ Requested creation values and effective native getters are reported separately.
 
 Synchronous generation also supports opt-in cooperative control and termination
 details; see [API.md](API.md#cooperative-generation-control-and-termination-details).
-This does not provide asynchronous inference or a scheduler.
+These binding calls run synchronously. The optional server schedules work
+through the [execution layer](EXECUTION.md).
 
 ## ☕ Support my work
 

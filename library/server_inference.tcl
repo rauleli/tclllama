@@ -104,13 +104,7 @@ proc ::tclllama::server::inference::configure {settings} {
         }
         set identity [dict get $record identity]
         set manifest [dict get $identity manifestDigest]
-        set shortName "[dict get $normalized name]:[dict get $normalized tag]"
-        if {[dict get $normalized namespace] ne "library"} {
-            set shortName "[dict get $normalized namespace]/$shortName"
-        }
-        if {[dict get $normalized host] ne "registry.ollama.ai"} {
-            set shortName $canonical
-        }
+        set shortName [::tclllama::catalog::displayName $normalized]
         dict set models $canonical [dict create owner [dict get $byPair $pair] \
             name $shortName digest $manifest size $size visual [expr {$projectorDigest ne {}}] \
             contextLength $contextLength]

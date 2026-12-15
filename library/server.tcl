@@ -20,7 +20,7 @@
 # ------------------------------------------------------------------------
 # Files:
 # ------------------------------------------------------------------------
-#    Loads server_config.tcl from the package directory.
+#    Loads server_config.tcl, server_inference.tcl and server_catalog.tcl, including the pull and push adapters.
 # ------------------------------------------------------------------------
 # Configuration:
 # ------------------------------------------------------------------------
@@ -65,6 +65,7 @@ namespace eval ::tclllama::server {
 
 source [file join [file dirname [::info script]] server_config.tcl]
 source [file join [file dirname [::info script]] server_inference.tcl]
+source [file join [file dirname [::info script]] server_catalog.tcl]
 
 
 # ---------- Startup and responses ----------
@@ -73,19 +74,22 @@ source [file join [file dirname [::info script]] server_inference.tcl]
 # ::tclllama::server::createExecutor
 #
 # Description: Start specialized native owners without loading a model.
-# Syntax: createExecutor count options
-# Arguments: count - Positive owner count; options - X1 limits.
+# Syntax: createExecutor count options ?extraOwners?
+# Arguments: count - Native owner count. options - X1 limits.
+#    extraOwners - Optional dict of additional trusted owner specifications.
 # Returns: New executor command, owned by the caller.
 # Errors: Package or owner initialization errors.
 # Side effects: Starts joinable Thread owners.
-proc ::tclllama::server::createExecutor {count options} {
+proc ::tclllama::server::createExecutor {count options {extraOwners {}}} {
     set version [package provide tclllama::server]
     package require -exact tclllama::execution::thread $version
-    package require -exact tclllama::execution::native $version
-    set spec [::tclllama::execution::native::ownerSpec {inference}]
-    set owners {}
-    for {set index 1} {$index <= $count} {incr index} {
-        dict set owners worker$index $spec
+    set owners $extraOwners
+    if {$count} {
+        package require -exact tclllama::execution::native $version
+        set spec [::tclllama::execution::native::ownerSpec {inference}]
+        for {set index 1} {$index <= $count} {incr index} {
+            dict set owners worker$index $spec
+        }
     }
     return [::tclllama::execution::thread::create $owners $options]
 }
@@ -96,7 +100,8 @@ proc ::tclllama::server::createExecutor {count options} {
 # Description: Validate settings, register fixed routes and open a service instance.
 # Syntax: start ?settings? ?factoryCmd?
 # Arguments: settings - Declarative overrides; factoryCmd - Trusted factory for
-#    workers without a catalog allowlist.
+#    workers without a model allowlist. With catalog HTTP routes, the factory also
+#    receives their trusted worker specifications.
 # Returns: Fresh service identity. Use info to discover the actual port.
 # Errors: Configuration, unavailable H3 module, bind or factory failure.
 # Side effects: Owns the application, listener and any requested executor.
@@ -108,6 +113,7 @@ proc ::tclllama::server::start {{settings {}} {factoryCmd ::tclllama::server::cr
 
     # --- P1. Prepare the application with bounded HTTP ingress
     set config [config::effective $settings]
+    set service server[incr serial]
     if {![llength [::info commands ::tclllama::http::abortSocket]]} {
         return -code error -errorcode {SERVER H3 UNAVAILABLE} "H3 socket module is required"
     }
@@ -115,10 +121,29 @@ proc ::tclllama::server::start {{settings {}} {factoryCmd ::tclllama::server::cr
     dict set http header [dict get $config headerBytes]
     dict set http body [dict get $config bodyBytes]
     set serving [expr {[llength [dict get $config models]] > 0}]
-    set routing {}
+    set adminStore [administration::configure $config admin]
+    set writeStore [administration::configure $config write]
+    set pullSources [pull::configure [dict get $config pullSources]]
+    set pushStore {}
+    if {[dict get $config pushDestinations] ne {}} {
+        set pushStore [administration::configure $config push]
+    }
+    set pushDestinations [pull::configure [dict get $config pushDestinations] push]
+    set catalogOwners [expr {($adminStore ne {}) + ($writeStore ne {} || $pushStore ne {})}]
     set appLimits {}
-    if {$serving} {
+    set slots [dict get $config executionSlots]
+    if {$serving || $catalogOwners} {
         package require -exact tclllama::execution::thread 0.1.0
+    }
+    if {$catalogOwners} {
+        set appLimits [dict remove $administration::RESPONSE_LIMITS depth]
+        set bytes [dict get $appLimits responseBytes]
+        dict set http responseBody $bytes
+        dict set http output [expr {$bytes + 2048}]
+        set slots [expr {min(4096, $slots + $catalogOwners - !$serving)}]
+    }
+    set routing {}
+    if {$serving} {
         set routing [inference::configure $config]
         dict set http responseMs [dict get $config inferenceMs]
         dict set http streamMs [dict get $config inferenceMs]
@@ -129,9 +154,11 @@ proc ::tclllama::server::start {{settings {}} {factoryCmd ::tclllama::server::cr
             dict set appLimits requestBytes [expr {max(8192, [dict get $config bodyBytes])}]
         }
     }
+    if {$writeStore ne {}} {
+        dict set http blobIngress [administration::uploadProfile $service $config]
+    }
     set app [::tclllama::application::create [dict create http $http limits $appLimits \
-        executionSlots [dict get $config executionSlots]]]
-    set service server[incr serial]
+        executionSlots $slots]]
 
     # --- P2. Bind the listener before allocating worker resources
     set executor {}
@@ -148,16 +175,40 @@ proc ::tclllama::server::start {{settings {}} {factoryCmd ::tclllama::server::cr
                 inference::route $app $service $operation
             }
         }
+        set extraOwners {}
+        if {$adminStore ne {}} {
+            administration::routes $app $service
+            dict set extraOwners administration [administration::owner administration]
+        }
+        if {$writeStore ne {}} {
+            administration::writeRoutes $app $service $config
+            if {[dict size $pullSources]} {
+                pull::route $app $service $config
+            }
+        }
+        if {$pushStore ne {}} {
+            push::route $app $service $config
+        }
+        if {$writeStore ne {} || $pushStore ne {}} {
+            dict set extraOwners mutation [administration::owner mutation]
+        }
         ::tclllama::application::start $app
         set workers [dict get $config workers]
-        if {$workers} {
+        if {$workers || $catalogOwners} {
             set limits [dict filter $config key queueCount queueBytes]
             dict set limits cancelMilliseconds [dict get $config cancelMs]
             dict set limits releaseMilliseconds [dict get $config releaseMs]
+            if {$catalogOwners} {
+                dict set limits requestBytes 32768
+                dict set limits resultBytes 32768
+            }
             if {$serving} {
                 dict set limits requestBytes [expr {[dict get $routing visual] ? 98304 : 32768}]
                 dict set limits resourcePolicy [dict get $routing policy]
-                set executor [::tclllama::execution::thread::create [dict get $routing owners] $limits]
+                set owners [dict merge [dict get $routing owners] $extraOwners]
+                set executor [::tclllama::execution::thread::create $owners $limits]
+            } elseif {$catalogOwners} {
+                set executor [{*}$factoryCmd $workers $limits $extraOwners]
             } else {
                 set executor [{*}$factoryCmd $workers $limits]
             }
@@ -174,7 +225,9 @@ proc ::tclllama::server::start {{settings {}} {factoryCmd ::tclllama::server::cr
         set models [dict get $routing models]
     }
     set instances($service) [dict create app $app executor $executor settings $config \
-        models $models jobId 0 state running reason {} deadline 0]
+        models $models adminStore $adminStore writeStore $writeStore \
+        pullSources $pullSources pushStore $pushStore pushDestinations $pushDestinations \
+        jobId 0 state running reason {} deadline 0]
     return $service
 }
 

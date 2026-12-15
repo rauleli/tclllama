@@ -12,8 +12,8 @@
 # ------------------------------------------------------------------------
 # Public API:
 # ------------------------------------------------------------------------
-#    The child interpreter exposes checkpoint and emit as documented in
-#    EXECUTION.md. This file has no direct caller entry point.
+#    The child interpreter exposes checkpoint and emit. Disposable producers
+#    also have beginEffect. See EXECUTION.md for producer contracts.
 # ------------------------------------------------------------------------
 # Dependencies:
 # ------------------------------------------------------------------------
@@ -211,19 +211,24 @@ proc ::tclllama::execution::thread::owner::frame {type stamp {fields {}}} {
 ##########
 # ::tclllama::execution::thread::owner::checkpoint
 #
-# Description: Observe the shared cancellation latch and the run deadline.
-# Syntax: checkpoint
-# Arguments: None.
+# Description: Observe cancellation and the run deadline before a local effect.
+# Syntax: checkpoint ?observeEffect?
+# Arguments: observeEffect - Report cancellation or deadline during an effect without
+#    making the result sticky. The caller then classifies the effect it witnessed.
 # Returns: Empty string if execution may continue.
 # Errors: EXECUTION PRODUCER CANCEL once cancellation is observed, then sticky.
-# Side effects: Publishes at most one cancelSeen frame.
+# Side effects: Publishes at most one cancelSeen frame before beginEffect.
 # Execution cycle: Synchronous alias called from the producer or its wrapper.
 #    It reads shared state directly while the owner event loop is busy.
 # Example: ::tclllama::execution::checkpoint
 ##########
-proc ::tclllama::execution::thread::owner::checkpoint {} {
+proc ::tclllama::execution::thread::owner::checkpoint {{observeEffect 0}} {
     variable mailbox
     variable context
+    set effect [dict exists $context effect]
+    if {$effect && !$observeEffect} {
+        return
+    }
     set reason [dict get $context cancelled]
     if {$reason eq {}} {
         set reason [tsv::get $mailbox cancel]
@@ -234,11 +239,30 @@ proc ::tclllama::execution::thread::owner::checkpoint {} {
         if {$reason eq {}} {
             set reason runDeadline
         }
-        dict set context cancelled $reason
-        set event [frame cancelSeen [::tclllama::execution::now] [dict create reason $reason]]
-        tsv::set $mailbox cancelSeen [list $event]
+        if {!$effect} {
+            dict set context cancelled $reason
+            set event [frame cancelSeen [::tclllama::execution::now] [dict create reason $reason]]
+            tsv::set $mailbox cancelSeen [list $event]
+        }
     }
     throw {EXECUTION PRODUCER CANCEL} $reason
+}
+
+##########
+# ::tclllama::execution::thread::owner::beginEffect
+#
+# Description: Close the cancellation window before an irreversible local operation.
+# Syntax: beginEffect
+# Arguments: None.
+# Returns: Empty string.
+# Errors: EXECUTION PRODUCER CANCEL if cancellation is already observable.
+# Side effects: Leaves subsequent completion classification to the disposable producer.
+# Execution cycle: Synchronous alias. The supervisor still enforces retirement deadlines.
+proc ::tclllama::execution::thread::owner::beginEffect {} {
+    variable context
+    checkpoint
+    dict set context effect 1
+    return {}
 }
 
 ##########
@@ -343,6 +367,7 @@ proc ::tclllama::execution::thread::owner::produce {child request} {
         interp eval $child {namespace eval ::tclllama::execution {}}
         interp alias $child ::tclllama::execution::checkpoint {} [namespace current]::checkpoint
         interp alias $child ::tclllama::execution::emit {} [namespace current]::emit
+        interp alias $child ::tclllama::execution::beginEffect {} [namespace current]::beginEffect
     } else {
         lassign $ownerIdentity owner generation
         set token [dict create owner $owner generation $generation \

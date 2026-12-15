@@ -33,6 +33,9 @@ namespace eval ::registryWire {
     variable body {}
     variable framing {}
     variable idleTimer {}
+    variable checkpointTimer {}
+    variable tlsCmd {}
+    variable responseHeads {}
 }
 
 # No HTTP proxy state, cookies, debugging or connection pool is inherited.
@@ -49,8 +52,87 @@ namespace eval ::registryWire {
 # Side effects: Registers the secure HTTP socket constructor.
 proc ::registryWire::https {trustPath} {
     package require tls 1.7.22
-    ::http::register https 443 [list ::tclllamaRegistryTls::secureSocket $trustPath]
+    variable tlsCmd [list ::tclllamaRegistryTls::secureSocket $trustPath]
+    ::http::register https 443 $tlsCmd
     return {}
+}
+
+##########
+# ::registryWire::boundedDial
+#
+# Description: Install a response-head guard above a connected TCP or TLS driver.
+# Syntax: boundedDial dialCmd ?socketOption ...? host port
+# Arguments: dialCmd - Original trusted socket prefix; args - Tcl HTTP socket arguments.
+# Returns: Configured channel, owned by the HTTP token after return.
+# Errors: Propagates dial and transform errors after closing any unclaimed channel.
+# Side effects: Opens a socket and installs one read transform.
+# Execution cycle: Called by Tcl HTTP once per direct checked connection.
+proc ::registryWire::boundedDial {dialCmd args} {
+    set channel [{*}$dialCmd {*}$args]
+    try {
+        chan push $channel ::registryWire::headGuard
+    } on error {message details} {
+        close $channel
+        return -options $details $message
+    }
+    return $channel
+}
+
+##########
+# ::registryWire::headGuard
+#
+# Description: Admit one canonical final HTTP head before passing body bytes through.
+# Syntax: headGuard method handle ?data?
+# Arguments: method, handle - Tcl reflected transform operation and identity;
+#    args - Initialization mode or a binary read fragment.
+# Returns: Supported operations on initialization, binary bytes on read or write, empty on finalization.
+# Errors: Records LENGTH or FRAMING and stops the transport before exposing an invalid head.
+# Side effects: Retains up to 32768 head octets in the operation-owned interpreter.
+# Processing flow: P1. Own the transform state. P2. Bound and validate the head once.
+# Execution cycle: Tcl invokes this above the socket or TLS channel. After admission all
+#    subsequent reads pass through directly. Closing the channel retires partial state.
+proc ::registryWire::headGuard {method handle args} {
+    variable responseHeads
+    variable failure
+
+    # --- P1. Maintain one entry only while the head is incomplete
+    switch -- $method {
+        initialize {
+            dict set responseHeads $handle {}
+            return {initialize finalize read write}
+        }
+        finalize {
+            dict unset responseHeads $handle
+            return {}
+        }
+        write {return [lindex $args 0]}
+    }
+
+    # --- P2. Validate the complete head before passing it to Tcl HTTP
+    set data [lindex $args 0]
+    if {![dict exists $responseHeads $handle]} {
+        return $data
+    }
+    set partial [dict get $responseHeads $handle]
+    set previous [string length $partial]
+    append partial $data
+    set boundary [string first "\r\n\r\n" $partial [expr {max(0, $previous - 3)}]]
+    if {$boundary + 4 > 32768 || ($boundary < 0 && [string length $partial] >= 32768)} {
+        set failure LENGTH
+        error "registry response head exceeds its limit"
+    }
+    if {$boundary < 0} {
+        dict set responseHeads $handle $partial
+        return {}
+    }
+    set head [string range $partial 0 [expr {$boundary - 1}]]
+    if {![regexp {^HTTP/1\.[01] [2-5][0-9]{2}( |\r\n|$)} $head] ||
+        [regexp {[\r\n]} [string map [list \r\n {}] $head]]} {
+        set failure FRAMING
+        error "invalid registry response head"
+    }
+    dict unset responseHeads $handle
+    return [binary format a* $partial]
 }
 
 ##########
@@ -183,6 +265,29 @@ proc ::registryWire::uploadStart {} {
 }
 
 ##########
+# ::registryWire::pollCancellation
+#
+# Description: Cancel one asynchronous HTTP request when the caller revokes work.
+# Syntax: pollCancellation token
+# Arguments: token - Active private Tcl HTTP token.
+# Returns: Empty string.
+# Errors: A checkpoint error maps to the fixed PULL CANCELLED disposition.
+# Side effects: Resets the token or schedules its next checkpoint.
+# Execution cycle: Every 25 ms while the wire event loop is waiting. Request cleanup
+#    cancels the one outstanding timer before deleting the token.
+proc ::registryWire::pollCancellation {token} {
+    variable checkpointTimer {}
+    variable failure
+    if {[catch {::registryCheckpoint}]} {
+        set failure {PULL CANCELLED}
+        ::http::reset $token cancelled
+    } else {
+        set checkpointTimer [after 25 [list ::registryWire::pollCancellation $token]]
+    }
+    return {}
+}
+
+##########
 # ::registryWire::request
 #
 # Description: Send one request, returning only structured responses or fixed failure symbols.
@@ -192,7 +297,8 @@ proc ::registryWire::uploadStart {} {
 #    stream - Stream the GET body through an alias.
 # Returns: An error symbol or a dictionary containing status, headers, body and byte count.
 # Errors: No raw exception details leave the transport.
-# Side effects: Owns and cleans a Tcl HTTP token. Rewinds the shared upload channel.
+# Side effects: Owns and cleans a Tcl HTTP token and any checkpoint timer.
+#    Rewinds the shared upload channel when supplied.
 proc ::registryWire::request {method url headers channel payload timeout limit stream} {
     set ::tclllamaRegistryTls::failed 0
     variable failure {}
@@ -200,6 +306,8 @@ proc ::registryWire::request {method url headers channel payload timeout limit s
     variable body {}
     variable framing {}
     variable idleTimer {}
+    variable checkpointTimer {}
+    variable tlsCmd
 
     set token {}
     try {
@@ -214,11 +322,23 @@ proc ::registryWire::request {method url headers channel payload timeout limit s
         } elseif {$method eq {POST}} {
             lappend headers Content-Length 0
         }
+        set polling [expr {[namespace which ::registryCheckpoint] ne {}}]
+        if {$polling} {
+            ::http::register http 80 [list ::registryWire::boundedDial ::socket]
+            if {$tlsCmd ne {}} {
+                ::http::register https 443 [list ::registryWire::boundedDial $tlsCmd]
+            }
+            lappend flags -command ::list
+        }
         set token [::http::geturl $url -method $method -validate [expr {$method eq {HEAD}}] \
             -keepalive 0 -binary 1 \
             -timeout $timeout -headers [linsert $headers 0 Accept-Encoding identity] \
             -handler [list ::registryWire::receive $method $limit $stream \
                 [expr {min($timeout, 30000)}]] {*}$flags]
+        if {$polling} {
+            pollCancellation $token
+            ::http::wait $token
+        }
         if {$failure ne {}} {
             return [list $failure]
         }
@@ -243,6 +363,7 @@ proc ::registryWire::request {method url headers channel payload timeout limit s
         return [list [expr {$::tclllamaRegistryTls::failed ? {TLS} : {TRANSPORT}}]]
     } finally {
         after cancel $idleTimer
+        after cancel $checkpointTimer
         if {$token ne {}} {
             catch {::http::cleanup $token}
         }
