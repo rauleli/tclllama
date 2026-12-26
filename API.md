@@ -2,6 +2,119 @@
 
 Current command and behavior reference for the `tclllama` Tcl extension.
 
+## Optional execution profiles (Tcl 8.6)
+
+`package require tclllama::profile` loads a standalone Tcl script at the
+project package version. It needs only the Tcl core. Loading it does not
+load the binding, inspect a model, start a server or enumerate devices.
+An execution profile is an ordinary flat Tcl dictionary. The caller owns
+all values and can use `dict create`, `dict merge`, `dict set` and
+`dict remove` directly. The five commands live in `::tclllama::profile`.
+
+```tcl
+package require tclllama::profile
+namespace import ::tclllama::profile::*
+set base [dict create n_gpu_layers 0 load_mode 1 n_threads 4 n_ctx 4096]
+set small [dict merge $base {n_batch 128 n_ubatch 32}]
+set bounded [limit $small {n_threads 2 n_threads_batch 1} clamp]
+set loadOptions [resolve $bounded model_load]
+set contextOptions [resolve $bounded context_create]
+# With the binding loaded separately and path set by the application:
+# set model [llama::model_load $path -options $loadOptions]
+# set ctx [llama::context_create $model [dict get $bounded n_ctx] -options $contextOptions]
+```
+
+### Dictionary contract
+
+- `check profile` checks dictionary form and key ownership and returns the
+  supplied entries in the order below. Ordinary Tcl dictionary semantics
+  apply, including the last value for a repeated key. Values remain opaque.
+  The native call validates ranges, combinations and backend support.
+- `targets` lists six exact names in the order below.
+- `resolve profile target` checks the whole profile and returns the subset
+  for the target's **options dictionary**. Known keys outside its scope are
+  omitted. The result contains neither `-options` nor positional arguments.
+  An empty projection is an empty dictionary. Merge operation-specific
+  inputs (e.g. plan `max_tokens`, FIM sampling, embedding pooling) separately.
+  Do not override bounded resources when adding operation arguments.
+- `identity profile` returns the model-load portion in canonical order
+  except for `check_tensors`, a verification step. The file digest, size and
+  recipe tag remain the caller's responsibility. Values, including ordered
+  device and override lists, retain their original representations.
+  Explicit CPU recipes yield exactly `n_gpu_layers 0 load_mode 0` (read) or
+  `n_gpu_layers 0 load_mode 1` (mapped) regardless of insertion order.
+  Missing keys stay absent. No defaults or device aliases are synthesized.
+
+| Target | Profile resources projected |
+|---|---|
+| `model_load` | Model keys, including `check_tensors` |
+| `context_create` | Shared counters and context keys, plus `sequence_sampling` |
+| `embedding_context_create` | Shared counters and context keys |
+| `generate_plan` | `n_ctx` and shared counters |
+| `fim_generate` | `n_ctx` and shared counters for `llama::fim generate` |
+| `projector_open` | `projector_threads` translated to `threads` |
+
+The canonical vocabulary, in order, is:
+
+1. Model: `n_gpu_layers load_mode main_gpu split_mode devices tensor_split
+   kv_overrides lazy_mode use_extra_bufts no_host load_mtp check_tensors`.
+2. Capacity: `n_ctx`. Pass it positionally for both context constructors.
+3. Shared counters: `n_batch n_ubatch n_threads n_threads_batch`.
+4. Context: `n_seq_max`, then the decoder-only `sequence_sampling`, then
+   `offload_kqv flash_attn flash_attn_type type_k type_v no_perf op_offload
+   swa_full kv_unified n_outputs_max n_outputs_max_per_seq rope_scaling_type
+   rope_freq_base rope_freq_scale yarn_ext_factor yarn_attn_factor
+   yarn_beta_fast yarn_beta_slow yarn_orig_ctx`.
+5. Projector: `projector_threads`.
+
+An execution profile is distinct from a resident accounting estimate
+and the version tag on a weight recipe. It describes requested resources.
+Use native inspection for effective settings. Availability of a projection
+is independent of the features compiled into a binding.
+
+### Resource policy
+
+`limit requested ceiling ?mode?` checks both dictionaries and returns a
+canonical request. The default mode `reject` fails on excess. Only explicit
+`clamp` reduces counts. The original values remain available to the caller.
+An ordered ceiling is a strict Tcl integer, even for a key absent from the
+request. Ordered counts must be positive when compared. Their native upper
+ranges still apply at the destination.
+
+- Ordered counts are `n_ctx n_batch n_ubatch n_threads n_threads_batch
+  n_seq_max projector_threads`. `n_gpu_layers` additionally allows zero.
+  A request of -1 means automatic offload. Against any finite layer ceiling
+  it exceeds the budget, so rejection or replacement by that ceiling applies.
+  A negative ceiling is always invalid.
+- All remaining keys lack a supported ceiling order. These include numerically
+  encoded modes, flags, device indices, structured lists, cache types, scaling
+  parameters and output options with engine-dependent zero semantics.
+  Supplying one as a ceiling fails even if the corresponding request is absent.
+- Partial policies leave uncapped values alone, subject to the dependencies
+  below. Omitted requests stay omitted. An application enforcing a hard
+  budget must merge explicit defaults before calling `limit` (especially
+  `n_gpu_layers 0` for CPU). A ceiling alone never supplies a native default.
+- Plan and FIM inherit a missing `n_threads_batch` from `n_threads`.
+  After bounding the latter, an explicit batch-thread cap also applies to
+  the inherited count. Clamping writes a separate batch count only when
+  needed. Explicit counts are independent. For direct contexts, specify
+  both to control both native thread pools.
+- With explicit `n_batch`, the resulting batch bounds both `n_ubatch` and
+  `n_seq_max`. A positive `n_outputs_max` must also fit the batch and
+  bounds the sequence count. Zero follows the batch. Reducing the sequence
+  count to one while sequence sampling is enabled fails even in clamp mode.
+  Embed-specific capacity, omitted engine defaults and other cross-option
+  checks remain binding responsibilities.
+
+For example, `limit {n_batch 128 n_ubatch 32 n_seq_max 4} {n_batch 2} clamp`
+returns `n_batch 2 n_ubatch 2 n_seq_max 2`. The same call without `clamp`
+raises an error with `-errorcode {TCLLLAMA PROFILE LIMIT n_batch}`.
+
+Errors start with `TCLLLAMA PROFILE` and end with `FORM` (bad dictionary),
+`KEY key` (unknown key), `TARGET target`, `MODE`, `CEILING key` (unsupported
+or invalid ceiling), `VALUE key` (invalid compared request) or `LIMIT key`
+(excess or incompatible reduction).
+
 ## Handle lifecycle (current implementation)
 
 ### Backend and device discovery

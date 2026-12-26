@@ -35,6 +35,7 @@ namespace eval ::registryWire {
     variable idleTimer {}
     variable checkpointTimer {}
     variable tlsCmd {}
+    variable readLimits {idle 30000 block 65536}
     variable responseHeads {}
 }
 
@@ -45,14 +46,17 @@ namespace eval ::registryWire {
 # ::registryWire::https
 #
 # Description: Configure HTTPS only in this interpreter.
-# Syntax: ::registryWire::https trustPath
-# Arguments: trustPath - Explicit readable CA bundle.
+# Syntax: ::registryWire::https trustPath ?peer?
+# Arguments: trustPath - Explicit readable CA bundle. peer - Optional storage dial binding.
 # Returns: Empty string.
 # Errors: Missing TLS support.
 # Side effects: Registers the secure HTTP socket constructor.
-proc ::registryWire::https {trustPath} {
+proc ::registryWire::https {trustPath {peer {}}} {
     package require tls 1.7.22
     variable tlsCmd [list ::tclllamaRegistryTls::secureSocket $trustPath]
+    if {$peer ne {}} {
+        lappend tlsCmd -peer $peer
+    }
     ::http::register https 443 $tlsCmd
     return {}
 }
@@ -203,7 +207,8 @@ proc ::registryWire::receive {method limit stream idleTimeout socket token} {
         }
         set framing [list $length]
     }
-    set data [read $socket [expr {min(65536, $limit - $bytes + 1)}]]
+    variable readLimits
+    set data [read $socket [expr {min([dict get $readLimits block], $limit - $bytes + 1)}]]
     set length [string length $data]
     incr bytes $length
     if {$bytes > $limit} {
@@ -308,6 +313,7 @@ proc ::registryWire::request {method url headers channel payload timeout limit s
     variable idleTimer {}
     variable checkpointTimer {}
     variable tlsCmd
+    variable readLimits
 
     set token {}
     try {
@@ -323,7 +329,9 @@ proc ::registryWire::request {method url headers channel payload timeout limit s
             lappend headers Content-Length 0
         }
         set polling [expr {[namespace which ::registryCheckpoint] ne {}}]
-        if {$polling} {
+        set initial [expr {$method eq "GET" && $stream && [dict exists $readLimits initial]}]
+        set idle [expr {min($timeout, [dict get $readLimits idle])}]
+        if {$polling || $initial} {
             ::http::register http 80 [list ::registryWire::boundedDial ::socket]
             if {$tlsCmd ne {}} {
                 ::http::register https 443 [list ::registryWire::boundedDial $tlsCmd]
@@ -333,10 +341,15 @@ proc ::registryWire::request {method url headers channel payload timeout limit s
         set token [::http::geturl $url -method $method -validate [expr {$method eq {HEAD}}] \
             -keepalive 0 -binary 1 \
             -timeout $timeout -headers [linsert $headers 0 Accept-Encoding identity] \
-            -handler [list ::registryWire::receive $method $limit $stream \
-                [expr {min($timeout, 30000)}]] {*}$flags]
-        if {$polling} {
-            pollCancellation $token
+            -handler [list ::registryWire::receive $method $limit $stream $idle] {*}$flags]
+        if {$polling || $initial} {
+            # An explicit idle budget also covers waiting for the first GET body block.
+            if {$initial && $idleTimer eq {}} {
+                set idleTimer [after $idle [list ::http::reset $token timeout]]
+            }
+            if {$polling} {
+                pollCancellation $token
+            }
             ::http::wait $token
         }
         if {$failure ne {}} {

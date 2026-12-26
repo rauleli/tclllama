@@ -188,7 +188,9 @@ proc ::tclllama::application::route {app method target handlerCmd {options {}}} 
     set route [schema::options \
         {body none schema {} validateCmd {} limits {} requestValues {} responseMs {}} $options]
     set deadline [dict get $route responseMs]
-    if {$deadline ne {} && (![regexp {^[1-9][0-9]{0,5}$} $deadline] || $deadline > 121000)} {
+    # Only the administrative pull route can reserve a day plus the delivery margin.
+    set maximumMs [expr {$method eq "POST" && $target eq "/api/pull" ? 86401000 : 121000}]
+    if {$deadline ne {} && (![regexp {^[1-9][0-9]{0,7}$} $deadline] || $deadline > $maximumMs)} {
         error "invalid route response deadline"
     }
     set body [dict get $route body]

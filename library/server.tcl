@@ -147,9 +147,12 @@ proc ::tclllama::server::start {{settings {}} {factoryCmd ::tclllama::server::cr
         set routing [inference::configure $config]
         dict set http responseMs [dict get $config inferenceMs]
         dict set http streamMs [dict get $config inferenceMs]
-        dict set http responseBody 100352
-        dict set http output 102400
-        set appLimits {recordBytes 100352 responseBytes 100352 values 1552}
+        set textResult [::tclllama::execution::native::resultLimit [dict get $config textMaxTokens]]
+        # Bound fixed JSON escaping separately from X1 delta credit and queue capacity.
+        set response [expr {6 * $textResult + 2048}]
+        dict set http responseBody $response
+        dict set http output [expr {$response + 2048}]
+        set appLimits [dict create recordBytes $response responseBytes $response values 1552]
         if {[dict get $routing visual]} {
             dict set appLimits requestBytes [expr {max(8192, [dict get $config bodyBytes])}]
         }
@@ -204,6 +207,7 @@ proc ::tclllama::server::start {{settings {}} {factoryCmd ::tclllama::server::cr
             }
             if {$serving} {
                 dict set limits requestBytes [expr {[dict get $routing visual] ? 98304 : 32768}]
+                dict set limits resultBytes [expr {max($textResult, $catalogOwners ? 32768 : 16384)}]
                 dict set limits resourcePolicy [dict get $routing policy]
                 set owners [dict merge [dict get $routing owners] $extraOwners]
                 set executor [::tclllama::execution::thread::create $owners $limits]

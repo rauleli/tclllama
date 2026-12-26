@@ -224,102 +224,59 @@ test registry-2.3 {invalid references and digests are rejected} -body {
         [catch {::ollama_registry::download_blob owner/model sha256:../escape 1}]
 } -result {1 1 1 1}
 
-# Capture the requested owner-qualified URL path and assert the completed model entry is saved
-# under that owner.
+# Exercise the real staging, hashing, redirect and retry loops offline.
+::ollama_registry::loadCatalog
+set ::ollama_registry::registry_scheme http
+set ::ollama_registry::registry_host 127.0.0.1:1
+set ::ollama_registry::retry_delay 0
+set ::ollama_registry::max_retries 1
+rename ::tclllama::catalog::remote::request ::registryRealRequest
+
+##########
+# ::tclllama::catalog::remote::request
+#
+# Description: Supply controlled responses at the shared request boundary.
+# Syntax: request clientName method suffix settings
+# Arguments: Same as the registry client GET.
+# Returns: Simulated HTTP response dictionary.
+# Errors: Injected transfer error or unexpected request.
+# Side effects: Records paths and feeds the actual stage sink.
+proc ::tclllama::catalog::remote::request {clientName method suffix settings} {
+    lappend ::requests $suffix
+    set step [lindex $::plan 0]
+    set ::plan [lrange $::plan 1 end]
+    switch -- $step {
+        failure {
+            return -code error -errorcode {OFFLINE TRANSFER FAILED} \
+                -errorinfo {synthetic transfer stack} "synthetic transfer failure"
+        }
+        302 {return [dict create status 302 headers {Location /final}]}
+        404 - 503 {return [dict create status $step]}
+        manifest {set bytes $::registryTestManifestBody}
+        blob {set bytes $::registryTestPayload}
+        default {error "unexpected GET"}
+    }
+    set size [string length $bytes]
+    {*}[dict get $settings sink] $bytes $size
+    return [dict create status 200 bytes $size]
+}
+
 test registry-2.4 {manifest requests preserve owner namespace} -body {
-    rename ::ollama_registry::http_get ::ollama_registry::http_get_original
-    ##########
-    # ::ollama_registry::http_get
-    #
-    # Description:
-    #    Record a manifest request and supply a fixed JSON body.
-    #
-    # Syntax:
-    #    ::ollama_registry::http_get path ?arg ...?
-    #
-    # Arguments:
-    #    path - Requested URL path.
-    #    args - Additional words, ignored.
-    #
-    # Returns:
-    #    JSON with schemaVersion and an empty layers array.
-    #
-    # Errors:
-    #    None expected for a valid invocation.
-    #
-    # Side effects:
-    #    Sets ::registryTestPath for the assertion. No network I/O.
-    #
-    # Execution cycle:
-    #    The case installs the replacement before invoking the registry operation, which calls it
-    #        synchronously. The case restores the original command in finally.
-    proc ::ollama_registry::http_get {path args} {
-        set ::registryTestPath $path
-        return {{"schemaVersion":2,"layers":[]}}
-    }
-    try {
-        ::ollama_registry::download_model owner/model:stable
-        list $::registryTestPath [file exists [file join $store manifests owner model stable]]
-    } finally {
-        rename ::ollama_registry::http_get {}
-        rename ::ollama_registry::http_get_original ::ollama_registry::http_get
-    }
+    set ::requests {}
+    set ::plan manifest
+    set ::registryTestManifestBody {{"schemaVersion":2,"layers":[]}}
+    ::ollama_registry::download_model owner/model:stable
+    list $::requests [file exists [file join $store manifests owner model stable]]
 } -result {/v2/owner/model/manifests/stable 1}
 
-# Return five synthetic bytes for a declared six and assert mismatch and removal of the new
-# file.
 test registry-2.5 {new blob with wrong declared size is removed} -body {
-    set bytes fresh
-    set digest [registryTestHash $bytes]
-    rename ::ollama_registry::http_download_file ::ollama_registry::http_download_original
-    ##########
-    # ::ollama_registry::http_download_file
-    #
-    # Description:
-    #    Write a synthetic transfer payload and report its size and digest.
-    #
-    # Syntax:
-    #    ::ollama_registry::http_download_file path destination ?arg ...?
-    #
-    # Arguments:
-    #    path - Registry path, ignored.
-    #    destination - Output filename.
-    #    args - Additional words, ignored.
-    #
-    # Returns:
-    #    List containing 5 and the hexadecimal SHA-256 of fresh.
-    #
-    # Errors:
-    #    Channel or digest errors propagate.
-    #
-    # Side effects:
-    #    Overwrites the destination in binary mode and closes it on normal completion. Performs no
-    #        network I/O and calls no progress prefix.
-    #
-    # Dependencies:
-    #    Tcllib registryTestHash and a writable fixture path.
-    #
-    # Execution cycle:
-    #    The case installs the replacement before invoking the registry operation, which calls it
-    #        synchronously. The case restores the original command in finally.
-    proc ::ollama_registry::http_download_file {path destination args} {
-        set f [open $destination wb]
-        puts -nonewline $f fresh
-        close $f
-        return [list 5 [registryTestHash fresh]]
-    }
-    try {
-        set status [catch {::ollama_registry::download_blob owner/model "sha256:$digest" 6} message]
-        list $status [string match {*size mismatch*} $message] \
-            [file exists [file join $store blobs "sha256-$digest"]]
-    } finally {
-        rename ::ollama_registry::http_download_file {}
-        rename ::ollama_registry::http_download_original ::ollama_registry::http_download_file
-    }
-} -result {1 1 0}
+    set ::registryTestPayload fresh
+    set digest [registryTestHash fresh]
+    set ::plan blob
+    set status [catch {::ollama_registry::download_blob owner/model "sha256:$digest" 6} msg opt]
+    list $status [dict get $opt -errorcode] [file exists [file join $store blobs "sha256-$digest"]]
+} -result {1 {TCLLLAMA PULL LENGTH} 0}
 
-# Seed an older published model, then fail a new layer transfer. The previous manifest and blob
-# remain resolvable, the new manifest and blob remain unpublished, and the Tcl error options survive.
 test registry-3.1 {failed transfer preserves the prior publication and error options} -body {
     registryTestWriteManifest preserve latest $correctHash [string length $correctBytes]
     set oldPath [::ollama_registry::get_model_path preserve:latest]
@@ -328,81 +285,17 @@ test registry-3.1 {failed transfer preserves the prior publication and error opt
     set ::registryTestManifestBody [format \
         {{"schemaVersion":2,"layers":[{"digest":"sha256:%s","size":%d,"mediaType":"application/vnd.ollama.image.model"}]}} \
         $newHash [string length $newBytes]]
-    rename ::ollama_registry::http_get ::ollama_registry::http_get_original
-    rename ::ollama_registry::http_download_file ::ollama_registry::http_download_file_original
-    ##########
-    # ::ollama_registry::http_get
-    #
-    # Description:
-    #    Return a manifest body selected by the test case.
-    #
-    # Syntax:
-    #    ::ollama_registry::http_get path ?headers?
-    #
-    # Arguments:
-    #    path - Ignored registry-relative request path.
-    #    headers - Ignored optional headers.
-    #
-    # Returns:
-    #    The test case's synthetic manifest JSON.
-    #
-    # Errors:
-    #    None for the configured fixture.
-    #
-    # Side effects:
-    #    Reads registryTestManifestBody. Performs no network I/O.
-    proc ::ollama_registry::http_get {path {headers {}}} {
-        return $::registryTestManifestBody
-    }
-    ##########
-    # ::ollama_registry::http_download_file
-    #
-    # Description:
-    #    Fail the synthetic blob transfer with a distinctive Tcl error code.
-    #
-    # Syntax:
-    #    ::ollama_registry::http_download_file path destination ?progress_callback?
-    #
-    # Arguments:
-    #    path - Ignored registry-relative blob path.
-    #    destination - Temporary path selected by download_blob.
-    #    progress_callback - Ignored optional callback prefix.
-    #
-    # Returns:
-    #    No value; the configured transfer error is raised.
-    #
-    # Errors:
-    #    TCL_ERROR with error code OFFLINE TRANSFER FAILED.
-    #
-    # Side effects:
-    #    Performs no file or network I/O.
-    proc ::ollama_registry::http_download_file {path destination {progress_callback {}}} {
-        set options [dict create \
-            -code 1 \
-            -level 0 \
-            -errorcode {OFFLINE TRANSFER FAILED} \
-            -errorinfo {synthetic transfer stack}]
-        return -options $options "synthetic transfer failure"
-    }
-    try {
-        set code [catch {::ollama_registry::download_model preserve:latest} message options]
-        set newBlobPath [file join $store blobs "sha256-$newHash"]
-        set tempFiles [glob -nocomplain -directory [file join $store blobs] .blob-*]
-        list $code [dict get $options -errorcode] \
-            [expr {[string first {synthetic transfer stack} [dict get $options -errorinfo]] >= 0}] \
-            [expr {[::ollama_registry::get_model_path preserve:latest] eq $oldPath}] \
-            [expr {[file exists $newBlobPath] == 0}] [llength $tempFiles] \
-            [dict size $::ollama_registry::download_states]
-    } finally {
-        rename ::ollama_registry::http_get {}
-        rename ::ollama_registry::http_get_original ::ollama_registry::http_get
-        rename ::ollama_registry::http_download_file {}
-        rename ::ollama_registry::http_download_file_original ::ollama_registry::http_download_file
-    }
+    set ::plan {manifest failure}
+    set code [catch {::ollama_registry::download_model preserve:latest} message options]
+    set newBlobPath [file join $store blobs "sha256-$newHash"]
+    set tempFiles [glob -nocomplain -directory [file join $store blobs] .blob-*]
+    list $code [dict get $options -errorcode] \
+        [expr {[string first {synthetic transfer stack} [dict get $options -errorinfo]] >= 0}] \
+        [expr {[::ollama_registry::get_model_path preserve:latest] eq $oldPath}] \
+        [expr {[file exists $newBlobPath] == 0}] [llength $tempFiles] \
+        [dict size $::tclllama::catalog::PULLS]
 } -result [list 1 {OFFLINE TRANSFER FAILED} 1 1 1 0 0]
 
-# Complete a synthetic transfer and verify that blob and manifest become visible together only
-# after the temporary file has been closed and checked.
 test registry-3.2 {verified closed blob and manifest are atomically published} -body {
     set payload {verified bytes}
     set digest [registryTestHash $payload]
@@ -410,81 +303,20 @@ test registry-3.2 {verified closed blob and manifest are atomically published} -
     set ::registryTestManifestBody [format \
         {{"schemaVersion":2,"layers":[{"digest":"sha256:%s","size":%d,"mediaType":"application/vnd.ollama.image.model"}]}} \
         $digest [string length $payload]]
-    rename ::ollama_registry::http_get ::ollama_registry::http_get_original
-    rename ::ollama_registry::http_download_file ::ollama_registry::http_download_file_original
-    ##########
-    # ::ollama_registry::http_get
-    #
-    # Description:
-    #    Return the synthetic manifest selected by this test case.
-    #
-    # Syntax:
-    #    ::ollama_registry::http_get path ?headers?
-    #
-    # Arguments:
-    #    path - Ignored registry-relative request path.
-    #    headers - Ignored optional headers.
-    #
-    # Returns:
-    #    The test case's manifest JSON.
-    #
-    # Errors:
-    #    None for the configured fixture.
-    #
-    # Side effects:
-    #    Reads registryTestManifestBody. Performs no network I/O.
-    proc ::ollama_registry::http_get {path {headers {}}} {
-        return $::registryTestManifestBody
-    }
-    ##########
-    # ::ollama_registry::http_download_file
-    #
-    # Description:
-    #    Write the known payload to the selected temporary path.
-    #
-    # Syntax:
-    #    ::ollama_registry::http_download_file path destination ?progress_callback?
-    #
-    # Arguments:
-    #    path - Ignored registry-relative blob path.
-    #    destination - Temporary output path.
-    #    progress_callback - Ignored optional callback prefix.
-    #
-    # Returns:
-    #    Byte count and SHA-256 digest for the payload.
-    #
-    # Errors:
-    #    Tcl channel and digest errors propagate.
-    #
-    # Side effects:
-    #    Writes and closes a synthetic file. Performs no network I/O.
-    proc ::ollama_registry::http_download_file {path destination {progress_callback {}}} {
-        set channel [open $destination wb]
-        puts -nonewline $channel $::registryTestPayload
-        close $channel
-        return [list [string length $::registryTestPayload] [registryTestHash $::registryTestPayload]]
-    }
-    try {
-        set model [::ollama_registry::download_model complete:latest]
-        set blob [::ollama_registry::get_model_path complete:latest]
-        set channel [open $blob rb]
-        set stored [read $channel]
-        close $channel
-        set manifest [file exists [file join $store manifests library complete latest]]
-        set tempFiles [concat \
-            [glob -nocomplain -directory [file join $store blobs] .blob-*] \
-            [glob -nocomplain -directory [file join $store manifests library complete] .manifest-*]]
-        list $model [expr {$stored eq $payload}] $manifest [llength $tempFiles] \
-            [dict size $::ollama_registry::download_states]
-    } finally {
-        rename ::ollama_registry::http_get {}
-        rename ::ollama_registry::http_get_original ::ollama_registry::http_get
-        rename ::ollama_registry::http_download_file {}
-        rename ::ollama_registry::http_download_file_original ::ollama_registry::http_download_file
-    }
+    set ::plan {manifest blob}
+    set model [::ollama_registry::download_model complete:latest]
+    set blob [::ollama_registry::get_model_path complete:latest]
+    set channel [open $blob rb]
+    set stored [read $channel]
+    close $channel
+    set manifest [file exists [file join $store manifests library complete latest]]
+    set tempFiles [concat \
+        [glob -nocomplain -directory [file join $store blobs] .blob-*] \
+        [glob -nocomplain -directory [file join $store manifests library complete] .manifest-*]]
+    list $model [expr {$stored eq $payload}] $manifest [llength $tempFiles] \
+        [dict size $::tclllama::catalog::PULLS]
 } -result [list {complete latest} 1 1 0 0]
 
-# Validate absolute and relative redirect resolution without opening network connections.
 test registry-3.3 {redirect targets resolve against the active URL and reject unsafe schemes} -body {
     list \
         [::ollama_registry::resolve_redirect_url https://registry.example/v2/model/blobs/sha256:x ../content] \
@@ -493,300 +325,24 @@ test registry-3.3 {redirect targets resolve against the active URL and reject un
         [catch {::ollama_registry::resolve_redirect_url https://registry.example/v2/model ftp://cdn.example/blob}]
 } -result {https://registry.example/v2/model/content https://cdn.example/blob 1 1}
 
-# Exercise redirect handling with synthetic HTTP tokens and verify that every token and output
-# channel is retired before the next request.
-test registry-3.4 {redirect attempts resolve and clean every HTTP token and output channel} -body {
-    set ::registryTestHttpResponses [dict create \
-        token-1 [dict create status ok ncode 302 meta {Location /content}] \
-        token-2 [dict create status ok ncode 200 meta {}] \
-        token-3 [dict create status ok ncode 200 meta {}]]
-    set ::registryTestRequestUrls {}
-    set ::registryTestCleanedTokens {}
-    set ::registryTestHttpIndex 0
-    set ::registryTestFailClose 0
-    set ::registryTestFailCloseChannel ""
-    foreach command {geturl status ncode meta cleanup} {
-        rename ::http::$command ::registryTestOriginalHttp$command
-    }
-    rename ::close ::registryTestOriginalClose
-    ##########
-    # ::close
-    #
-    # Description:
-    #    Close channels normally and inject one selected output close failure.
-    #
-    # Syntax:
-    #    close channel
-    #
-    # Arguments:
-    #    channel - Tcl channel to close.
-    #
-    # Returns:
-    #    The result of the original close command when no failure is injected.
-    #
-    # Errors:
-    #    TCL_ERROR with OFFLINE OUTPUT CLOSE for the selected channel; original close errors
-    #        otherwise propagate with their Tcl options.
-    #
-    # Side effects:
-    #    Closes channel through the original command and may inject a post-close error.
-    proc ::close {channel} {
-        set code [catch {::registryTestOriginalClose $channel} result options]
-        if {$code != 0} {
-            return -options $options $result
-        }
-        if {$::registryTestFailClose && $channel eq $::registryTestFailCloseChannel} {
-            return -code error -errorcode {OFFLINE OUTPUT CLOSE} "synthetic output close failure"
-        }
-        return $result
-    }
-    ##########
-    # ::http::geturl
-    #
-    # Description:
-    #    Return one synthetic HTTP token and record its requested URL.
-    #
-    # Syntax:
-    #    ::http::geturl url ?option value ...?
-    #
-    # Arguments:
-    #    url - Requested URL.
-    #    option/value - Ignored HTTP options.
-    #
-    # Returns:
-    #    The next token from registryTestHttpResponses.
-    #
-    # Errors:
-    #    Tcl dictionary errors propagate if the fixture is exhausted.
-    #
-    # Side effects:
-    #    Advances registryTestHttpIndex and records url. When configured, captures the output
-    #        channel from the handler prefix for close-failure injection. Performs no network I/O.
-    proc ::http::geturl {url args} {
-        incr ::registryTestHttpIndex
-        lappend ::registryTestRequestUrls $url
-        if {$::registryTestFailClose} {
-            set handlerIndex [lsearch -exact $args -handler]
-            set handlerPrefix [lindex $args [expr {$handlerIndex + 1}]]
-            set stateId [lindex $handlerPrefix 1]
-            set ::registryTestFailCloseChannel \
-                [::ollama_registry::get_download_state $stateId fd]
-        }
-        return token-$::registryTestHttpIndex
-    }
-    ##########
-    # ::http::status
-    #
-    # Description:
-    #    Read the transport status for a synthetic token.
-    #
-    # Syntax:
-    #    ::http::status token
-    #
-    # Arguments:
-    #    token - Synthetic HTTP token.
-    #
-    # Returns:
-    #    The configured transport status.
-    #
-    # Errors:
-    #    Tcl dictionary errors propagate for an unknown token.
-    #
-    # Side effects:
-    #    None.
-    proc ::http::status {token} {
-        return [dict get $::registryTestHttpResponses $token status]
-    }
-    ##########
-    # ::http::ncode
-    #
-    # Description:
-    #    Read the HTTP response code for a synthetic token.
-    #
-    # Syntax:
-    #    ::http::ncode token
-    #
-    # Arguments:
-    #    token - Synthetic HTTP token.
-    #
-    # Returns:
-    #    The configured response code.
-    #
-    # Errors:
-    #    Tcl dictionary errors propagate for an unknown token.
-    #
-    # Side effects:
-    #    None.
-    proc ::http::ncode {token} {
-        return [dict get $::registryTestHttpResponses $token ncode]
-    }
-    ##########
-    # ::http::meta
-    #
-    # Description:
-    #    Read response metadata for a synthetic token.
-    #
-    # Syntax:
-    #    ::http::meta token
-    #
-    # Arguments:
-    #    token - Synthetic HTTP token.
-    #
-    # Returns:
-    #    The configured metadata dictionary.
-    #
-    # Errors:
-    #    Tcl dictionary errors propagate for an unknown token.
-    #
-    # Side effects:
-    #    None.
-    proc ::http::meta {token} {
-        return [dict get $::registryTestHttpResponses $token meta]
-    }
-    ##########
-    # ::http::cleanup
-    #
-    # Description:
-    #    Record disposal of a synthetic HTTP token.
-    #
-    # Syntax:
-    #    ::http::cleanup token
-    #
-    # Arguments:
-    #    token - Synthetic HTTP token.
-    #
-    # Returns:
-    #    Empty string.
-    #
-    # Errors:
-    #    None for the configured fixture.
-    #
-    # Side effects:
-    #    Appends token to registryTestCleanedTokens. Performs no network I/O.
-    proc ::http::cleanup {token} {
-        lappend ::registryTestCleanedTokens $token
-    }
-    set outputPath [file join $store blobs redirect-output]
-    set stateId [::ollama_registry::create_download_state $outputPath]
-    try {
-        set result [::ollama_registry::download_file_attempt \
-            https://registry.example/v2/model/blob $stateId {}]
-        set fd [::ollama_registry::get_download_state $stateId fd]
-        set hash [lindex $result 1]
-        ::ollama_registry::cleanup_download_state $stateId
-        set failedPath [file join $store blobs redirect-error-output]
-        set failedState [::ollama_registry::create_download_state $failedPath]
-        set ::registryTestFailClose 1
-        set failed [catch {
-            ::ollama_registry::download_file_attempt \
-                https://registry.example/v2/model/fail $failedState {}
-        } message options]
-        set failedFd [::ollama_registry::get_download_state $failedState fd]
-        ::ollama_registry::cleanup_download_state $failedState
-        set ::registryTestFailClose 0
-        list $::registryTestRequestUrls $::registryTestCleanedTokens $fd \
-            [file size $outputPath] [expr {$hash eq [registryTestHash {}]}] \
-            $failed [dict get $options -errorcode] \
-            [string match {*output close failure*} $message] $failedFd \
-            [dict size $::ollama_registry::download_states]
-    } finally {
-        if {[dict exists $::ollama_registry::download_states $stateId]} {
-            catch {::ollama_registry::cleanup_download_state $stateId}
-        }
-        if {[info exists failedState] && \
-            [dict exists $::ollama_registry::download_states $failedState]} {
-            catch {::ollama_registry::cleanup_download_state $failedState}
-        }
-        file delete -force $outputPath
-        file delete -force [file join $store blobs redirect-error-output]
-        foreach command {geturl status ncode meta cleanup} {
-            rename ::http::$command {}
-            rename ::registryTestOriginalHttp$command ::http::$command
-        }
-        rename ::close {}
-        rename ::registryTestOriginalClose ::close
-    }
-} -result [list \
-    [list https://registry.example/v2/model/blob \
-        https://registry.example/content https://registry.example/v2/model/fail] \
-    {token-1 token-2 token-3} {} 0 1 1 {OFFLINE OUTPUT CLOSE} 1 {} 0]
 
-# Exercise the retry wrapper with one transient offline failure, then verify final error options
-# and state disposal when its retry budget is exhausted.
-test registry-3.5 {download retries retire state and preserve the final Tcl error options} -body {
-    set oldRetries $::ollama_registry::max_retries
-    set oldDelay $::ollama_registry::retry_delay
-    set ::ollama_registry::max_retries 1
-    set ::ollama_registry::retry_delay 0
-    set ::registryTestAttemptCount 0
-    set ::registryTestAlwaysFail 0
-    set ::registryTestReturnEarly 0
-    rename ::ollama_registry::download_file_attempt \
-        ::ollama_registry::download_file_attempt_original
-    ##########
-    # ::ollama_registry::download_file_attempt
-    #
-    # Description:
-    #    Simulate one transient failure or a configured persistent failure.
-    #
-    # Syntax:
-    #    ::ollama_registry::download_file_attempt url state_id progress_callback
-    #
-    # Arguments:
-    #    url - Ignored registry URL.
-    #    state_id - Ignored synthetic attempt state.
-    #    progress_callback - Ignored optional callback prefix.
-    #
-    # Returns:
-    #    Zero bytes and the empty-content SHA-256 after the transient failure.
-    #
-    # Errors:
-    #    TCL_ERROR with distinct codes for transient and persistent failures, or a return
-    #        completion when configured by the test.
-    #
-    # Side effects:
-    #    Increments registryTestAttemptCount. Performs no network or file I/O.
-    proc ::ollama_registry::download_file_attempt {url state_id progress_callback} {
-        incr ::registryTestAttemptCount
-        if {$::registryTestAlwaysFail} {
-            return -code error -errorcode {OFFLINE FINAL FAILURE} "persistent transfer failure"
-        }
-        if {$::registryTestReturnEarly} {
-            return -code return "early transfer return"
-        }
-        if {$::registryTestAttemptCount == 1} {
-            return -code error -errorcode {OFFLINE RETRY ONCE} "transient transfer failure"
-        }
-        return [list 0 [registryTestHash {}]]
-    }
-    set target [file join $store blobs retry-output]
-    try {
-        set successfulResult [::ollama_registry::http_download_file /blob $target]
-        set successfulAttempts $::registryTestAttemptCount
-        set successfulStates [dict size $::ollama_registry::download_states]
-        set ::registryTestAttemptCount 0
-        set ::registryTestAlwaysFail 1
-        set ::ollama_registry::max_retries 0
-        set failed [catch {::ollama_registry::http_download_file /blob $target} message options]
-        set finalErrorCode [dict get $options -errorcode]
-        set ::registryTestAlwaysFail 0
-        set ::registryTestReturnEarly 1
-        set returned [catch {::ollama_registry::http_download_file /blob $target} returnMessage returnOptions]
-        list $successfulResult $successfulAttempts $successfulStates $failed \
-            $finalErrorCode $returned $returnMessage [dict size $::ollama_registry::download_states] \
-            [file exists $target]
-    } finally {
-        rename ::ollama_registry::download_file_attempt {}
-        rename ::ollama_registry::download_file_attempt_original \
-            ::ollama_registry::download_file_attempt
-        set ::ollama_registry::max_retries $oldRetries
-        set ::ollama_registry::retry_delay $oldDelay
-        file delete -force $target
-    }
-} -result [list [list 0 [registryTestHash {}]] 2 0 1 {OFFLINE FINAL FAILURE} \
-    0 {early transfer return} 0 0]
+test registry-3.4 {redirect releases channels and temporary stage} -body {
+    set before [lsort [chan names]]
+    set ::registryTestPayload redirect
+    set ::plan {302 blob}
+    set ::requests {}
+    ::ollama_registry::download_blob sample sha256:[registryTestHash redirect] 8
+    list [llength $::requests] [lindex $::requests end] [expr {$before eq [lsort [chan names]]}] \
+        [file exists [::tclllamaStoreTxn::pullStage $store]]
+} -result {2 /final 1 0}
 
-# Simulate a writer-only Tcllib package to prove that it is not accepted as a JSON parser.
+test registry-3.5 {retry only transient responses and preserve final error} -body {
+    set ::plan {503 404 blob}
+    set ::requests {}
+    catch {::ollama_registry::download_blob sample sha256:[registryTestHash retry] 5} msg options
+    list [llength $::requests] [dict get $options -errorcode] [dict size $::tclllama::catalog::PULLS]
+} -result {2 {TCLLLAMA PULL HTTP 404} 0}
+
 test registry-3.6 {json writer availability does not satisfy the json2dict dependency} -body {
     rename ::package ::registryTestPackage
     rename ::json::json2dict ::registryTestJson2dict
@@ -849,80 +405,29 @@ foreach {provider fast constraint init final} {
     tcllib 0 tcllibDigest ::sha2::SHA256Init ::sha2::SHA256Final
     native 1 nativeDigest ::sha256::init ::sha256::final
 } {
-    test registry-4.2-$provider {retire each actual digest and preserve transfer errors} \
+
+    test registry-4.2-$provider {balance real digest contexts across retry and redirect} \
         -constraints $constraint -body {
-        set ::registryDigestCreated 0
-        set ::registryDigestFinished 0
-        set ::registryDigestReply {302 200}
-        set ::registryDigestFailCleanup 0
-        set previous [list $::ollama_registry::use_fast_sha256 \
-            $::ollama_registry::max_retries $::ollama_registry::retry_delay]
-        set ::ollama_registry::use_fast_sha256 $fast
-        set ::ollama_registry::max_retries 1
-        set ::ollama_registry::retry_delay 0
-        foreach cmd {geturl status ncode meta cleanup} {
-            rename ::http::$cmd ::http::registryDigest_$cmd
-        }
-        rename $init ::registryDigestInit
-        rename $final ::registryDigestFinal
-        # Count real acquisitions and consuming finalizations. Inject cleanup failure
-        # only after the real finalizer has consumed its token.
-        proc $init {} {
-            set context [::registryDigestInit]
-            incr ::registryDigestCreated
-            return $context
-        }
-        proc $final {context} {
-            set value [::registryDigestFinal $context]
-            incr ::registryDigestFinished
-            if {$::registryDigestFailCleanup} {
-                return -code error -errorcode {OFFLINE DIGEST CLEANUP} {digest cleanup fixture}
-            }
-            return $value
-        }
-        proc ::http::geturl {url args} {
-            set reply [lindex $::registryDigestReply 0]
-            set ::registryDigestReply [lrange $::registryDigestReply 1 end]
-            if {$reply eq "error"} {
-                return -code error -errorcode {OFFLINE ORIGINAL TRANSFER} \
-                    -errorinfo {original HTTP error trace} {transfer fixture}
-            }
-            return $reply
-        }
-        proc ::http::status {token} {return ok}
-        proc ::http::ncode {token} {return $token}
-        proc ::http::meta {token} {return {Location /final}}
-        proc ::http::cleanup {token} {}
-        set target [file join $store blobs digest-output]
+        set ::started 0
+        set ::ended 0
+        set ::plan {503 302 blob}
+        set ::registryTestPayload contexts
+        set digest [registryTestHash contexts]
+        set startCmd [list apply {{cmd op} {incr ::started}}]
+        set endCmd [list apply {{cmd op} {incr ::ended}}]
+        trace add execution $init enter $startCmd
+        trace add execution $final enter $endCmd
         try {
-            set output [::ollama_registry::http_download_file /blob $target]
-            set balancedRedirect [list $::registryDigestCreated $::registryDigestFinished]
-            set ::registryDigestReply {404 200}
-            set retried [::ollama_registry::http_download_file /blob $target]
-            set balancedRetry [list $::registryDigestCreated $::registryDigestFinished]
-            set ::registryDigestReply {error error}
-            set ::registryDigestFailCleanup 1
-            set code [catch {::ollama_registry::http_download_file /blob $target} message options]
-            list [expr {$output eq $retried}] $balancedRedirect $balancedRetry $code $message \
-                [dict get $options -errorcode] \
-                [string match {original HTTP error trace*} [dict get $options -errorinfo]] \
-                $::registryDigestCreated $::registryDigestFinished \
-                [dict size $::ollama_registry::download_states] [file exists $target]
+            ::ollama_registry::download_blob sample sha256:$digest 8
+            list [expr {$::started >= 3}] [expr {$::started == $::ended}]
         } finally {
-            foreach cmd {geturl status ncode meta cleanup} {
-                rename ::http::$cmd {}
-                rename ::http::registryDigest_$cmd ::http::$cmd
-            }
-            rename $init {}
-            rename $final {}
-            rename ::registryDigestInit $init
-            rename ::registryDigestFinal $final
-            lassign $previous ::ollama_registry::use_fast_sha256 \
-                ::ollama_registry::max_retries ::ollama_registry::retry_delay
-            file delete $target
+            trace remove execution $init enter $startCmd
+            trace remove execution $final enter $endCmd
         }
-    } -result {1 {2 2} {4 4} 1 {transfer fixture} {OFFLINE ORIGINAL TRANSFER} 1 6 6 0 0}
+    } -result {1 1}
 }
+rename ::tclllama::catalog::remote::request {}
+rename ::registryRealRequest ::tclllama::catalog::remote::request
 
 test registry-4.3 {failed local verification retires its Tcllib context} \
     -constraints tcllibDigest -body {

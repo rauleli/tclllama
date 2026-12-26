@@ -1,0 +1,333 @@
+#!/usr/bin/env tclsh
+# ========================================================================
+# profile.test -- Execution profile contract and optional native CPU checks
+# Project: Tcl-Llama
+# Module: Execution profile tests
+# License: MIT (repository LICENSE).
+#
+# ------------------------------------------------------------------------
+# Description:
+# ------------------------------------------------------------------------
+#    Exercise pure value operations, projections and administrative ceilings.
+#
+# ------------------------------------------------------------------------
+# Public API:
+# ------------------------------------------------------------------------
+#    Standalone Tcltest suite with nonzero status on failure.
+#
+# ------------------------------------------------------------------------
+# Dependencies:
+# ------------------------------------------------------------------------
+#    Tcl 8.6, Tcltest 2 and tclllama::profile. Optional binding for the model constraint.
+#
+# ------------------------------------------------------------------------
+# Files:
+# ------------------------------------------------------------------------
+#    The optional case reads the caller's local GGUF.
+#
+# ------------------------------------------------------------------------
+# Configuration:
+# ------------------------------------------------------------------------
+#    TCLLLAMA_TEST_MODEL enables the native CPU case. Omit it for the pure package.
+#
+# ------------------------------------------------------------------------
+# Usage:
+# ------------------------------------------------------------------------
+#    tclsh tests/profile.test ?package-directory?
+#
+# ------------------------------------------------------------------------
+# Lifecycle:
+# ------------------------------------------------------------------------
+#    P1 loads the pure package. P2 checks the public contract. P3 releases native resources
+#    before collecting the final Tcltest counts.
+#
+# ------------------------------------------------------------------------
+# Restrictions:
+# ------------------------------------------------------------------------
+#    Use a dedicated interpreter. No network access or accelerator placement is needed.
+#
+# ========================================================================
+
+# --- P1. Load the optional leaf before any binding
+package require Tcl 8.6
+if {$argc > 1} {
+    error "usage: profile.test ?package-directory?"
+}
+set packageDir [file normalize [expr {$argc ? [lindex $argv 0] : "build/local"}]]
+set argv {}
+set argc 0
+package require tcltest 2
+namespace import ::tcltest::test
+lappend auto_path $packageDir
+package require -exact tclllama::profile 0.1.0
+namespace import ::tclllama::profile::*
+::tcltest::testConstraint model [info exists ::env(TCLLLAMA_TEST_MODEL)]
+
+# --- P2. Exercise value semantics and every projection
+test profile-1.1 {the package is a leaf with exactly five exports} -body {
+    list [namespace eval ::tclllama::profile {namespace export}] [package provide tclllama] \
+        [package provide Thread] [info vars ::tclllama::profile::*]
+} -result {{check resolve identity limit targets} {} {} {}}
+
+test profile-1.2 {exact targets in public order} -body {
+    targets
+} -result [list model_load context_create embedding_context_create generate_plan fim_generate \
+    projector_open]
+
+test profile-1.3 {canonical check accepts opaque native data} -body {
+    check {n_threads 9000 devices {2 1} load_mode 1 n_gpu_layers 0}
+} -result {n_gpu_layers 0 load_mode 1 devices {2 1} n_threads 9000}
+
+test profile-1.4 {ordinary dictionary overlays are independent} -body {
+    set base [dict create n_ctx 512 n_threads 1]
+    set copy [dict merge $base {n_threads 3}]
+    dict set copy projector_threads 2
+    set derived [dict remove $copy n_ctx]
+    list [check $base] [resolve $copy projector_open] [check $derived] [identity {}]
+} -result {{n_ctx 512 n_threads 1} {threads 2} {n_threads 3 projector_threads 2} {}}
+
+foreach {label command code} {
+    malformed    {check n_threads}                         FORM
+    broken       {check "\{"}                              FORM
+    operation    {resolve {max_tokens 2} model_load}       {KEY max_tokens}
+    sampling     {check {sampling {}}}                     {KEY sampling}
+    pooling      {check {pooling_type mean}}               {KEY pooling_type}
+    typo         {identity {n_thread 2}}                   {KEY n_thread}
+    target       {resolve {} context}                      {TARGET context}
+    internal     {resolve {} identity}                     {TARGET identity}
+    policy       {limit {} {n_thread 1}}                   {KEY n_thread}
+    policyForm   {limit {} {n_ctx}}                        FORM
+    requestForm  {limit n_ctx {}}                          FORM
+    requestKey   {limit {foo 1} {}}                        {KEY foo}
+    oddPolicy    {limit {} {offload_kqv} clamp}           FORM
+    batchType    {limit {n_threads auto} {n_threads_batch 3} clamp} {VALUE n_threads_batch}
+    zeroCount    {limit {n_batch 0} {n_batch 16} clamp}   {VALUE n_batch}
+    autoContext  {limit {n_ctx -1} {n_ctx 32} clamp}      {VALUE n_ctx}
+    fractionalCap {limit {n_ctx 3} {n_ctx 4.5}}            {CEILING n_ctx}
+    misspelled   {limit {n_ctx 128} {n_ctc 64} clamp}     {KEY n_ctc}
+    policyOnly   {limit {} {n_threads 2 n_batch bad}}      {CEILING n_batch}
+    unordered    {limit {} {tensor_split {3 5}} clamp}    {CEILING tensor_split}
+    mode         {limit {} {} clip}                        MODE
+    symbol       {limit {type_k f32} {type_k f16}}         {CEILING type_k}
+    boolean      {limit {no_perf 1} {no_perf 0}}           {CEILING no_perf}
+    list         {limit {} {devices {0 1}}}                {CEILING devices}
+    enum         {limit {load_mode 4} {load_mode 1}}       {CEILING load_mode}
+    wrongCap     {limit {} {n_threads x} clamp}            {CEILING n_threads}
+    negativeCap  {limit {} {n_batch -1}}                   {CEILING n_batch}
+    zero         {limit {} {n_ctx 0}}                      {CEILING n_ctx}
+    gpuCap       {limit {} {n_gpu_layers -1}}              {CEILING n_gpu_layers}
+    gpuRequest   {limit {n_gpu_layers -2} {n_gpu_layers 0} clamp} {VALUE n_gpu_layers}
+    fractional   {limit {n_ctx 3.5} {n_ctx 4} clamp}       {VALUE n_ctx}
+    numericList  {limit {n_threads {3 2}} {n_threads 1}}   {VALUE n_threads}
+    numericBool  {limit {n_threads true} {n_threads 1}}    {VALUE n_threads}
+    negative     {limit {n_seq_max -2} {n_seq_max 1}}      {VALUE n_seq_max}
+    automatic    {limit {n_gpu_layers -1} {n_gpu_layers 8}} {LIMIT n_gpu_layers}
+    above        {limit {n_ctx 8192} {n_ctx 4096}}         {LIMIT n_ctx}
+    inherited    {limit {n_threads 8} {n_threads_batch 4}} {LIMIT n_threads_batch}
+    explicit     {limit {n_threads 1 n_threads_batch 8} {n_threads_batch 4}} {LIMIT n_threads_batch}
+    micro        {limit {n_batch 8 n_ubatch 9} {}}         {LIMIT n_ubatch}
+    sequences    {limit {n_batch 8 n_seq_max 9} {}}        {LIMIT n_seq_max}
+    sequenceHex  {limit {n_seq_max 4 sequence_sampling 1} {n_seq_max 0x1} clamp} {LIMIT n_seq_max}
+    samplingCap  {limit {n_seq_max 2 sequence_sampling 1} {n_seq_max 1} clamp} {LIMIT n_seq_max}
+} {
+    test profile-2.$label {structured errors for invalid input and policy} -body $command \
+        -returnCodes error -errorCode [list TCLLLAMA PROFILE {*}$code] -match glob -result *
+}
+
+test profile-3.1 {both CPU recipes retain their byte representation} -body {
+    foreach mode {0 1} {
+        set profile [dict create load_mode $mode check_tensors 1 n_gpu_layers 0 n_ctx 512]
+        set legacy [dict create n_gpu_layers 0 load_mode $mode]
+        if {[identity $profile] ne $legacy} {
+            error "resident recipe changed"
+        }
+    }
+    resolve $profile model_load
+} -result {n_gpu_layers 0 load_mode 1 check_tensors 1}
+
+test profile-3.2 {identity keeps ordered device and metadata lists and omits verification} -body {
+    set a {tensor_split {3 5} devices {2 1} kv_overrides {{x int 2}} no_host 1}
+    set b {no_host 1 devices {2 1} tensor_split {3 5} kv_overrides {{x int 2}}}
+    list [expr {[identity $a] eq [identity $b]}] [identity $a] \
+        [expr {[identity $a] ne [identity [dict replace $a devices {1 2}]]}]
+} -result {1 {devices {2 1} tensor_split {3 5} kv_overrides {{x int 2}} no_host 1} 1}
+
+test profile-3.3 {all weight options except verification participate} -body {
+    set load {n_gpu_layers 0 load_mode 0 main_gpu 0 split_mode 1 devices {} tensor_split {}
+        kv_overrides {} lazy_mode 0 use_extra_bufts 1 no_host 0 load_mtp 0 check_tensors 1}
+    set profile [dict merge $load {n_ctx 512 projector_threads 2 n_threads 4}]
+    list [expr {[resolve $profile model_load] eq [dict create {*}$load]}] \
+        [expr {[identity $profile] eq [dict remove $load check_tensors]}]
+} -result {1 1}
+
+test profile-3.4 {context ownership and the positional capacity} -body {
+    set common {n_batch 128 n_ubatch 32 n_threads 2 n_threads_batch 3 n_seq_max 2}
+    set all [dict merge $common {n_ctx 512 sequence_sampling 1 projector_threads 2 load_mode 1}]
+    list [resolve $all context_create] [resolve $all embedding_context_create] \
+        [resolve $all projector_open]
+} -result [list \
+    {n_batch 128 n_ubatch 32 n_threads 2 n_threads_batch 3 n_seq_max 2 sequence_sampling 1} \
+    {n_batch 128 n_ubatch 32 n_threads 2 n_threads_batch 3 n_seq_max 2} {threads 2}]
+
+set options {n_ctx 512 n_batch 128 n_ubatch 32 n_threads 1 n_threads_batch 2}
+test profile-3.5 {plans and FIM accept only shared execution controls} -body {
+    set full [dict merge $options {n_seq_max 2 type_k f32 n_gpu_layers 0 projector_threads 1}]
+    list [resolve $full generate_plan] [resolve $full fim_generate]
+} -result [list $options $options]
+
+test profile-3.6 {no implicit defaults and no synthetic option names} -body {
+    lmap target [targets] {resolve {} $target}
+} -result {{} {} {} {} {} {}}
+
+test profile-3.7 {both context paths accept their shared cache and position options} -body {
+    set keys {offload_kqv flash_attn flash_attn_type type_k type_v no_perf op_offload swa_full
+        kv_unified n_outputs_max n_outputs_max_per_seq rope_scaling_type rope_freq_base
+        rope_freq_scale yarn_ext_factor yarn_attn_factor yarn_beta_fast yarn_beta_slow
+        yarn_orig_ctx}
+    set profile {}
+    foreach key $keys {
+        dict set profile $key opaque
+    }
+    foreach target [targets] {
+        set expected [expr {$target in {context_create embedding_context_create} ? $keys : {}}]
+        if {[dict keys [resolve $profile $target]] ne [list {*}$expected]} {
+            error "unexpected context key set for $target"
+        }
+    }
+} -result {}
+
+test profile-3.8 {operation overlays never become resource keys} -body {
+    foreach key {attention_type projector sampling pooling_type tokenization diagnostics stop_ids} {
+        catch {check [dict create $key 1]} reason detail
+        if {[dict get $detail -errorcode] ne [list TCLLLAMA PROFILE KEY $key]} {
+            error "unexpected option $key"
+        }
+    }
+} -result {}
+
+test profile-4.1 {partial ceilings preserve omitted keys and both source dictionaries} -body {
+    set input {n_threads 8 n_ctx 8192 n_batch 128 type_k f32}
+    set caps {n_ctx 4096 n_seq_max 2 n_threads 4}
+    set result [limit $input $caps clamp]
+    list $result $input $caps
+} -result [list {n_ctx 4096 n_batch 128 n_threads 4 type_k f32} \
+    {n_threads 8 n_ctx 8192 n_batch 128 type_k f32} {n_ctx 4096 n_seq_max 2 n_threads 4}]
+
+test profile-4.2 {automatic layer requests cannot bypass finite caps} -body {
+    list [limit {n_gpu_layers -1} {n_gpu_layers 0} clamp] \
+        [limit {n_gpu_layers -1} {n_gpu_layers 7} clamp] [limit {n_gpu_layers -1} {}]
+} -result {{n_gpu_layers 0} {n_gpu_layers 7} {n_gpu_layers -1}}
+
+test profile-4.3 {the bounded thread count is inherited before a batch cap is applied} -body {
+    set p {n_threads 12}
+    list [limit $p {n_threads_batch 2 n_threads 4} clamp] \
+        [limit $p {n_threads_batch 8 n_threads 3} clamp] \
+        [limit [dict merge $p {n_threads_batch 1}] {n_threads_batch 2}]
+} -result {{n_threads 4 n_threads_batch 2} {n_threads 3} {n_threads 12 n_threads_batch 1}}
+
+test profile-4.4 {a batch cap also bounds microbatch and sequences} -body {
+    limit {n_seq_max 8 n_batch 32 n_ubatch 16} {n_seq_max 6 n_ubatch 10 n_batch 4} clamp
+} -result {n_batch 4 n_ubatch 4 n_seq_max 4}
+
+test profile-4.5 {a zero output sentinel follows the batch and an explicit count bounds sequences} \
+        -body {
+    set p {n_batch 32 n_seq_max 8 n_outputs_max 0}
+    list [limit $p {n_batch 4} clamp] \
+        [limit [dict replace $p n_outputs_max 6] {n_batch 4} clamp]
+} -result {{n_batch 4 n_seq_max 4 n_outputs_max 0} {n_batch 4 n_seq_max 4 n_outputs_max 4}}
+
+test profile-4.6 {partial policies leave other types and absent resources alone} -body {
+    list [limit {load_mode -1 check_tensors yes devices {0 3}} {n_ctx 42}] \
+        [limit {} {n_threads 2 n_threads_batch 1}] [limit {n_threads 2} {n_threads 2}]
+} -result {{load_mode -1 devices {0 3} check_tensors yes} {} {n_threads 2}}
+
+test profile-4.7 {oversized integers cannot wrap under the cap} -body {
+    limit {n_batch 92233720368547758080 projector_threads 5} {n_batch 8 projector_threads 2} clamp
+} -result {n_batch 8 projector_threads 2}
+
+test profile-4.8 {explicit threads can be narrower than an independent batch request} -body {
+    limit {n_threads 8 n_threads_batch 5} {n_threads 2 n_threads_batch 4} clamp
+} -result {n_threads 2 n_threads_batch 4}
+
+test profile-4.9 {both batch dependencies and smaller independent limits survive a clamp} -body {
+    set reduced [limit {n_seq_max 8 n_batch 32 n_ubatch 16} {n_batch 4 n_seq_max 2} clamp]
+    list $reduced [limit $reduced {n_batch 4 n_seq_max 2}]
+} -result {{n_batch 4 n_ubatch 4 n_seq_max 2} {n_batch 4 n_ubatch 4 n_seq_max 2}}
+
+test profile-4.10 {the explicit batch count takes precedence over inheritance} -body {
+    limit {n_threads 10 n_threads_batch 6} {n_threads 4 n_threads_batch 6} clamp
+} -result {n_threads 4 n_threads_batch 6}
+
+test profile-4.11 {reduction preserves a profile shared with another caller} -body {
+    set p {n_threads 7 n_ubatch 128 n_batch 256}
+    set alias $p
+    set c {n_threads_batch 1 n_batch 16}
+    set bounded [limit $p $c clamp]
+    dict set bounded n_threads 2
+    list $alias [expr {$p eq $alias}] [dict get $bounded n_threads_batch]
+} -result {{n_threads 7 n_ubatch 128 n_batch 256} 1 1}
+
+# --- P3. Compare the selected dictionaries with the optional native CPU binding
+if {[::tcltest::testConstraint model]} {
+    package require -exact tclllama 0.1.0
+}
+::tcltest::testConstraint plan [llength [info commands ::llama::generate_plan]]
+::tcltest::testConstraint projector [llength [info commands ::llama::projector_open]]
+
+test profile-5.1 {load and create both types of context from the same CPU profile} \
+        -constraints model -setup {
+    set cpu {n_gpu_layers 0 load_mode 1 check_tensors 0 lazy_mode 0 no_host 0 load_mtp 0
+        use_extra_bufts 1 devices {} kv_overrides {} n_ctx 512 n_threads 1 n_threads_batch 2
+        flash_attn_type 0 type_k f16 type_v f16 swa_full 0 kv_unified 0 n_outputs_max 8
+        n_outputs_max_per_seq 0 rope_scaling_type 1 rope_freq_base 10000 rope_freq_scale 0.5
+        yarn_ext_factor -1 yarn_attn_factor 1 yarn_beta_fast 32 yarn_beta_slow 1 yarn_orig_ctx 512
+        n_batch 32 n_ubatch 16 n_seq_max 1 offload_kqv 0 op_offload 0 no_perf 1}
+    set model [llama::model_load $::env(TCLLLAMA_TEST_MODEL) -options [resolve $cpu model_load]]
+} -body {
+    set counts {}
+    foreach target {context_create embedding_context_create} {
+        set ctx [llama::$target $model [dict get $cpu n_ctx] -options [resolve $cpu $target]]
+        try {
+            set request [dict get [llama::info $ctx] context requested]
+            lappend counts [dict get $request n_threads] [dict get $request n_threads_batch]
+        } finally {
+            llama::context_free $ctx
+        }
+    }
+    set counts
+} -cleanup {
+    llama::model_free $model
+} -result {1 2 1 2}
+
+test profile-5.2 {generation accepts all shared keys and reports both thread counts} \
+        -constraints plan -setup {
+    set cpu {n_gpu_layers 0 n_ctx 512 n_batch 64 n_ubatch 32 n_threads 1 n_threads_batch 2}
+    set model [llama::model_load $::env(TCLLLAMA_TEST_MODEL) -options [resolve $cpu model_load]]
+    set plan {}
+} -body {
+    set messages [list [dict create role user content Hello]]
+    set template {{% for message in messages %}{{ message.content }}{% endfor %}}
+    set options [dict create templateSource $template]
+    set rendered [llama::chat_render $model $messages -options $options]
+    set plan [dict get $rendered plan]
+    set options [dict merge [resolve $cpu generate_plan] {max_tokens 1 tokenization literal}]
+    set report [llama::generate_plan $plan -options $options]
+    set prefill [dict get $report prefill]
+    list [dict get $prefill n_threads] [dict get $prefill n_threads_batch]
+} -cleanup {
+    if {$plan ne {}} {
+        $plan close
+    }
+    llama::model_free $model
+} -result {1 2}
+
+test profile-5.3 {projector parser accepts the translated key before verifying the path} \
+        -constraints projector -body {
+    set options [resolve {projector_threads 1} projector_open]
+    catch {llama::projector_open unused {} -options $options} message detail
+    lindex [dict get $detail -errorcode] end
+} -result PATH
+
+set failed $::tcltest::numTests(Failed)
+::tcltest::cleanupTests
+exit [expr {$failed != 0}]

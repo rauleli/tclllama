@@ -80,6 +80,9 @@ Port `0` requests an ephemeral port. The address is fixed.
 | `writeAliases` | empty | up to 16 alias/selector pairs and 4096 representation bytes | Aliases scoped to the writable store |
 | `models` | empty | Tcl list, up to 16 named references and 4096 representation bytes | Authorized catalog model names, optionally manifest-pinned |
 | `inferenceMs` | 60000 | 1000–600000 | Prepared HTTP and committed stream deadlines, applied separately. Also bounds X1 execution from dispatch |
+| `textContext` | 512 | 512–32768 in multiples of 256 | Text positions per disposable sequence, including prefill and completion |
+| `textDefaultTokens` | 16 | 1–1024 | Text completion reservation when the request omits `options.num_predict` |
+| `textMaxTokens` | 128 | 1–1024 | Operator ceiling for one textual completion |
 | `residentMiB` | 2048 | 1–32768 | Estimated X2 memory budget in MiB |
 | `residentCount` | 1 | 1–16 | Maximum simultaneously charged weight identities |
 | `executionSlots` | 16 | 1–4096 | Application correlation slots |
@@ -373,7 +376,21 @@ validates the exact repository's `pull` scope, sends Basic credentials
 solely to the configured HTTPS issuer and uses the token solely against
 the registry for this job. Keep the file and its containing directories
 under operator control. Incoming HTTP fields and headers provide no
-upstream credentials or transport configuration. Redirects are rejected.
+upstream credentials or transport configuration. The default profile
+rejects redirects. Only an operator can enable them on an HTTPS pull
+source. Push destinations accept neither of the following profile keys.
+
+- `redirects` defaults to 0. Set 1 through 4 for a shared hop limit per
+  resource attempt. A manifest remains on the registry origin. Authorized
+  registry credentials remain scoped to their repository.
+- `storagePeers` defaults to an empty dictionary. A nonempty dictionary
+  requires a positive redirect limit. Each of at most eight entries binds
+  an exact HTTPS origin to one approved public IPv4 address. The hostname
+  is still verified by TLS. Only blob GETs may follow these external hops.
+  Each uses a separate anonymous connection without forwarded cookies,
+  authorization or private headers. Renew the binding explicitly when
+  the operator verifies a CDN address change. See MODEL_CATALOG.md for
+  signed request targets, exclusions and the isolated TLS fixture rule.
 
 Example declarative configuration file for a controlled fixture:
 
@@ -391,10 +408,54 @@ pullSources {
 | Setting | Default | Bounds and scope |
 | --- | ---: | --- |
 | `pullSources` | Empty | Eight exact repositories; a source profile selects the transport and issuer |
-| `pullBytes` | 67108864 | 1–67108864 declared bytes across unique blob digests, checked before any blob GET |
-| `pullMs` | 60000 | 1000–120000 ms from X1 dispatch; H2 uses this interval plus 1000 ms for precommit and stream phases |
-| `pullRequestMs` | 15000 | 100–60000 ms per upstream HTTP transaction, bounded by `pullMs` |
+| `pullBytes` | 67108864 | 1–9223372036854775807 declared bytes across unique blob digests, checked before any blob GET |
+| `pullMs` | 60000 | 1000–86400000 ms from X1 dispatch; H2 uses this interval plus 1000 ms for precommit and stream phases |
+| `pullRequestMs` | 15000 | 100–3600000 ms per upstream HTTP transaction, bounded by `pullMs` |
+| `pullIdleMs` | Smaller of 30000 and `pullRequestMs` | 1–300000 ms for the first streamed GET body block and between blocks, at most `pullRequestMs` |
 | `pullRetries` | 1 | 0–2 additional attempts per resource; 100 ms delay; each starts at byte zero |
+
+Use positive canonical decimal byte counts without signs, leading zeroes
+or units. The quota includes verified cache hits. Duplicate digests count
+once. A plan above the quota fails with `quotaExceeded` before the first
+blob GET (413 before HTTP commitment). The setting is a logical model
+limit. Choose it to fit available disk space. A retry, redirect or token
+exchange starts its own request clock within the same worker budget.
+A progress record does not extend the worker deadline. The additional
+second on the HTTP response timer allows terminal delivery. Client write
+stalls, disconnects and shutdown still use their own lifecycle controls.
+Wait for jobs, correlations and streams to retire before serial reuse.
+
+For a controlled HTTPS deployment, save the following as `pull.conf`.
+Replace the example registry, repository, CA path, origin and address
+with approved values. The capitalized placeholders deliberately fail
+validation until replaced. The quota admits 12 GiB and the time limits
+allow two hours overall, 30 minutes per request and 90 seconds of silence.
+
+```text
+port 0
+writeRoot /var/lib/tclllama/pull-lab
+pullBytes 12884901888
+pullMs 7200000
+pullRequestMs 1800000
+pullIdleMs 90000
+pullRetries 1
+pullSources {
+    registry.example.org/team/model {
+        scheme https cafile /etc/tclllama/registry-ca.pem
+        redirects 2 storagePeers {https://STORAGE_HOST STORAGE_IPV4}
+    }
+}
+```
+
+Start the installed launcher with `tclllama-server --config pull.conf`.
+Send `{"model":"registry.example.org/team/model:latest","stream":true}`
+to POST `/api/pull` on the announced loopback port after updating the
+reference. This grants no inference permission. For a self-contained
+loopback run, set `TCLLLAMA_TEST_SERVER` to the absolute launcher path
+and `TCLLIBPATH` to the installed package and dependencies. Run
+`tclsh8.6 tests/server_pull.test` and `python3 -B tests/server_pull.py`
+with the test dependencies from the registry fixtures. The latter creates
+temporary trust material and supplies its own ports and catalogs.
 
 The wire admits one final 32 KiB head, a manifest of up to 128 KiB
 and bounded binary blocks of up to 64 KiB. The mutation owner allows
@@ -406,7 +467,21 @@ challenge can replay one definitively rejected GET with a scoped token.
 
 The default NDJSON representation reports progress with `status`,
 `event`, optional `digest`, `total` and `completed`, and attempt numbers.
-Interim byte progress is sampled every 256 KiB and at component end.
+Pull derives a byte stride once from the total unique declared bytes,
+the maximum number of attempts, and the current worker's delta budget.
+The stride applies separately to each blob attempt. A retry resets its
+attempt counter. Completed bytes are for that attempt, while
+downloadedBytes counts only fully verified blobs.
+
+The worker reserves up to four records for operation phases, including
+manifest resolution and publication. It divides the remaining count and
+byte budgets between transfer samples and other control events. Each
+record is charged at its encoded size and must fit the per-record limit.
+When a group runs out of capacity, further updates in that group are
+omitted. The terminal result has a separate execution slot. The worker
+still checks cancellation on every catalog callback and while waiting
+on the wire or for stream credit. Fixed JSON pulls keep the same terminal
+counters without emitting deltas.
 X1 holds at most one credited delta for H2. A committed stream reports
 failure in its terminal record. Before commitment, failures can return
 the corresponding HTTP status. With `stream:false`, the response is
@@ -445,7 +520,8 @@ allowlist binds each name to a manifest digest and one complete GGUF
 weight identity with an optional projector until restart. Names accept the catalog's short and fully
 qualified forms. A request can supply a matching manifest pin. Names with the same weight and projector identities
 share one owner and one `/api/ps` row, labeled with the first configured
-name. The listener accepts model names only and does not open or hash weights.
+name. The listener accepts model names only. Extended text profiles inspect local
+GGUF metadata before listening. The listener never loads model tensors.
 The X1/X2 owner verifies and loads the selected blob when needed. With the
 empty default allowlist, POST inference routes are absent and `/api/ps`
 returns an empty array independently of Thread and the binding.
@@ -455,10 +531,70 @@ X2 charges weight bytes plus estimates of 64 MiB private model, 16 MiB context,
 executor margin and one simultaneous acquisition. These estimates govern
 admission, not operating-system memory. A positive queue can wait for
 authorized idle eviction and unload proof. X2 retains a resident after the job
-releases its context. Text inference receives a fresh 512-token context and one CPU thread. Catalog configuration, system, template, message and sampling
+releases its context. Text inference receives a fresh operator-sized context (512 positions by default) and one CPU thread. Catalog configuration, system, template, message and sampling
 layers do not override this profile. Rendered text uses the GGUF chat
 template through the binding. Explicit text controls apply only to the
 current inference request. A visual projector requires the profile below. Adapters and draft weights are outside the service profile.
+
+### Text inference budgets
+
+Use the existing settings file or `--set` at startup. For example, add the
+following lines to a configuration with an authorized text model:
+
+```text
+textContext 4096
+textDefaultTokens 256
+textMaxTokens 1024
+inferenceMs 300000
+```
+
+The default must fit the maximum, and the maximum must leave at least one
+position for input. The context uses aligned positions for one sequence.
+A context longer than 512 requires the training capacity and scalar
+attention geometry in each authorized GGUF. Unsupported geometry or a
+shorter training context prevents startup. The worker checks the loaded
+model again. Text-only owners advertise the selected context in `/api/ps`,
+including while idle. A projector pair retains its 2048-position visual
+advertisement. Each request creates a fresh context on the leased model.
+
+For extended text profiles, X2 charges at least the larger of the existing
+owner estimate and the following CPU estimates per active job:
+
+- Context metadata starts at 16 MiB plus 4096 bytes per position above 512.
+- F16 KV storage costs two bytes per position, layer and KV head times the
+  sum of key and value widths. Each missing width defaults to embedding
+  length divided by attention heads. Context and KV estimates are separate.
+- The existing batch, microbatch, scratch, acquisition, weight and margin
+  charges still apply. X2 can reject a cold or active lease with 503 if the
+  configured memory cannot accommodate it. These charges are estimates.
+
+Both generation routes share this operator policy. For text, omit
+`options.num_predict` to use the configured default or supply an integer
+between 1 and the configured ceiling. A client cannot set the context,
+override the ceiling or request unlimited inference. Empty load and unload
+requests reserve no decoder. Visual inputs keep the original output range
+and default. Embedding batches retain their own limits.
+
+The entire tokenized prompt plus the selected generation allowance must
+fit. Count special tokens, role markers, the effective template, system
+text, history and any other rendered inputs. Raw text uses the ordinary
+tokenizer. A position exactly at the boundary is valid. Excess returns
+HTTP 400 before the first delta. History is never trimmed to make room.
+The full allowance is reserved even if an end token would arrive earlier.
+The server uses the same allowance for fixed JSON and streaming NDJSON.
+A completed stream has a single terminal record. `done_reason:"length"`
+reports a token or context limit. A model can stop earlier.
+
+The 8192-octet text body, 32-message limit, JSON quotas, X1 request
+envelope, deadlines, stream credit and cancellation still apply. A larger
+context alone cannot admit a larger HTTP body. Choose `inferenceMs` for
+both prefill and generation on the intended CPU. The operator ceiling
+sizes the text result envelope as described in EXECUTION.md. The fixed
+response allowance is six times that envelope plus 2048 bytes for JSON
+escaping and metadata. HTTP output adds 2048 bytes for framing. A token
+limit cannot guarantee a particular byte count. Oversized pieces, packed
+results, JSON schemas, observations and tool projections retain independent
+failure paths.
 
 ## Visual requests
 
@@ -524,7 +660,7 @@ and `keep_alive`. The closed option set is:
 
 | Option | Default | Type and range |
 | --- | ---: | --- |
-| `num_predict` | 16 | Integer, 1–128 |
+| `num_predict` | `textDefaultTokens` | Integer, 1 through `textMaxTokens` for text. Visual requests retain 16 and 1–128 |
 | `seed` | 7 | Integer, 0–2147483647 |
 | `temperature` | 0 | Finite number, 0–2 |
 | `top_k` | 40 | Integer, 1–1000 |
@@ -608,9 +744,9 @@ The control accepts JSON booleans only. Levels, `null`, raw requests,
 preload, unload and requests with an active `format` return 400.
 `system`, a verified named GGUF variant and scalar sampling options
 can be combined with thinking. Chat accepts structured tool history as
-described below. The 512-token context budget must accommodate
+described below. The configured text context budget must accommodate
 both the rendered input and the requested output. Reasoning consumes
-the same `num_predict` budget as the answer (default 16, maximum 128).
+the same `num_predict` budget as the answer (historical default 16, maximum 128).
 For example:
 
 ```json
@@ -714,7 +850,7 @@ and is zero on reuse. Prompt and output token counts and durations
 come from the disposable native context.
 
 `/api/ps` includes `model`, `name`, manifest `digest`, on-disk weight
-`size`, `size_vram:0`, `context_length:512`, `details.format:"gguf"` and
+`size`, `size_vram:0`, `context_length` (textContext, default 512), `details.format:"gguf"` and
 `expires_at`. A reserved or indefinitely retained object uses a year-9999
 expiry; finite idle expiry is approximate UTC. Loaded objects remain
 charged until X2 confirms unload.
@@ -743,7 +879,7 @@ both literals in the caller when reconstructing the full text.
 ```
 
 The worker uses ordinary native sampling, one CPU thread and a context
-limited to the smaller of 512 and the training capacity. The entire frame
+limited to the smaller of `textContext` and the training capacity. The entire frame
 plus the requested output reservation must fit. The textual body remains
 limited to 8192 octets. Unsupported models, invalid literals or capacity,
 `raw:true`, nonempty media, active format, explicit thinking, system,
@@ -788,7 +924,7 @@ tool history or calls, and preload or unload exclude observation.
 
 Fixed JSON returns the array with complete text. NDJSON preserves its
 credited text deltas and returns the array exactly once on the terminal.
-The 16 KiB X1 result limit and the existing 512-value and 8192-octet
+The observation-specific 512-value and 8192-octet
 HTTP record or response limits apply. An observation response exceeding
 the JSON limits returns `quotaExceeded` with HTTP 413 before commitment,
 or as the last error record on an already committed stream. No partial
@@ -822,7 +958,7 @@ values, and nesting at three levels. The global transport ingress cap
 also applies. Its route response ceiling is 49,152 octets and 1,552 JSON
 values. Two full-width vectors use 1,536 numeric values and at most 6,144
 binary octets before Base64 encapsulation in the X1 result. The existing
-16 KiB X1 result limit and 100,352 octet HTTP response limit apply.
+16 KiB producer limit and the 100,352-octet baseline HTTP response limit apply.
 Embedding uses a fresh CPU context per request and one native batch.
 
 Responses contain `model`, `embeddings`, and `prompt_eval_count` summed

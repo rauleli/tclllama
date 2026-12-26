@@ -315,7 +315,8 @@ application. Path authorization belongs to the caller.
 | --- | --- |
 | `operation` | `generate`, `chat`, `embed`, `plan`, or `vision`. The advanced operations require the corresponding static-common or MTMD build. |
 | `model`, `text` | Required. Model path up to 1,024 Tcl characters. Text up to 8,192 Tcl characters. Both exclude U+0000. |
-| `maxTokens`, `seed` | Canonical decimal integers. Defaults 16 and 7. Ranges 1–128 and 0–2147483647. Generation uses temperature 0. |
+| `textContext` | Operator field for text generate/chat only. Aligned 512–32768 in steps of 256. With this field the absolute `maxTokens` bound is the smaller of 1024 and context minus one. |
+| `maxTokens`, `seed` | Canonical decimal integers. Defaults 16 and 7. Ranges 1–128 without a text profile and 0–2147483647. Generation uses temperature 0. |
 | `stream` | Boolean `0` or `1`. For `generate` and `chat`. Default 0. |
 | `stopIds` | Up to 128 vocabulary IDs for `generate` and `chat`. The binding validates them against the loaded model. |
 | `stops` | Up to eight nonempty stop strings of at most 128 UTF-8 bytes for `plan` and `vision`. |
@@ -350,6 +351,28 @@ successful lease lifetime unchanged by the rejection.
 The codec accepts envelopes up to 128 KiB. The producer caps results
 at 16 KiB and embeddings at 1,024 components. Common limits also apply
 to request size, accumulated deltas, result size and outstanding credit.
+The text producer and inference server share a result sizing rule. The
+16 KiB envelope grows by 64 bytes per authorized token above 128. The
+producer uses the actual requested budget. The server sets the common
+supervisor limit from the operator ceiling, keeping any larger existing
+administrative allowance. A direct executor must provide its own
+`resultBytes` when using an extended profile. The largest envelope at
+1024 tokens is 73728 bytes. The codec ceiling, 2048-byte fragment,
+one-event initial credit, 4096 accumulated deltas and 1 MiB cumulative
+payload still bound the producer. These are byte limits independent of
+the token count.
+
+Within an active native execution scope, ordinary generate and chat
+require a complete input and output reservation before decoding. The
+binding tests the exact token count against both requested and effective
+sequence capacity after rendering and tokenization. It reports
+`TCLLLAMA GENERATION BUDGET` on overflow. The producer maps this result to
+`rejectedInput`. Ordinary unscoped binding calls retain their existing
+context termination behavior. The plan and FIM decoders perform their
+own full prefill reservation. Each path uses the same resolved text
+capacity and prediction count. The 64-entry observation bound continues
+to apply after the operator default or request override is selected.
+
 Contexts use one CPU thread, n_ctx 512, batch 128 and microbatch 32 by default.
 Both visual paths use 2,048 positions and microbatch 128. Server `media`
 uses two CPU threads. Native contexts and models consume additional
@@ -418,7 +441,7 @@ prefix in `text` and the independent suffix in the new field. The worker
 checks the combined UTF-8 input budget and passes the output reservation
 to the disposable decoder. FIM requires `render 0` and excludes
 preload, stop IDs, media, structured rendering and logprob observation.
-Context capacity is bounded by the training context and 512 positions.
+Context capacity is bounded by the training context and the text profile (default 512).
 FIM reports the native prefill and decoded-token counters. Streaming
 uses content selector `0` and the existing credit after the insertion
 has passed UTF-8 validation. The N5B control prefix polls the same X1

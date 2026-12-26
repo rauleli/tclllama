@@ -107,24 +107,27 @@ proc ::tclllama::catalog::remote::settings {base repository operation options} {
 # ::tclllama::catalog::remote::openClient
 #
 # Description: Set up private HTTP configuration for an operation.
-# Syntax: ::tclllama::catalog::remote::openClient clientName
-# Arguments: clientName - Caller variable containing checked settings.
+# Syntax: ::tclllama::catalog::remote::openClient clientName ?peer?
+# Arguments: clientName - Caller variable containing checked settings. peer - Optional storage dial binding.
 # Returns: Empty string.
 # Errors: TCLLLAMA REGISTRY TRANSPORT CONFIG or TLS CONFIG.
 # Side effects: Creates an interpreter owned by the caller.
-proc ::tclllama::catalog::remote::openClient {clientName} {
+proc ::tclllama::catalog::remote::openClient {clientName {peer {}}} {
     upvar 1 $clientName client
     variable SCRIPT_DIR
     set wire [interp create]
     if {[catch {
         interp eval $wire [list set auto_path $::auto_path]
         interp eval $wire [list source [file join $SCRIPT_DIR registry_wire.tcl]]
+        if {[dict exists $client readLimits]} {
+            interp eval $wire [list set ::registryWire::readLimits [dict get $client readLimits]]
+        }
     }]} {
         interp delete $wire
         throw {TCLLLAMA REGISTRY TRANSPORT CONFIG} "cannot initialize the registry HTTP transport"
     }
     if {[dict get $client scheme] eq {https} && [catch {
-        interp eval $wire [list ::registryWire::https [dict get $client caFile]]
+        interp eval $wire [list ::registryWire::https [dict get $client caFile] $peer]
     }]} {
         interp delete $wire
         throw {TCLLLAMA REGISTRY TLS CONFIG} "cannot initialize the registry HTTPS transport"
@@ -495,4 +498,216 @@ proc ::tclllama::catalog::remote::transferOptions {options defaults category} {
 # Side effects: None.
 proc ::tclllama::catalog::remote::transient {status} {
     return [expr {$status in {408 429} || ($status >= 500 && $status <= 599)}]
+}
+
+# ---------- Bounded registry and storage GETs ----------
+
+##########
+# ::tclllama::catalog::remote::pullWireChunk
+#
+# Description: Write and hash one successful response block and forward bounded progress.
+# Syntax: ::tclllama::catalog::remote::pullWireChunk channel provider context callbackCmd limit data bytes
+# Arguments: channel - Owned stage. provider, context - Incremental digest selection and handle.
+#    callbackCmd - Pull progress prefix. limit - Expected ceiling.
+#    data, bytes - Binary chunk and cumulative count.
+# Returns: Empty string.
+# Errors: Storage or sanitized pull callback failure.
+# Side effects: Writes stage bytes and invokes progress.
+proc ::tclllama::catalog::remote::pullWireChunk {channel provider context callbackCmd limit data bytes} {
+    puts -nonewline $channel $data
+    ::tclllamaRegistryHash::streamUpdate $provider $context $data
+    if {$callbackCmd ne {} && [string length $data] > 0} {
+        {*}$callbackCmd {} {} $limit $bytes
+    }
+    return {}
+}
+
+##########
+# ::tclllama::catalog::remote::storagePeers
+#
+# Description: Compile explicit HTTPS origin bindings without consulting DNS.
+# Syntax: ::tclllama::catalog::remote::storagePeers peers registry
+# Arguments: peers - Origin to canonical IPv4 dictionary. registry - Selected origin.
+# Returns: Exact origin to {TLS host port dial-address} dictionary.
+# Errors: Invalid policy, reported as TCLLLAMA PULL OPTIONS by pullModel.
+# Side effects: None.
+# Restrictions: Loopback is confined to explicit local TLS fixtures on both ends.
+proc ::tclllama::catalog::remote::storagePeers {peers registry} {
+    set bindings {}
+    if {[dict size $peers] > 8 || [llength $peers] != 2 * [dict size $peers]} {
+        error policy
+    }
+    dict for {origin address} $peers {
+        set target [splitUrl $origin]
+        if {![string match {https://*} $registry] || [dict get $target scheme] ne {https} ||
+            [dict get $target origin] ne $origin || $origin eq $registry} {
+            error policy
+        }
+        lassign [split [dict get $target authority] :] host port
+        if {$port eq {}} {
+            set port 443
+        }
+        if {$host in {localhost 127.0.0.1}} {
+            if {![regexp {^https://(localhost|127\.0\.0\.1):[0-9]+$} $registry] ||
+                $address ne {127.0.0.1} || $port < 1024} {
+                error policy
+            }
+        } else {
+            if {![regexp {^[a-z0-9.-]+\.[a-z]{2,63}$} $host] ||
+                [regexp {(^|\.)[a-z0-9-]{64}} $host] ||
+                ![regexp {^(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}$} $address]} {
+                error policy
+            }
+            lassign [split $address .] a b c d
+            if {$a >= 224 || $b > 255 || $c > 255 || $d > 255 ||
+                $a in {0 10 127} || ($a == 100 && $b >= 64 && $b <= 127) ||
+                ($a == 169 && $b == 254) || ($a == 172 && $b >= 16 && $b <= 31) ||
+                ($a == 192 && ($b == 168 || ($b == 0 && $c in {0 2}) || ($b == 88 && $c == 99))) ||
+                ($a == 198 && ($b in {18 19} || ($b == 51 && $c == 100))) ||
+                ($a == 203 && $b == 0 && $c == 113)} {
+                error policy
+            }
+        }
+        dict set bindings $origin [list $host $port $address]
+    }
+    return $bindings
+}
+
+##########
+# ::tclllama::catalog::remote::storageHop
+#
+# Description: Validate an external blob target without decoding its signed request target.
+# Syntax: ::tclllama::catalog::remote::storageHop current location bindings
+# Arguments: current - Last origin. location - Single Location. bindings - Checked peers.
+# Returns: Origin and verbatim path with optional query.
+# Errors: Invalid target, mapped to a generic redirect error at the caller.
+# Side effects: None.
+proc ::tclllama::catalog::remote::storageHop {current location bindings} {
+    if {[string index $location 0] eq {/}} {
+        set location "$current$location"
+    }
+    if {[string length $location] > 8192 ||
+        ![regexp {^(https://[a-z0-9.:-]+)(/[-A-Za-z0-9._~!$&'()*+,;=:@/%?]*)$} $location -> origin suffix] ||
+        ![dict exists $bindings $origin] || [regexp {%(?![a-fA-F0-9]{2})} $suffix]} {
+        error redirect
+    }
+    set path [lindex [split $suffix ?] 0]
+    if {[regexp -nocase {(^|/)(\.|%2e){1,2}(/|$)|//|%2f|%5c|%0[ad]} $path]} {
+        error redirect
+    }
+    return [list $origin $suffix]
+}
+
+##########
+# ::tclllama::catalog::remote::storageGet
+#
+# Description: Issue one anonymous GET in a fresh pinned wire interpreter.
+# Syntax: ::tclllama::catalog::remote::storageGet client origin suffix peer limit sink
+# Arguments: client - Registry state. origin, suffix - Checked storage URL parts.
+#    peer - TLS identity and fixed endpoint. limit - Descriptor size. sink - Existing stage sink.
+# Returns: Wire response dictionary. No registry or issuer headers cross this boundary.
+# Errors: Sanitized registry transport, TLS, cancellation or framing errors.
+# Side effects: Creates and retires an isolated TLS client, writes through the stage sink.
+proc ::tclllama::catalog::remote::storageGet {client origin suffix peer limit sink} {
+    set isolated [dict filter $client key scheme caFile readLimits]
+    dict set isolated scheme https
+    set request [dict create channel {} payload {} progress {} sink $sink limit $limit \
+        checkpointCmd [dict get $client checkpointCmd]]
+    openClient isolated $peer
+    try {
+        lassign [wireRequest [dict get $isolated wire] [dict get $client timeout] \
+            GET "$origin$suffix" $request {}] status response
+        if {$status ne {OK}} {
+            throw [list TCLLLAMA REGISTRY {*}$status] "storage request did not complete"
+        }
+        return $response
+    } finally {
+        closeClient isolated
+    }
+}
+
+##########
+# ::tclllama::catalog::remote::pullWireAttempt
+#
+# Description: Stream a bounded response with same-origin redirects and optional isolated storage GETs.
+# Syntax: ::tclllama::catalog::remote::pullWireAttempt clientName url path policy provider callbackCmd
+# Arguments: clientName - Client variable. url - Scoped URL. path - Owned stage.
+#    policy - Framing and redirect limits. provider - SHA selector; callbackCmd - Progress prefix.
+# Returns: Byte count and hexadecimal digest.
+# Errors: Pull or shared registry errors.
+# Side effects: Owns a stage channel and follows redirects within the selected limit.
+proc ::tclllama::catalog::remote::pullWireAttempt {clientName url path policy provider callbackCmd} {
+    upvar 1 $clientName client
+    set origin [dict get $client origin]
+    set current $origin
+    set visited {}
+    set authenticated [expr {[dict get $client auth] ne {}}]
+    set suffix [dict get [splitUrl $url] path]
+    set limit [dict get $policy limit]
+    for {set redirect 0} {$redirect <= [dict get $policy redirects]} {incr redirect} {
+        if {[dict exists $visited "$current$suffix"]} {
+            throw {TCLLLAMA PULL REDIRECT} "registry redirect cycle"
+        }
+        dict set visited "$current$suffix" 1
+        set channel [open $path {WRONLY CREAT TRUNC} 0600]
+        set context {}
+        try {
+            fconfigure $channel -translation binary
+            set context [::tclllamaRegistryHash::streamInit $provider]
+            set sinkCmd [list ::tclllama::catalog::remote::pullWireChunk \
+                $channel $provider $context $callbackCmd $limit]
+            if {$current eq $origin} {
+                set response [request client GET $suffix [dict create limit $limit \
+                    headers [dict get $policy headers] sink $sinkCmd]]
+            } else {
+                # A Tcl error stack can contain expanded arguments, including the signed query.
+                if {[catch {
+                    storageGet $client $current $suffix [dict get $policy peers $current] $limit $sinkCmd
+                } response details]} {
+                    throw [dict get $details -errorcode] "storage transfer failed"
+                }
+            }
+            set digest [::tclllamaRegistryHash::streamFinal $provider $context]
+            set context {}
+        } trap {TCLLLAMA REGISTRY TRANSPORT} {} {
+            throw {TCLLLAMA PULL TRANSPORT} "registry response did not complete"
+        } trap {TCLLLAMA REGISTRY LENGTH} {} {
+            throw {TCLLLAMA PULL LENGTH} "registry response exceeded the byte limit"
+        } trap {TCLLLAMA REGISTRY FRAMING} {} {
+            throw {TCLLLAMA PULL FRAMING} "registry response framing is unsupported"
+        } trap {TCLLLAMA REGISTRY PULL} {message details} {
+            throw [linsert [lrange [dict get $details -errorcode] 2 end] 0 TCLLLAMA] \
+                "pull streaming stopped"
+        } finally {
+            if {$context ne {}} {
+                catch {::tclllamaRegistryHash::streamFinal $provider $context}
+            }
+            close $channel
+        }
+        set status [dict get $response status]
+        if {$status eq {200}} {
+            set count [dict get $response bytes]
+            if {[dict get $policy exact] && $count != $limit} {
+                throw {TCLLLAMA PULL LENGTH} "registry response size differs from the descriptor"
+            }
+            return [list $count $digest]
+        }
+        if {$status ni {301 302 303 307 308}} {
+            throw [list TCLLLAMA PULL HTTP $status] "unexpected registry HTTP response"
+        }
+        if {$redirect == [dict get $policy redirects] ||
+            [catch {header $response Location} location]} {
+            throw {TCLLLAMA PULL REDIRECT} "invalid or excessive redirect"
+        }
+        if {$current eq $origin && ![catch {sameOriginPath $origin $location} suffix]} {
+            if {$authenticated && ![string match "/v2/[dict get $client repository]/*" $suffix]} {
+                throw {TCLLLAMA PULL REDIRECT} "redirect outside the authorized repository"
+            }
+        } elseif {![dict get $policy exact] || [catch {
+            lassign [storageHop $current $location [dict get $policy peers]] current suffix
+        }]} {
+            throw {TCLLLAMA PULL REDIRECT} "registry redirect is outside the supported origin or path"
+        }
+    }
+    throw {TCLLLAMA PULL REDIRECT} "registry redirect limit reached"
 }

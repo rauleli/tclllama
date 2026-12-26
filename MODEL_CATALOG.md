@@ -362,10 +362,24 @@ guarantee that a reported commit survives power loss or filesystem failure.
 The legacy registry retains its Tcl signatures, named layout, and return
 shapes. Download, direct manifest publication and deletion cooperate with
 the catalog lock, validate the supported manifest representation, and use
-the shared publisher or collector. A legacy download holds the lock from
-blob selection through manifest publication. Its transfer, retry and progress
-contract is otherwise the existing contract. Legacy manifest writers and
-deletion load `rl_json` on demand. Legacy delete returns 1 after name removal,
+the shared publisher or collector. Both `download_model` and `pullModel` enter one
+`pullOperation`
+before taking the writer lock. Legacy downloads retain replacement, the
+library layout, model/tag result and support for metadata-only manifests.
+The catalog API still requires weights. Both save exact response bytes
+without appending a newline. HTTP errors now use bounded catalog codes.
+Only transient failures retry. The request timeout also bounds blob GETs,
+with idle reads capped at 30 seconds and blocks at 65536 bytes. Progress
+reports byte counts. The standalone URL resolver is a formatting helper
+and grants no redirect authority.
+
+Use `pullModel` with separate store values and option dictionaries for
+independent consumers, credentials and approved storage peers. Legacy
+settings are captured at entry. Extra `download_model` arguments remain
+ignored. A changed CDN address requires an explicit new binding.
+
+Legacy manifest writers and deletion load `rl_json` on demand.
+Legacy delete returns 1 after name removal,
 including when cleanup is blocked. It requests collection and requires
 external coordination of active consumers. Use catalog deletion with
 explicit protection to pass active digests. `recover` is available through
@@ -772,9 +786,11 @@ digest is insufficient to select the remote repository and tag.
 | `-progress` | Empty | Tcl command prefix receiving one event dictionary. |
 | `-retries` | `2` | Additional full attempts per resource, from 0 to 8. |
 | `-retryDelay` | `200` | Delay between attempts in milliseconds. |
-| `-timeout` | `300000` | Positive request timeout in milliseconds. Once streaming starts, the reader limits idle time to at most 30 seconds. |
+| `-timeout` | `300000` | Positive request timeout in milliseconds. |
+| `-idleTimeout` | Empty | Optional 1–300000 ms, at most `-timeout`. Covers the initial wait for a streamed GET body and gaps between blocks, including authorized storage. When omitted, the existing 30-second cap after streaming starts remains in effect. |
 | `-maxBytes` | Empty | Optional nonnegative signed 64-bit cap on the sum of unique declared blob sizes. The plan is charged before fetching blobs. |
-| `-redirects` | `4` | Same-origin redirect limit from 0 through 4. Zero rejects all redirects. |
+| `-redirects` | `4` | Shared redirect limit per resource attempt, from 0 through 4. Zero rejects all redirects. |
+| `-storagePeers` | Empty | Per-pull dictionary mapping exact HTTPS storage origins to fixed IPv4 addresses for blob GETs only. |
 | `-checkpoint` | Empty | Optional no-argument prefix. An error cancels at wire entry or a 25 ms wire poll. This profile admits one final CRLF-framed head up to 32 KiB. |
 | `-control` | Empty | Trusted publication phase prefix receiving `prepare`, `rename` or `committed` and the manifest digest while locked. |
 
@@ -859,11 +875,53 @@ cache entry is preserved and blocks the operation.
 Transport errors, truncated bodies and HTTP 408, 429 and 5xx can retry from
 byte zero. A length-policy error, wrong digest, invalid manifest, unsupported
 response or callback stop terminates the operation. The redirect loop has a
-five-request bound per attempt. Loopback redirects stay on HTTP loopback.
-Redirects accept root-relative or absolute paths on the original origin. An
-authenticated redirect must also stay within the selected repository. Pull restarts from byte zero. A complete cached blob can be
-verified and reused on a later run. HTTPS authentication was tested against a
-controlled loopback fixture.
+five-hop bound per attempt including the original request, apart from scoped
+authentication replay. HTTP stays on loopback. By default, redirects must be
+root-relative or absolute on the original origin. Registry credentials remain
+restricted to the selected repository. Verified cached blobs can be reused.
+
+### Optional HTTPS storage for blobs
+
+A trusted operator can select up to eight storage origins per HTTPS pull.
+Each key must be a canonical lowercase HTTPS origin with no trailing slash,
+userinfo, fragment or wildcard. An explicit port is part of the key. Supply
+one independently approved, canonical public IPv4 address per DNS name.
+Do not derive this policy automatically from an untrusted Location. Check
+the current storage operator and routing before replacing an expired binding.
+
+```tcl
+# storageHost and storageIPv4 come from trusted operator configuration.
+set peers [dict create "https://$storageHost" $storageIPv4]
+set result [::tclllama::catalog::pullModel $store $pinnedReference \
+    [dict create -storagePeers $peers -maxBytes $budget]]
+```
+
+Only a blob GET can leave the registry. Each storage hop is checked again,
+including absolute redirects between two approved peers. A root-relative
+redirect stays on its current storage origin. Cycles, downgrades, ambiguous
+paths and returns to the registry are rejected. Manifest and issuer requests
+never inherit this permission. The storage client has a fresh wire interpreter,
+no registry headers, cookies, token or challenge handler. It dials the numeric
+address directly without a second DNS lookup. Host, SNI and certificate
+verification still use the approved DNS name. Trust uses the pull CA bundle.
+
+Use ASCII request targets with valid percent escapes. The storage URL limit
+is 8192 characters. Unescaped fragments, backslashes, double slashes in paths,
+encoded path separators and dot segments are outside this profile. The query
+is forwarded verbatim, including ordering, duplicate keys and escape spelling.
+Keep signed locations out of logs. A transient failure restarts at the registry,
+under the same retry budget. Completion still requires a full body, declared
+length and SHA-256 check before publication.
+
+Private and special-use networks are excluded from public address bindings.
+For isolated TLS tests, a registry at localhost or 127.0.0.1 with an explicit
+port may authorize a different loopback origin on a nonprivileged port with
+the exact address 127.0.0.1. No other internal destinations are supported.
+The HTTP server defaults to zero redirects. Only the operator can bind
+`redirects` and `storagePeers` to an exact HTTPS repository in `pullSources`.
+See SERVER.md for separate worker, request and idle deadlines. Request
+JSON never selects a trust policy or a byte budget. Run `python3 -B tests/storage_redirect.py` with the
+installed package on TCLLIBPATH and Tcl 8.6 on PATH to test the policy locally.
 
 ### Publication and recovery
 
@@ -1052,8 +1110,8 @@ puts [list [dict get $result status] [dict get $result manifestDigest]]
 The catalog HTTP client for pull and push configures Tcl HTTP in a private
 interpreter with direct connections and no inherited proxies, cookies or
 keepalive state. Explicitly sourcing the legacy `ollama_registry.tcl`
-utility retains its interpreter-level HTTPS registration and uses the same
-TLS validation with the system trust bundle. HTTPS requests require a peer
+utility leaves the caller’s HTTPS registration alone. Its downloads use
+the same scoped TLS validation with the system trust bundle. HTTPS requests require a peer
 chain verified by Tcl TLS, plus independent
 verification of the actual leaf certificate's DNS name or IP address with
 `openssl x509`. DNS destinations use SNI. The client enables TLS 1.2 and
@@ -1100,8 +1158,8 @@ The client sends Basic credentials only to the configured HTTPS issuer and
 follows no issuer redirects. Bearer tokens are sent only to the scoped
 registry origin and repository. Push follows no HTTP redirects and rejects
 cross-origin upload locations, URL credentials, fragments and server-supplied
-queries. Authenticated pull follows only bounded same-origin, same-repository
-redirects. HTTPS-to-HTTP downgrade is rejected. Auth and TLS failures are
+queries. Authenticated registry requests stay on the same origin and repository.
+A permitted storage hop starts an anonymous request. HTTPS-to-HTTP downgrade is rejected. Auth and TLS failures are
 reported under `TCLLLAMA REGISTRY AUTH` and `TCLLLAMA REGISTRY TLS`.
 
 This is a tested loopback profile based on Docker Distribution Bearer
@@ -1128,8 +1186,8 @@ and 0.17.8. Store writers require Linux `flock`.
 
 The transfer client still requires complete downloads and monolithic uploads.
 Manifest indexes and variant selection, Ollama's signed token requests,
-external storage redirects and deployed HTTPS registries need dedicated
-profiles and verification. Server policy supplies authorization, response
+automatic storage discovery and IPv6 storage bindings remain outside the
+verified profile. Server policy supplies authorization, response
 encoding and error mapping. H2 owns incoming body framing. X1 owns execution
 coordination and X2 owns admission and the active-model protection supplied
 to deletion and recovery.

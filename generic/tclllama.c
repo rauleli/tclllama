@@ -3388,6 +3388,32 @@ static int DecodePromptBatch(LlamaState *state, const llama_batch &batch) {
 }
 
 /**
+ * @brief Check the exact prompt and completion reservation for scoped text work.
+ * @param[in,out] interp Interpreter carrying the worker checkpoint and error result.
+ * @param[in] state Live single-sequence context before prompt decode.
+ * @param[in] rows Tokenized prompt including inserted specials and framing.
+ * @param[in] past Prefix retained by the current call.
+ * @param[in] maximum Requested completion tokens, positive in the native producer.
+ * @retval TCL_OK The reservation fits or the caller uses ordinary binding semantics.
+ * @retval TCL_ERROR The scoped request exceeds the requested or effective capacity.
+ * Standalone generate and chat retain their context-limit termination policy.
+ */
+static int CheckScopedTextBudget(Tcl_Interp *interp, const LlamaState *state,
+    int rows, int past, int maximum) {
+    if (!Tcl_GetAssocData(interp, execution_checkpoint_key, nullptr)) {
+        return TCL_OK;
+    }
+    const int capacity = std::min<int>(state->n_ctx, llama_n_ctx_seq(state->ctx));
+    if (rows <= 0 || maximum <= 0 || maximum > capacity - past || rows > capacity - past - maximum) {
+        Tcl_SetObjResult(interp, Tcl_NewStringObj("prompt and output exceed text context", -1));
+        Tcl_SetErrorCode(interp, "TCLLLAMA", "GENERATION", "BUDGET", nullptr);
+        return TCL_ERROR;
+    }
+    return TCL_OK;
+}
+
+
+/**
  * @brief Implement llama::prefill handle tokenIds for sequence zero.
  * @param[in] cd Unused Tcl client data.
  * @param[in,out] interp Interpreter used for lookup, conversion, and result reporting.
@@ -4940,6 +4966,9 @@ static int Llama_Generate_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_O
             interp, Tcl_NewStringObj("new prompt tokens required after native memory editing", -1));
         return TCL_ERROR;
     }
+    if (CheckScopedTextBudget(interp, state, n_tok, past, parsed.sampling.n_predict) != TCL_OK) {
+        return TCL_ERROR;
+    }
     if (n_tok == 0) {
         Tcl_SetObjResult(interp, Tcl_NewStringObj("Prompt must produce at least one token", -1));
         return TCL_ERROR;
@@ -5177,6 +5206,9 @@ static int Llama_Chat(ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *cons
         return TCL_ERROR;
     }
 
+    if (CheckScopedTextBudget(interp, state, n_tok, 0, parsed.sampling.n_predict) != TCL_OK) {
+        return TCL_ERROR;
+    }
     if (n_tok >= state->n_ctx) {
         Tcl_SetObjResult(interp, Tcl_NewStringObj("Context overflow in chat", -1));
         return TCL_ERROR;

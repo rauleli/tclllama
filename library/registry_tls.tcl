@@ -98,9 +98,10 @@ proc ::tclllamaRegistryTls::verify {host kind args} {
 # ::tclllamaRegistryTls::secureSocket
 #
 # Description: Dial with mandatory peer trust and identity verification.
-# Syntax: ::tclllamaRegistryTls::secureSocket caFile ?socketOption ...? host port
+# Syntax: ::tclllamaRegistryTls::secureSocket caFile ?-peer binding? ?socketOption ...? host port
 # Arguments: caFile - Trusted bundle path or empty for the system bundle.
-#    args - Tcl HTTP socket constructor arguments.
+#    args - Optional checked {host port IPv4} binding, then Tcl HTTP socket arguments.
+#    The TLS identity and SNI always use the requested host, never its pinned address.
 # Returns: TLS channel for the requested authority.
 # Errors: Missing TLS support or socket construction errors.
 # Side effects: Opens a socket with DNS SNI and TLS 1.2 or TLS 1.3.
@@ -109,6 +110,13 @@ proc ::tclllamaRegistryTls::secureSocket {caFile args} {
         set caFile [trustBundle {}]
     }
     set host [lindex $args end-1]
+    if {[lindex $args 0] eq {-peer}} {
+        lassign [lindex $args 1] expected port address
+        if {$host ne $expected || [lindex $args end] ne $port} {
+            throw {TCLLLAMA REGISTRY TLS PEER} "unexpected storage authority"
+        }
+        set args [lreplace [lrange $args 2 end] end-1 end-1 $address]
+    }
     set options [list -request 1 -require 1 -cafile $caFile \
         -ssl2 0 -ssl3 0 -tls1 0 -tls1.1 0 -tls1.2 1 -tls1.3 1 \
         -command [list ::tclllamaRegistryTls::verify $host]]

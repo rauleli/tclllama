@@ -1,0 +1,117 @@
+#!/usr/bin/env tclsh
+# ========================================================================
+# server_pull_progress.test
+# Project: Tcl-Llama
+# Module: Administrative pull progress policy
+# License: MIT (repository LICENSE).
+# Description: Simulate sized catalog observations without allocating blob bodies.
+# Dependencies: Tcl 8.6, Tcltest and the indexed Tcl-Llama server.
+# Lifecycle: Isolated interpreter with a recording execution sink.
+# ========================================================================
+package require tcltest 2
+package require -exact tclllama::server 0.1.0
+namespace import ::tcltest::test
+
+namespace eval ::tclllama::execution {
+    proc checkpoint {} {
+        incr ::observations
+        if {$::cancel} {error cancelled}
+    }
+    proc emit {type bytes} {
+        lappend ::payloads $bytes
+    }
+}
+
+##########
+# ::simulatePull
+#
+# Description: Exercise simulated observations with two blobs, one cached descriptor and retries.
+# Syntax: simulatePull budget total attempts cached
+# Arguments: budget - X1 limits. total - Declared unique bytes. attempts - Retry bound.
+#    cached - Verified bytes already present.
+# Returns: State and emitted deltas via the recording sink.
+# Errors: Any unexpected return or failure.
+# Side effects: Resets capture counters and records each actual encoded delta.
+proc simulatePull {budget total attempts cached} {
+    set ::payloads {}
+    set ::observations 0
+    set ::cancel 0
+    set progressState [::tclllama::server::pull::progressState $budget $attempts]
+    set notify [list ::tclllama::server::pull::progress #[info level] stream]
+    set fields [dict create declaredBytes $total reusedBytes $cached downloadedBytes 0]
+    {*}$notify [dict replace $fields event resolve_manifest]
+    set digest sha256:[string repeat a 64]
+    set tiny sha256:[string repeat b 64]
+    set remaining [expr {$total - $cached}]
+    set components [list [dict create digest $digest size [expr {$remaining - 1}]] \
+        [dict create digest $tiny size 1] [dict create digest $tiny size 1]]
+    {*}$notify [dict replace $fields event manifest_resolved components $components]
+    if {$cached} {{*}$notify [dict replace $fields event component_check verification digest]}
+    foreach {key size} [list $tiny 1 $digest [expr {$remaining - 1}]] {
+        for {set n 1} {$n <= $attempts} {incr n} {
+            set transfer [dict merge $fields [dict create digest $key componentBytes $size attempt $n]]
+            {*}$notify [dict replace $transfer event transfer_start attemptBytes 0]
+            set step [expr {max(1, ($size + 4999) / 5000)}]
+            for {set offset 0} {$offset < $size} {} {
+                set offset [expr {min($size, $offset + $step)}]
+                {*}$notify [dict replace $transfer event progress attemptBytes $offset]
+            }
+            if {$n < $attempts} {
+                {*}$notify [dict replace $transfer event retry nextAttempt [expr {$n + 1}]]
+            }
+        }
+        dict incr fields downloadedBytes $size
+        {*}$notify [dict replace $fields event verify digest $key]
+        {*}$notify [dict replace $fields event blob_ready digest $key]
+    }
+    {*}$notify [dict replace $fields event publish]
+    {*}$notify [dict replace $fields event terminal status published]
+    return $progressState
+}
+
+set limits {events 4096 bytes 1048576 record 2048}
+foreach amount {65536 67108864 1073741824 4294967296 17179869184 34359738368 137438953472 9223372036854775807} {
+    test adaptive-$amount {bound actual bytes while preserving control events and counters} -body {
+        set state [simulatePull $limits $amount 3 17]
+        set sizes 0
+        set maximum 0
+        set kinds {}
+        set attempts {}
+        foreach bytes $payloads {
+            incr sizes [string length $bytes]
+            set maximum [expr {max($maximum,[string length $bytes])}]
+            set event [encoding convertfrom utf-8 $bytes]
+            lappend kinds [dict get $event event]
+            if {[dict get $event event] eq "progress"} {lappend attempts [dict get $event attempt]}
+        }
+        set count [llength $payloads]
+        puts [list $amount stride [dict get $state stride] records $count bytes $sizes maxRecord $maximum observations $observations]
+        list [expr {$count < 4096 && $sizes < 1048576 && $maximum <= 2048}] \
+            [expr {"publish" in $kinds && "retry" in $kinds && "verify" in $kinds}] \
+            [lsort -unique $attempts] [expr {[dict get $state counters downloadedBytes] == $amount-17}]
+    } -result {1 1 {1 2 3} 1}
+}
+
+test adaptive-exhaustion {reserve phases and check cancellation after optional budget runs out} -body {
+    set state [simulatePull {events 10 bytes 2400 record 256} 137438953472 3 1]
+    set kinds [lmap bytes $payloads {dict get [encoding convertfrom utf-8 $bytes] event}]
+    set progressState $state
+    set ::cancel 1
+    set answer [::tclllama::server::pull::progress #[info level] stream {event progress attemptBytes 1}]
+    list [expr {[llength $payloads] <= 10 && "publish" in $kinds}] $answer
+} -result {1 cancel}
+
+test adaptive-cached {full cache with repeated descriptor and fixed reply retains verified counters} -body {
+    set ::payloads {}
+    set ::cancel 0
+    set progressState [::tclllama::server::pull::progressState $limits 2]
+    set notify [list ::tclllama::server::pull::progress #[info level] fixed]
+    {*}$notify {event manifest_resolved declaredBytes 100 reusedBytes 0 downloadedBytes 0}
+    {*}$notify {event component_check declaredBytes 100 reusedBytes 100 downloadedBytes 0}
+    {*}$notify {event terminal declaredBytes 100 reusedBytes 100 downloadedBytes 0}
+    list $payloads [dict get $progressState counters]
+} -result {{} {declaredBytes 100 reusedBytes 100 downloadedBytes 0}}
+
+set failed $::tcltest::numTests(Failed)
+::tcltest::cleanupTests
+exit [expr {$failed != 0}]

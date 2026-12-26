@@ -266,6 +266,23 @@ proc ::tclllama::execution::thread::owner::beginEffect {} {
 }
 
 ##########
+# ::tclllama::execution::thread::owner::deltaBudget
+#
+# Description: Expose the current job's remaining delta capacity to its producer.
+# Syntax: deltaBudget
+# Arguments: None.
+# Returns: Dictionary with events, bytes and maximum record size.
+# Errors: Requires an active owner context.
+# Side effects: None. Credit and execution limits remain under X1 control.
+proc ::tclllama::execution::thread::owner::deltaBudget {} {
+    variable context
+    set limits [dict get $context limits]
+    return [dict create events [expr {[dict get $limits totalDeltas] - [dict get $context deltas]}] \
+        bytes [expr {[dict get $limits totalDeltaBytes] - [dict get $context deltaBytes]}] \
+        record [dict get $limits deltaBytes]]
+}
+
+##########
 # ::tclllama::execution::thread::owner::emit
 #
 # Description: Offer advisory progress or publish a delta after credit is available.
@@ -367,6 +384,7 @@ proc ::tclllama::execution::thread::owner::produce {child request} {
         interp eval $child {namespace eval ::tclllama::execution {}}
         interp alias $child ::tclllama::execution::checkpoint {} [namespace current]::checkpoint
         interp alias $child ::tclllama::execution::emit {} [namespace current]::emit
+        interp alias $child ::tclllama::execution::deltaBudget {} [namespace current]::deltaBudget
         interp alias $child ::tclllama::execution::beginEffect {} [namespace current]::beginEffect
     } else {
         lassign $ownerIdentity owner generation

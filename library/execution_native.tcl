@@ -78,6 +78,19 @@ proc ::tclllama::execution::native::signalBridge {action correlation} {
 }
 
 ##########
+# ::tclllama::execution::native::resultLimit
+#
+# Description: Size an extended text result within the existing pack ceiling.
+# Syntax: resultLimit tokens
+# Arguments: tokens - Validated generation ceiling or requested token count.
+# Returns: Bytes for the legacy envelope plus 64 bytes per additional token.
+# Errors: Invalid integer arithmetic propagates.
+# Side effects: None.
+proc ::tclllama::execution::native::resultLimit {tokens} {
+    return [expr {16384 + 64 * max(0, $tokens - 128)}]
+}
+
+##########
 # ::tclllama::execution::native::pack
 #
 # Description: Encode a value as bounded UTF-8 bytes for execution transport.
@@ -273,7 +286,7 @@ proc ::tclllama::execution::native::validateMedia {request} {
 # Syntax: validate request
 # Arguments: request - Native request dictionary, with a trusted local model path.
 # Returns: Validated request with defaults.
-# Errors: EXECUTION NATIVE INPUT for invalid fields or values.
+# Errors: EXECUTION NATIVE INPUT for invalid fields, text capacity or sampling values.
 # Side effects: None.
 # Processing flow: P1. Check the base envelope. P2. Validate text controls and
 #    history and embedding inputs. P3. Validate termination and media inputs.
@@ -285,7 +298,7 @@ proc ::tclllama::execution::native::validate {request} {
     dict for {key value} $request {
         if {$key ni {operation model text stream maxTokens seed stops stopIds loadMode projector rgb128
                 messages render temperature topK topP metrics preload texts dimensions truncate
-                system template format sampling thinking toolOptions media suffix logprobs topLogprobs}} {
+                system template format sampling thinking toolOptions media suffix logprobs topLogprobs textContext}} {
             throw {EXECUTION NATIVE INPUT} "unknown native request field"
         }
     }
@@ -348,7 +361,19 @@ proc ::tclllama::execution::native::validate {request} {
             throw {EXECUTION NATIVE INPUT} "native real outside its accepted range"
         }
     }
-    foreach {key minimum maximum} {maxTokens 1 128 seed 0 2147483647 topK 1 1000} {
+    set ceiling 128
+    if {[dict exists $request textContext]} {
+        set capacity [dict get $request textContext]
+        if {$operation ni {generate chat} || [dict exists $request media] ||
+                ![regexp {^[1-9][0-9]{2,4}$} $capacity] ||
+                $capacity < 512 || $capacity > 32768 || $capacity % 256} {
+            throw {EXECUTION NATIVE INPUT} "invalid text context"
+        }
+        set ceiling [expr {min(1024, $capacity - 1)}]
+    } elseif {$operation in {generate chat} && ![dict exists $request media]} {
+        dict set request textContext 512
+    }
+    foreach {key minimum maximum} [list maxTokens 1 $ceiling seed 0 2147483647 topK 1 1000] {
         set value [dict get $request $key]
         if {![regexp {^(0|[1-9][0-9]{0,9})$} $value] ||
                 $value < $minimum || $value > $maximum} {
@@ -746,7 +771,7 @@ proc ::tclllama::execution::native::renderTextPlan {model messages request} {
 proc ::tclllama::execution::native::inferTextPlan {plan request sampling resident loadUs} {
     variable frame
     # --- P1. Execute with the existing text service bounds and checkpoint hooks
-    set options [dict create n_ctx 512 n_batch 128 n_ubatch 32 n_threads 1 diagnostics 1 \
+    set options [dict create n_ctx [dict get $request textContext] n_batch 128 n_ubatch 32 n_threads 1 diagnostics 1 \
         max_tokens [dict get $request maxTokens] sampling $sampling]
     set toolMode [dict exists $request toolOptions]
     if {$toolMode && [dict get [$plan info] capabilities structured] ne "supported"} {
@@ -959,7 +984,7 @@ proc ::tclllama::execution::native::inferVisual {request residentToken checkpoin
 proc ::tclllama::execution::native::inferFim {model request sampling resident loadUs} {
     package require -exact tclllama::json 0.1.0
     # --- P1. Give the whole frame and the output reserve to N5B
-    set capacity [expr {min(512, [dict get [llama::info $model] model n_ctx_train])}]
+    set capacity [expr {min([dict get $request textContext], [dict get [llama::info $model] model n_ctx_train])}]
     set options [dict create n_ctx $capacity n_batch 128 n_ubatch 32 n_threads 1 \
         max_tokens [dict get $request maxTokens] sampling $sampling]
     try {
@@ -1058,6 +1083,12 @@ proc ::tclllama::execution::native::infer {request residentToken checkpointCmd} 
         if {[dict get $request preload]} {
             return [dict create type preload loadUs $loadUs]
         }
+        if {[dict exists $request textContext]} {
+            set capacity [dict get $request textContext]
+            if {$capacity > 512 && $capacity > [dict get [llama::info $model] model n_ctx_train]} {
+                throw {EXECUTION PRODUCER INPUT} "text context exceeds model training capacity"
+            }
+        }
         if {[dict exists $request suffix]} {
             return [inferFim $model $request $sampling $resident $loadUs]
         }
@@ -1131,14 +1162,14 @@ proc ::tclllama::execution::native::infer {request residentToken checkpointCmd} 
                 }
                 return -options $details $message
             }
-            if {![llength $ids] || [llength $ids] >= 512} {
+            if {![llength $ids] || [llength $ids] > $capacity - $maxTokens} {
                 throw {EXECUTION PRODUCER INPUT} "rendered prompt exceeds text context capacity"
             }
             $plan close
             set plan {}
         }
         set began [clock clicks -microseconds]
-        set context [llama::context_create $model 512 -options $contextOptions]
+        set context [llama::context_create $model $capacity -options $contextOptions]
         if {$resident} {
             ::tclllama::resident::contextEvent contextCreates \
                 [expr {[clock clicks -microseconds] - $began}]
@@ -1295,8 +1326,10 @@ proc ::tclllama::execution::native::runScoped {request checkpointCmd emitCmd cor
             lassign [dict get $frame failure] message options
             return -options $options $message
         }
-        if {[string length [pack $result]] > 16384} {
-            throw {EXECUTION PRODUCER LIMIT} "native result exceeds 16 KiB"
+        set limit [expr {[dict exists $request textContext] && [dict exists $request maxTokens]
+            ? [resultLimit [dict get $request maxTokens]] : 16384}]
+        if {[string length [pack $result]] > $limit} {
+            throw {EXECUTION PRODUCER LIMIT} "native result exceeds its byte budget"
         }
         return $result
     } on error {result details} {
@@ -1339,6 +1372,8 @@ if {[llength [info commands ::tclllama::execution::checkpoint]] &&
                     [::tclllama::execution::correlation] $token]]
         } trap {TCLLLAMA EMBEDDING} {message options} {
             throw {EXECUTION PRODUCER INPUT} "invalid embedding input"
+        } trap {TCLLLAMA GENERATION BUDGET} {message options} {
+            throw {EXECUTION PRODUCER INPUT} "prompt and output exceed text context"
         } trap {TCLLLAMA GENERATION SCHEMA} {message options} {
             throw {EXECUTION PRODUCER INPUT} "unsupported JSON Schema"
         } trap {EXECUTION PRODUCER} {message options} {

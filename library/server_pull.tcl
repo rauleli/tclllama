@@ -53,8 +53,12 @@ proc ::tclllama::server::pull::configure {sources {operation pull}} {
             if {[dict get $identity canonical] ne "$key:latest"} {
                 error source
             }
-            set profile [::tclllama::application::schema::options \
-                 {scheme https cafile {} realm {} service {} credentials {}} $input]
+            set defaults {scheme https cafile {} realm {} service {} credentials {}}
+            if {$operation eq "pull"} {
+                dict set defaults redirects 0
+                dict set defaults storagePeers {}
+            }
+            set profile [::tclllama::application::schema::options $defaults $input]
             dict with profile {
                 if {$scheme ni {http https} || ($scheme eq "http" &&
                     (![regexp {^127\.0\.0\.1(?::[1-9][0-9]{0,4})?$} $host] ||
@@ -76,13 +80,21 @@ proc ::tclllama::server::pull::configure {sources {operation pull}} {
                 }
                 set options [dict create -scheme $scheme -cafile $cafile -auth $auth]
                 if {$operation eq "pull"} {
-                    dict set options -redirects 0
+                    if {($redirects ne "0" && $scheme ne "https") ||
+                        ($storagePeers ne {} && $redirects eq "0")} {
+                        error redirects
+                    }
+                    dict set options -redirects $redirects
+                    dict set options -storagePeers $storagePeers
                     set effective [::tclllama::catalog::pullOptions $options]
                 } else {
                     set effective [dict merge $options {-timeout 15000}]
                 }
-                ::tclllama::catalog::remote::settings "$scheme://$host/v2/$owner/$model" \
-                    "$owner/$model" $operation $effective
+                set client [::tclllama::catalog::remote::settings "$scheme://$host/v2/$owner/$model" \
+                    "$owner/$model" $operation $effective]
+                if {$operation eq "pull"} {
+                    ::tclllama::catalog::remote::storagePeers $storagePeers [dict get $client origin]
+                }
             }
         }]} {
             throw {SERVER CONFIG} "invalid $operation repository policy"
@@ -166,6 +178,7 @@ proc ::tclllama::server::pull::request {service request} {
     set settings [dict get $instance settings]
     set options [dict merge [dict get $instance pullSources $key] [dict create \
          -maxBytes [dict get $settings pullBytes] -timeout [dict get $settings pullRequestMs] \
+         -idleTimeout [dict get $settings pullIdleMs] \
          -retries [dict get $settings pullRetries] -retryDelay 100]]
     return [::tclllama::server::administration::job $service mutation [dict get $instance writeStore] \
          pull [list $reference $options $mode] [dict get $settings pullMs] $mode \
@@ -173,37 +186,70 @@ proc ::tclllama::server::pull::request {service request} {
 }
 
 ##########
+# ::tclllama::server::pull::progressState
+#
+# Description: Partition effective X1 capacity for one administrative pull.
+# Syntax: progressState budget attempts
+# Arguments: budget - X1 delta capacity. attempts - Maximum attempts per resource.
+# Returns: Pull callback state with separate quotas for phases, controls and samples.
+# Errors: None for validated X1 settings.
+# Side effects: None.
+proc ::tclllama::server::pull::progressState {budget attempts} {
+    dict with budget {
+        # Reserve up to four full records for operation phases, including publication.
+        set phaseEvents [expr {min(4, $events / 2, $bytes / (2 * $record))}]
+        set phaseBytes [expr {$phaseEvents * $record}]
+        set samples [expr {($events - $phaseEvents) / 2}]
+        set sampleBytes [expr {($bytes - $phaseBytes) / 2}]
+        return [dict create record $record attempts $attempts counters {} stride 1 nextBytes 1 \
+            phase [dict create events $phaseEvents bytes $phaseBytes] \
+            sample [dict create events $samples bytes $sampleBytes] \
+            control [dict create events [expr {$events - $phaseEvents - $samples}] \
+                bytes [expr {$bytes - $phaseBytes - $sampleBytes}]]]
+    }
+}
+
+##########
 # ::tclllama::server::pull::progress
 #
-# Description: Project only bounded, public L1C observations into one X1 delta.
-# Syntax: progress mode event
-# Arguments: mode - fixed or stream; event - Trusted L1C observation.
+# Description: Observe every callback and emit only bounded administrative deltas.
+# Syntax: progress stateFrame mode event
+# Arguments: stateFrame - Owning run frame. mode - Fixed or stream. event - Catalog event.
 # Returns: continue or cancel.
-# Errors: Producer errors follow the L1C callback contract.
-# Side effects: Retains public counts for a confirmed terminal and emits credited deltas.
-# Processing flow: P1. Check cancellation and select the event. P2. Emit allowed fields.
-# Execution cycle: Synchronous during pull. Progress is sampled per 256 KiB or at
-#    component end. X1 holds the producer while waiting for credit.
-proc ::tclllama::server::pull::progress {mode event} {
-    variable counters
-    variable nextBytes
-    # --- P1. Observe cancellation and sample byte progress
+# Errors: Non-budget execution errors propagate.
+# Side effects: Updates only this operation's counters and emits against X1 credit.
+proc ::tclllama::server::pull::progress {stateFrame mode event} {
+    upvar $stateFrame progressState state
     if {[catch {::tclllama::execution::checkpoint}]} {
         return cancel
     }
-    set counters [dict filter $event key declaredBytes downloadedBytes reusedBytes]
+    dict set state counters [dict filter $event key declaredBytes downloadedBytes reusedBytes]
     set kind [dict get $event event]
     if {$mode eq "fixed" || $kind eq "terminal"} {
         return continue
     }
+
+    # --- P1. Compute one stride for the whole acquisition, including possible retries.
+    set group control
     switch -- $kind {
-        transfer_start {set nextBytes 262144}
+        manifest_resolved {
+            set planned [expr {[dict get $event declaredBytes] * [dict get $state attempts]}]
+            # Use a conservative record estimate for planning. Charge actual bytes below.
+            set estimate [expr {min(512, [dict get $state record])}]
+            set slots [expr {max(1, min([dict get $state sample events],
+                [dict get $state sample bytes] / $estimate))}]
+            dict set state stride [expr {max(1, ($planned + $slots - 1) / $slots)}]
+            set group phase
+        }
+        transfer_recovered - resolve_manifest - publish {set group phase}
+        transfer_start {dict set state nextBytes [dict get $state stride]}
         progress {
             set current [dict get $event attemptBytes]
-            if {$current < $nextBytes && $current != [dict get $event componentBytes]} {
+            if {$current < [dict get $state nextBytes] && $current != [dict get $event componentBytes]} {
                 return continue
             }
-            set nextBytes [expr {$current + 262144}]
+            dict set state nextBytes [expr {$current + [dict get $state stride]}]
+            set group sample
         }
     }
 
@@ -223,12 +269,22 @@ proc ::tclllama::server::pull::progress {mode event} {
         publish {dict set data status "writing manifest"}
         default {dict set data status [string map {_ { }} $kind]}
     }
-    if {[catch {::tclllama::execution::emit delta [encoding convertto utf-8 $data]} message details]} {
+    set payload [encoding convertto utf-8 $data]
+    set cost [string length $payload]
+    if {![dict get $state $group events] || $cost > [dict get $state record] ||
+        $cost > [dict get $state $group bytes]} {
+        return continue
+    }
+    if {[catch {::tclllama::execution::emit delta $payload} message details]} {
         if {[dict get $details -errorcode] eq {EXECUTION PRODUCER CANCEL}} {
             return cancel
         }
         return -options $details $message
     }
+    set budget [dict get $state $group]
+    dict incr budget events -1
+    dict incr budget bytes -$cost
+    dict set state $group $budget
     return continue
 }
 
@@ -286,12 +342,15 @@ proc ::tclllama::server::pull::failure {code phase digest counters} {
 # Processing flow: P1. Invoke L1C with checkpoint and effect hooks. P2. Classify the result.
 # Execution cycle: Invoked once by the X1 producer while occupying mutation admission.
 proc ::tclllama::server::pull::run {store reference options mode} {
-    variable counters {}
-    variable nextBytes 262144
+    set progressState [dict create counters {}]
+    if {$mode eq "stream"} {
+        set attempts [expr {1 + [dict get [::tclllama::catalog::pullOptions $options] -retries]}]
+        set progressState [progressState [::tclllama::execution::deltaBudget] $attempts]
+    }
     set ::tclllama::server::administration::mutation {}
     # --- P1. Acquire and publish through the existing L1C transaction
     set options [dict merge $options [dict create \
-         -progress [list [namespace current]::progress $mode] \
+         -progress [list [namespace current]::progress #[info level] $mode] \
          -checkpoint ::tclllama::execution::checkpoint \
          -control ::tclllama::server::administration::mutationPhase]]
     set code [catch {::tclllama::catalog::pullModel $store $reference $options} result details]
@@ -299,9 +358,9 @@ proc ::tclllama::server::pull::run {store reference options mode} {
     # --- P2. Project only the verified result or the witnessed phase
     if {$code} {
         lassign $::tclllama::server::administration::mutation phase digest
-        return [failure [dict get $details -errorcode] $phase $digest $counters]
+        return [failure [dict get $details -errorcode] $phase $digest [dict get $progressState counters]]
     }
-    return [list 200 [dict merge $counters [dict create status success \
+    return [list 200 [dict merge [dict get $progressState counters] [dict create status success \
          outcome [dict get $result status] digest [dict get $result manifestDigest]]]]
 }
 

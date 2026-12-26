@@ -249,18 +249,51 @@ try {
                 [file join $registry blob-[string range $digest 7 end]] 1000]
         }
         set ::pullRequested {}
-        rename ::tclllama::catalog::pullWireAttempt ::pullOriginalAttempt
-        interp alias {} ::tclllama::catalog::pullWireAttempt {} ::pullFakeAttempt
+        rename ::tclllama::catalog::remote::pullWireAttempt ::pullOriginalAttempt
+        interp alias {} ::tclllama::catalog::remote::pullWireAttempt {} ::pullFakeAttempt
     } -body {
         set pin sha256:[::tclllamaRegistryHash::hashBytes $payload [::tclllamaRegistryHash::provider]]
         set event [runPull $f {} @$pin]
         list [dict get $event status] [expr {[dict get $event manifestDigest] eq $pin}] \
             [llength $::pullRequested] [dict get $event downloadedBytes]
     } -cleanup {
-        rename ::tclllama::catalog::pullWireAttempt {}
-        rename ::pullOriginalAttempt ::tclllama::catalog::pullWireAttempt
+        rename ::tclllama::catalog::remote::pullWireAttempt {}
+        rename ::pullOriginalAttempt ::tclllama::catalog::remote::pullWireAttempt
         stopPullChild pullServer
     } -result {published 1 3 37}
+
+    test pull-legacy-0.2 {both entry points use one lock and wire per operation} -setup {
+        set f [pullFixture $fixtureRoot compatibility]
+        set registryQuietLoad 1
+        source [file join $::tclllama::catalog::remote::SCRIPT_DIR ollama_registry.tcl]
+        set ::ollama_registry::registry_scheme http
+        set ::ollama_registry::registry_host [lindex [split [dict get $f reference] /] 0]
+        set ::ollama_registry::models_dir [dict get $f root]
+        ::ollama_registry::silent
+        set watched {::tclllamaStoreTxn::acquire ::tclllamaStoreTxn::publish
+            ::tclllama::catalog::remote::wireRequest ::http::geturl}
+        set observer [list apply {{cmd op} {lappend ::calls [namespace tail [lindex $cmd 0]]}}]
+        foreach name $watched {
+            trace add execution $name enter $observer
+        }
+    } -body {
+        set ::calls {}
+        set legacy [::ollama_registry::download_model team/sample ignored]
+        set first $::calls
+        set ::calls {}
+        set reread [runPull $f]
+        set second $::calls
+        set ::calls {}
+        dict set f store [::tclllama::catalog::openStore [file join $fixtureRoot separate]]
+        set direct [runPull $f]
+        list $legacy $first $second [dict get $reread reusedBytes] \
+            [dict get $direct status] [expr {$::calls eq $first}]
+    } -cleanup {
+        foreach name $watched {
+            trace remove execution $name enter $observer
+        }
+        stopPullChild pullServer
+    } -result {{team/sample latest} {acquire wireRequest wireRequest wireRequest publish} {acquire wireRequest} 37 published 1}
 
     test pull-success-1.1 {pull publishes exact bytes and catalog operations share the result} -setup {
         set f [pullFixture $fixtureRoot success]

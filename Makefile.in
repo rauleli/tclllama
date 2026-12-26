@@ -85,7 +85,7 @@ LIBRARY_SCRIPTS = model_catalog.tcl catalog_blobs.tcl catalog_mutations.tcl \
     catalog_pull.tcl catalog_push.tcl catalog_modelfile.tcl catalog_create.tcl \
     registry_client.tcl registry_wire.tcl registry_tls.tcl registry_sha256.tcl \
     registry_transaction.tcl ollama_registry.tcl \
-    model_resident.tcl $(SERVER_SCRIPTS)
+    model_resident.tcl profile.tcl $(SERVER_SCRIPTS)
 
 all: $(SHLIB) pkgIndex.tcl $(LIBRARY_SCRIPTS) $(HTTP_SOCKET_SHLIB) sha256
 

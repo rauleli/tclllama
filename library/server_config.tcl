@@ -45,6 +45,9 @@ namespace eval ::tclllama::server::config {
         cancelMs        {2000 1 60000}
         releaseMs       {2000 1 60000}
         inferenceMs     {60000 1000 600000}
+        textContext     {512 512 32768}
+        textDefaultTokens {16 1 1024}
+        textMaxTokens   {128 1 1024}
         residentMiB     {2048 1 32768}
         residentCount   {1 1 16}
         catalogRoot     {}
@@ -57,9 +60,10 @@ namespace eval ::tclllama::server::config {
         writeLayout     registry
         writeAliases    {}
         pullSources     {}
-        pullBytes       {67108864 1 67108864}
-        pullMs          {60000 1000 120000}
-        pullRequestMs   {15000 100 60000}
+        pullBytes       {67108864 1 9223372036854775807}
+        pullMs          {60000 1000 86400000}
+        pullRequestMs   {15000 100 3600000}
+        pullIdleMs      {30000 1 300000}
         pullRetries     {1 0 2}
         pushRoot        {}
         pushLayout      registry
@@ -114,6 +118,11 @@ proc ::tclllama::server::config::values {pairs} {
                 set valid [expr {![catch {llength $value} count] && $count <= 16 &&
                     [string bytelength $value] <= 4096}]
             }
+            pullBytes {
+                # Only this quota accepts a canonical positive signed 64-bit count.
+                set valid [expr {[regexp {^[1-9][0-9]{0,18}$} $value] &&
+                    $value <= [lindex [dict get $SETTINGS pullBytes] 2]}]
+            }
             default {
                 lassign [lrange [dict get $SETTINGS $key] 1 end] minimum maximum
                 set valid [expr {[regexp {^(0|[1-9][0-9]{0,7})$} $value] &&
@@ -144,6 +153,11 @@ proc ::tclllama::server::config::effective {overrides} {
         dict set defaults $key [lindex $spec 0]
     }
     set settings [dict merge $defaults [values $overrides]]
+    set context [dict get $settings textContext]
+    set maximum [dict get $settings textMaxTokens]
+    if {$context % 256 || $maximum >= $context || [dict get $settings textDefaultTokens] > $maximum} {
+        throw {SERVER CONFIG} "expected aligned textContext and default <= maximum < context"
+    }
     if {[llength [dict get $settings models]]} {
         if {![dict get $settings workers] || [dict get $settings catalogRoot] eq {}} {
             throw {SERVER CONFIG} "models require catalogRoot and workers"
@@ -167,10 +181,16 @@ proc ::tclllama::server::config::effective {overrides} {
             throw {SERVER CONFIG} "catalog routes require a positive bodyBytes"
         }
     }
-    if {[dict get $settings pullSources] ne {} &&
-        ([dict get $settings writeRoot] eq {} ||
-            [dict get $settings pullRequestMs] > [dict get $settings pullMs])} {
-        throw {SERVER CONFIG} "pull requires writeRoot and a request deadline within pullMs"
+    if {![dict exists $overrides pullIdleMs]} {
+        dict set settings pullIdleMs [expr {min([dict get $settings pullIdleMs],
+            [dict get $settings pullRequestMs])}]
+    }
+    if {[dict get $settings pullIdleMs] > [dict get $settings pullRequestMs] ||
+        [dict get $settings pullRequestMs] > [dict get $settings pullMs]} {
+        throw {SERVER CONFIG} "expected pullIdleMs <= pullRequestMs <= pullMs"
+    }
+    if {[dict get $settings pullSources] ne {} && [dict get $settings writeRoot] eq {}} {
+        throw {SERVER CONFIG} "pull requires writeRoot"
     }
     if {([dict get $settings pushAliases] ne {} || [dict get $settings pushDestinations] ne {}) &&
         [dict get $settings pushRoot] eq {}} {

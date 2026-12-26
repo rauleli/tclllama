@@ -6,7 +6,7 @@
 # Description: Bind authorized catalog recipes and project X1 events to HTTP JSON.
 # Public API: None. Sourced by server.tcl.
 # Dependencies: Tcl 8.6, application, catalog, resident and native execution packages.
-# Files: Reads selected catalog manifests and descriptors synchronously at startup.
+# Files: Reads catalog manifests, descriptors and extended text metadata during startup.
 # Configuration: See SERVER.md for model authorization and resource settings.
 # Lifecycle: The server owns the fixed routing table; X1 and X2 own work and weights.
 # Restrictions: Linux CPU, loopback, closed text and visual profiles.
@@ -32,7 +32,7 @@ namespace eval ::tclllama::server::inference {}
 # Arguments: settings - Validated server configuration with a nonempty model list.
 # Returns: Dict of public selectors, Thread owner specs and X2 policy settings.
 # Errors: SERVER CONFIG for an unsupported recipe or owner count; catalog errors propagate.
-# Side effects: Reads selected local manifests and bounded configuration data.
+# Side effects: Reads local manifests, bounded configuration data and optional GGUF metadata.
 # Processing flow: P1. Open the configured store. P2. Resolve and deduplicate recipes.
 #    P3. Return limits for the single local executor.
 proc ::tclllama::server::inference::configure {settings} {
@@ -76,7 +76,7 @@ proc ::tclllama::server::inference::configure {settings} {
         set size [dict get $weight size]
         set recipe [::tclllama::resident::catalogRecipe $store $digest $size]
         set projectorDigest {}
-        set contextLength 512
+        set contextLength [dict get $settings textContext]
         set estimate $profile
         if {[llength $projectors]} {
             if {[llength $projectors] != 1} {
@@ -100,6 +100,9 @@ proc ::tclllama::server::inference::configure {settings} {
                 dict set estimate threads 2
                 incr visualOwners
             }
+            if {[dict get $settings textContext] > 512} {
+                set estimate [textEstimate $recipe $estimate [dict get $settings textContext]]
+            }
             dict set profiles $owner $estimate
         }
         set identity [dict get $record identity]
@@ -119,6 +122,63 @@ proc ::tclllama::server::inference::configure {settings} {
         marginBytes 33554432 threads [expr {$workers + $visualOwners}] residents [dict get $settings residentCount] acquisitions 1]
     set policy [dict create profiles $profiles limits $limits ttl 300000]
     return [dict create models $models owners $owners policy $policy visual [expr {$visualOwners > 0}]]
+}
+
+##########
+# ::tclllama::server::inference::textEstimate
+#
+# Description: Admit an extended CPU context against the GGUF and the X2 ledger.
+# Syntax: textEstimate recipe estimate length
+# Arguments: recipe - Authorized weight path. estimate - Existing charges for this owner.
+#    length - Requested aligned text positions above the historical floor.
+# Returns: Per-owner maxima for disposable text and any other authorized operation.
+# Errors: SERVER CONFIG for missing, inconsistent or insufficient model declarations.
+# Side effects: Reads local GGUF metadata without mapping tensor data.
+# Processing flow: P1. Check capacity and attention geometry. P2. Charge both F16 caches.
+proc ::tclllama::server::inference::textEstimate {recipe estimate length} {
+    package require -exact tclllama 0.1.0
+    # --- P1. Inspect the declared training bound and scalar attention dimensions
+    set handle {}
+    try {
+        set handle [llama::gguf_open [dict get $recipe path]]
+        set fields [::tclllama::catalog::administrativeGgufFields $handle]
+        set arch [dict get $fields general.architecture value]
+        foreach key {context_length embedding_length block_count attention.head_count attention.head_count_kv} {
+            set value [dict get $fields $arch.$key value]
+            if {![string is integer -strict $value] || $value <= 0} {
+                error "invalid attention geometry"
+            }
+            set shape($key) $value
+        }
+        if {$length > $shape(context_length) || $shape(embedding_length) % $shape(attention.head_count)} {
+            error "unsupported context"
+        }
+        set width 0
+        foreach kind {key value} {
+            set field $arch.attention.${kind}_length
+            set size [expr {$shape(embedding_length) / $shape(attention.head_count)}]
+            if {![catch {llama::gguf $handle get $field} entry]} {
+                set size [dict get $entry value]
+            }
+            if {![string is integer -strict $size] || $size <= 0} {
+                error "invalid attention width"
+            }
+            incr width $size
+        }
+    } on error {message options} {
+        throw {SERVER CONFIG} "extended text context requires compatible GGUF attention metadata"
+    } finally {
+        if {$handle ne {}} {
+            llama::gguf_close $handle
+        }
+    }
+
+    # --- P2. Allow two bytes per K/V element and retain the larger profile charges
+    set cache [expr {2 * $length * $shape(block_count) * $shape(attention.head_count_kv) * $width}]
+    dict set estimate kvBytes [expr {max([dict get $estimate kvBytes], $cache)}]
+    set metadata [expr {16777216 + 4096 * ($length - 512)}]
+    dict set estimate contextBytes [expr {max([dict get $estimate contextBytes], $metadata)}]
+    return $estimate
 }
 
 ##########
@@ -381,14 +441,15 @@ proc ::tclllama::server::inference::chatInput {values} {
 # ::tclllama::server::inference::input
 #
 # Description: Validate nested JSON data and map options to the native inference contract.
-# Syntax: input operation values
+# Syntax: input operation values settings
 # Arguments: operation - generate or chat. values - Typed fields of the root object.
+#    settings - Effective operator controls kept separate from the JSON fields.
 # Returns: Dict of native work, mode and TTL. Empty input selects the load control.
 # Errors: Invalid nested structure or option raises a Tcl error.
 # Side effects: None.
 # Processing flow: P1. Select delivery and lifetime. P2. Validate options.
 #    P3. Bind text, rendering, observation and format or select preload/unload.
-proc ::tclllama::server::inference::input {operation values} {
+proc ::tclllama::server::inference::input {operation values settings} {
     # --- P1. Read delivery and residence controls
     set allowed {model stream options keep_alive system template format think logprobs top_logprobs}
     if {$operation eq "generate"} {
@@ -410,11 +471,14 @@ proc ::tclllama::server::inference::input {operation values} {
     }
 
     # --- P2. Map only validated native sampling controls
-    set options [dict create num_predict {maxTokens int64 1 128} \
-        seed {seed int64 0 2147483647} temperature {temperature double 0 2} \
+    set options [dict create seed {seed int64 0 2147483647} temperature {temperature double 0 2} \
         top_k {topK int64 1 1000} top_p {topP double 0 1}]
     if {[dict exists $values options]} {
         dict for {key node} [lindex [dict get $values options] 1] {
+            if {$key eq "num_predict"} {
+                dict set native maxTokens [::tclllama::json::toNumber $node int64]
+                continue
+            }
             if {[dict exists $options $key]} {
                 lassign [dict get $options $key] nativeKey type low high
             } else {
@@ -492,6 +556,14 @@ proc ::tclllama::server::inference::input {operation values} {
             error "expected json, a schema object or an empty format"
         }
     }
+    if {![dict exists $native media]} {
+        dict set native textContext [dict get $settings textContext]
+        if {![dict exists $native maxTokens]} {
+            dict set native maxTokens [dict get $settings textDefaultTokens]
+        } elseif {[dict get $native maxTokens] > [dict get $settings textMaxTokens]} {
+            error "requested generation exceeds the authorized text budget"
+        }
+    }
     dict set native stream $stream
     ::tclllama::execution::native::validate [dict merge $native {model resident}]
     return [dict create native $native ttl $ttl mode [expr {$stream ? "stream" : "fixed"}] \
@@ -564,7 +636,7 @@ proc ::tclllama::server::inference::request {service operation request} {
     if {$operation eq "embed"} {
         set validateCmd [list embeddingInput $values]
     } else {
-        set validateCmd [list input $operation $values]
+        set validateCmd [list input $operation $values [dict get $instance settings]]
     }
     if {$name eq {} || [string length $name] > 512 ||
             [catch {::tclllama::catalog::normalize $name} normalized] ||

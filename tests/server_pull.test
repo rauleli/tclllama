@@ -1,0 +1,88 @@
+#!/usr/bin/env tclsh
+# ========================================================================
+# server_pull.test
+# Project: Tcl-Llama
+# Module: Administrative pull policy regression
+# License: MIT (repository LICENSE).
+# Description: Check canonical quotas and the isolation of route-specific limits.
+# Public API: Standalone Tcltest suite.
+# Dependencies: Tcl 8.6, Tcltest and installed server and catalog on TCLLIBPATH.
+# Lifecycle: No listener, network access or model store.
+# ========================================================================
+
+package require Tcl 8.6
+package require tcltest 2
+package require -exact tclllama::server 0.1.0
+package require -exact tclllama::catalog 0.1.0
+namespace import ::tcltest::test
+
+test pull-config-1.1 {restrictive defaults and independent direct Tcl policy} -body {
+    set config [::tclllama::server::config::effective {}]
+    set key 127.0.0.1:9180/team/model
+    set profile [::tclllama::server::pull::configure [dict create $key {scheme http}]]
+    set direct [::tclllama::catalog::pullOptions {}]
+    list [dict get $config pullSources] [dict get $config pullBytes] [dict get $config pullMs] \
+        [dict get $config pullRequestMs] [dict get $config pullIdleMs] \
+        [dict get $profile $key -redirects] [dict get $profile $key -storagePeers] \
+        [dict get $direct -redirects] [dict get $direct -idleTimeout]
+} -result {{} 67108864 60000 15000 15000 0 {} 4 {}}
+
+foreach boundary {67108864 99999999 100000000 2147483648 4294967296 12884901888 9223372036854775806} {
+    foreach offset {-1 0 1} {
+        set count [expr {$boundary + $offset}]
+        test pull-config-2.$boundary.$offset {exact CLI and catalog byte budgets} -body {
+            set cfg [::tclllama::server::config::fromCommandLine [list --set pullBytes $count] {}]
+            set options [::tclllama::catalog::pullOptions [dict create -maxBytes [dict get $cfg pullBytes]]]
+            dict get $options -maxBytes
+        } -result $count
+    }
+}
+set index 0
+foreach invalid {0 -1 00 01 +1 0x10 1.0 1e9 {} { 12} {12 } 9223372036854775808 10000000000000000000} {
+    test pull-config-3.[incr index] {reject invalid quota representation} -body {
+        ::tclllama::server::config::effective [list pullBytes $invalid]
+    } -returnCodes error -errorCode {SERVER CONFIG} -match glob -result *
+}
+foreach bad {
+    {pullMs 86400001} {pullRequestMs 3600001} {pullIdleMs 300001}
+    {pullIdleMs 0} {pullIdleMs 501 pullRequestMs 500}
+    {pullSources {localhost/team/model {}} writeRoot /tmp pullMs 1000 pullRequestMs 1001}
+    {pullRetries 3} {pushBytes 67108865} {pushTransmitBytes 67108865} {blobBytes 67108865}
+    {pushMs 120001} {pushRequestMs 60001} {blobIdleMs 60001} {idleMs 100000000}
+} {
+    test pull-config-4.[incr index] {reject incoherent or unrelated increases} -body {
+        ::tclllama::server::config::effective $bad
+    } -returnCodes error -errorCode {SERVER CONFIG} -match glob -result *
+}
+foreach {operation profile} {
+    pull {scheme http redirects 1}
+    pull {scheme http redirects 0 redirects 0}
+    pull {scheme http storagePeers {https://a.invalid 10.0.0.1}}
+    push {scheme http redirects 0}
+    push {scheme http storagePeers {}}
+} {
+    test pull-config-5.[incr index] {profile keys are scoped to HTTPS pull} -body {
+        ::tclllama::server::pull::configure [list 127.0.0.1:9180/team/sample $profile] $operation
+    } -returnCodes error -errorCode {SERVER CONFIG} -match glob -result *
+}
+test pull-config-6.1 {only POST pull can extend the route timer} -body {
+    set app [::tclllama::application::create]
+    try {
+        set errors {}
+        foreach {method route ms} {
+            POST /api/push 121001 GET /api/pull 121001 POST /api/pull 86401001 POST /api/pull 86401000
+        } {
+            lappend errors [catch {
+                ::tclllama::application::route $app $method $route ::list [list responseMs $ms]
+            }]
+        }
+        set errors
+    } finally {
+        ::tclllama::application::stop $app
+        ::tclllama::application::destroy $app
+    }
+} -result {1 1 1 0}
+
+set failed $::tcltest::numTests(Failed)
+::tcltest::cleanupTests
+exit [expr {$failed != 0}]

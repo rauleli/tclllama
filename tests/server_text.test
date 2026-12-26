@@ -1,0 +1,117 @@
+# ========================================================================
+# server_text.test
+# Project: Tcl-Llama
+# Module: Text inference admission
+# License: MIT (repository LICENSE).
+# Description: Exercise startup policy and request translation before dispatch.
+# Public API: Standalone Tcltest suite.
+# Dependencies: Tcl 8.6, Tcltest and an installed server on TCLLIBPATH.
+# Configuration: TCLLLAMA_TEST_MODEL optionally selects a local CPU decoder.
+# Lifecycle: Uses no listener. The optional boundary test releases each model.
+# ========================================================================
+
+package require Tcl 8.6
+package require tcltest 2
+package require -exact tclllama::server 0.1.0
+package require -exact tclllama::execution::native 0.1.0
+package require -exact tclllama::json 0.1.0
+namespace import ::tcltest::test
+::tcltest::testConstraint decoder [expr {[info exists ::env(TCLLLAMA_TEST_MODEL)] &&
+    [file isfile $::env(TCLLLAMA_TEST_MODEL)]}]
+
+set standard [::tclllama::server::config::effective {}]
+set extended [::tclllama::server::config::effective {
+    textContext 4096 textDefaultTokens 256 textMaxTokens 1024
+}]
+
+test text-1.1 {keep the original profile without operator overrides} -body {
+    lmap key {textContext textDefaultTokens textMaxTokens} {dict get $standard $key}
+} -result {512 16 128}
+
+test text-1.2 {reject malformed, inconsistent and unaligned profiles} -body {
+    set codes {}
+    foreach values {
+        {textContext 511} {textContext 513} {textContext 33024} {textContext 04096}
+        {textMaxTokens 0} {textDefaultTokens 0} {textMaxTokens 1025}
+        {textMaxTokens 512} {textDefaultTokens 17 textMaxTokens 16}
+        {textContext 4096 textContext 2048} {textDefaultTokens 1.0}
+    } {
+        catch {::tclllama::server::config::effective $values} result options
+        lappend codes [dict get $options -errorcode]
+    }
+    lsort -unique $codes
+} -result {{SERVER CONFIG}}
+
+test text-1.3 {both routes resolve the same defaults, bounds and overrides} -body {
+    set rows {}
+    foreach {operation json} {
+        generate {{"prompt":"Hi"}}
+        chat {{"messages":[{"role":"user","content":"Hi"}]}}
+    } {
+        set values [lindex [::tclllama::json::decode [encoding convertto utf-8 $json]] 1]
+        foreach config [list $standard $extended] {
+            set work [::tclllama::server::inference::input $operation $values $config]
+            set job [dict get $work native]
+            set maximum [dict get $config textMaxTokens]
+            set row [list [dict get $job textContext] [dict get $job maxTokens]]
+            foreach count [list 0 1 $maximum [expr {$maximum + 1}]] {
+                set options [list object [dict create num_predict [list number $count]]]
+                lappend row [catch {::tclllama::server::inference::input $operation \
+                    [dict replace $values options $options] $config}]
+            }
+            lappend rows $row
+        }
+    }
+    set rows
+} -result {{512 16 1 0 0 1} {4096 256 1 0 0 1} {512 16 1 0 0 1} {4096 256 1 0 0 1}}
+
+test text-1.4 {the extended server ceiling leaves independent observation limits intact} -body {
+    set base {operation generate model local text Hello maxTokens 256}
+    set profile [dict merge $base {textContext 4096}]
+    list [catch {::tclllama::execution::native::validate $base}] \
+        [catch {::tclllama::execution::native::validate $profile}] \
+        [catch {::tclllama::execution::native::validate [dict replace $profile logprobs 1]}] \
+        [catch {::tclllama::execution::native::validate [dict replace $profile operation embed]}]
+} -result {1 0 1 1}
+
+test text-1.5 {the result budget scales within the codec and retains the historical floor} -body {
+    lmap tokens {1 128 256 1024} {::tclllama::execution::native::resultLimit $tokens}
+} -result {16384 16384 24576 73728}
+
+test text-1.6 {a client cannot enlarge the operator context or supply internal controls} -body {
+    set cases {}
+    foreach json {
+        {{"prompt":"Hi","textContext":8192}}
+        {{"prompt":"Hi","options":{"num_ctx":8192}}}
+        {{"prompt":"Hi","options":{"num_predict":-1}}}
+        {{"prompt":"Hi","options":{"num_predict":"100"}}}
+        {{"prompt":"Hi","options":{"num_predict":0.5}}}
+        {{"prompt":"Hi","options":{"num_predict":false}}}
+        {{"prompt":"Hi","options":{"num_predict":1,"num_predict":2}}}
+    } {
+        lappend cases [catch {
+            set fields [lindex [::tclllama::json::decode [encoding convertto utf-8 $json]] 1]
+            ::tclllama::server::inference::input generate $fields $extended
+        }]
+    }
+    set cases
+} -result {1 1 1 1 1 1 1}
+
+test text-1.7 {smaller operator maxima and omission compose before observation validation} -body {
+    set config [::tclllama::server::config::effective {textDefaultTokens 4 textMaxTokens 8}]
+    set fields [dict create prompt {string hi}]
+    set spec [::tclllama::server::inference::input generate $fields $config]
+    dict set fields options {object {num_predict {number 9}}}
+    list [dict get $spec native maxTokens] [catch {
+        ::tclllama::server::inference::input generate $fields $config
+    }]
+} -result {4 1}
+
+test text-2.1 {reserve the full reply after tokenizer-added special tokens} -constraints decoder -body {
+    set job [dict create operation generate model $::env(TCLLLAMA_TEST_MODEL) \
+        text [string repeat { a} 400] maxTokens 128]
+    catch {::tclllama::execution::native::run $job} value options
+    dict get $options -errorcode
+} -result {TCLLLAMA GENERATION BUDGET}
+
+::tcltest::cleanupTests
