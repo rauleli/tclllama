@@ -121,18 +121,23 @@ proc ::tclllama::execution::thread::create {owners {options {}}} {
             set artifact [dict get $spec resident]
             if {$file ne [file join $directory execution_native.tcl] ||
                     $bridge ne "::tclllama::execution::native::signalBridge" ||
-                    [dict size [dict remove $artifact path identity store projector]] ||
+                    [dict size [dict remove $artifact path identity store projector options]] ||
                     ([dict exists $artifact projector] && ![dict exists $artifact store]) ||
                     ![dict exists $artifact path] || ![dict exists $artifact identity] ||
                     [llength $kinds] != 1} {
                 throw {EXECUTION CONFIG} "expected a resident ownerSpec with one capability"
             }
+            package require -exact tclllama::resident 0.1.0
+            lassign [dict get $artifact identity] profile digest size recipeOptions
+            set mode [expr {[dict get $recipeOptions load_mode] == 1 ? "mapped" : "read"}]
+            set resolved {}
+            if {[dict exists $artifact options]} {
+                set resolved [dict get $artifact options]
+            }
             if {[dict exists $artifact store]} {
-                lassign [dict get $artifact identity] profile digest size recipeOptions
-                set mode [expr {[dict get $recipeOptions load_mode] == 1 ? "mapped" : "read"}]
                 set store [dict get $artifact store]
                 if {[dict remove $artifact projector] ne
-                        [::tclllama::resident::catalogRecipe $store $digest $size $mode]} {
+                        [::tclllama::resident::catalogRecipe $store $digest $size $mode $resolved]} {
                     throw {EXECUTION CONFIG} "expected an exact catalog recipe"
                 }
                 if {[dict exists $artifact projector]} {
@@ -143,6 +148,11 @@ proc ::tclllama::execution::thread::create {owners {options {}}} {
                         throw {EXECUTION CONFIG} "expected an exact catalog projector recipe"
                     }
                 }
+            }
+            if {![dict exists $artifact store] && [dict exists $artifact options] &&
+                    $artifact ne [::tclllama::resident::artifactRecipe \
+                        [dict get $artifact path] $digest $size $mode $resolved]} {
+                throw {EXECUTION CONFIG} "expected an exact local resident recipe"
             }
             lappend residentKinds [lindex $kinds 0]
             if {[info exists policy]} {
@@ -158,8 +168,9 @@ proc ::tclllama::execution::thread::create {owners {options {}}} {
                 }
                 set mapping {}
                 if {$shareMapped} {
-                    if {[dict get [lindex $identity 3] load_mode] != 1} {
-                        throw {EXECUTION CONFIG} "read replicas cannot share mapped weights"
+                    if {[lindex $identity 0] ne "linux-cpu-gguf-v1" ||
+                            [dict get [lindex $identity 3] load_mode] != 1} {
+                        throw {EXECUTION CONFIG} "mapped sharing requires the historical CPU mapping"
                     }
                     set path [dict get $artifact path]
                     if {[dict exists $artifact store]} {

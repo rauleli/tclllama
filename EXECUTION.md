@@ -405,6 +405,14 @@ the same disposable text context. Rejected render inputs return
 `rejectedInput` through a Thread owner. The request fields carry no plan
 or context handle.
 
+For eligible rendered HTTP text with omitted `think`, the internal
+`thinking auto` request reserves the same selector byte before dispatch.
+The owner uses the selected plan's `capabilities.thinking` value.
+Only `supported` selects the reasoning decoder automatically. Otherwise
+the ordinary decoder emits content with selector `0` and a fixed result
+can omit `reasoning`. A template or system override still requires its
+original render plan. Tool jobs keep their own plan and parser.
+
 `thinking on|off` selects the N2 render plan and N3 text decoder in
 the owner interpreter. It requires rendered text and a verified
 thinking template. It excludes active format, explicit stop IDs and
@@ -534,7 +542,7 @@ without participating in execution or tracking leases.
 
 ### Identity and affinity
 
-`::tclllama::resident::identify path ?descriptor? ?loadMode?` reads a trusted
+`::tclllama::resident::identify path ?descriptor? ?loadMode? ?options?` reads a trusted
 local file and returns its normalized path and immutable identity. The
 identity consists of a profile discriminator, SHA-256 digest, byte size
 and the effective model loading options. The initial profile uses the
@@ -553,13 +561,14 @@ path, digest and byte size. Pass the already resolved path and component.
 The library checks both declared digest and size against the bytes it
 reads. Names, tags, aliases, manifest digests and path strings are
 resolution data. Two catalog references can select the same weight
-identity. The supported recipe uses one complete GGUF and the fixed native
-producer defaults. The caller selects the weight component and must
+identity. The supported recipe uses one complete GGUF. With no resolved
+options, the native producer uses its historical defaults. The caller selects the weight component and must
 resolve any required extra components or catalog recipe behavior before
 selecting an execution profile. The resident profile supports
-`generate`, `chat` and `embed`. Projectors, adapters and draft weights
-have no resident profile here. `plan` and `vision` retain the disposable
-native contract.
+`generate`, `chat` and `embed`. An authorized visual request borrows
+resident weights and opens a job-local projector. Adapters and draft
+weights remain outside this profile. The operation names `plan` and
+`vision` retain the disposable native contract.
 
 `::tclllama::resident::kind artifact` hashes the canonical identity into a
 supervisor capability. `ownerSpec artifact ?capability?` binds one owner
@@ -572,9 +581,39 @@ weights. Resident request bodies omit `model` and `loadMode`; the selected
 capability supplies them. Existing disposable request bodies retain their
 path and load mode.
 
+### Resolved owner options
+
+The optional `options` argument is a dictionary keyed by binding target.
+A caller may use `::tclllama::profile::targets` and `resolve` to populate it.
+The resident and producer packages consume the resulting dictionaries as
+ordinary Tcl data. The request body remains closed and carries no binding
+options. A worker reads its recipe once at initialization.
+
+Targets are `model_load`, `context_create`, `embedding_context_create`,
+`generate_plan`, `fim_generate` and `projector_open`. Only the target
+used by an operation is applied. Historic native options fill omissions.
+Context constructors still take their context length by position. For
+plans and FIM, a resolved length can lower the existing context ceiling.
+The request still controls sampling and the permitted output length.
+
+Pass load keys in the order emitted by `resolve`. The recipe supplies the
+historic `n_gpu_layers 0` and the selected read or mapped default before
+applying explicit load options. Weights use this effective dictionary at
+cold load. `check_tensors` applies to cold acquisition and is excluded from
+the identity. All other resolved load options belong to the identity.
+Historical CPU load identities and capability hashes keep their exact
+representation. An extended load recipe uses the `linux-gguf-v2` tag.
+Mapped sharing remains limited to the historical mapped CPU recipe.
+
+The caller is responsible for selecting valid devices within the process
+and supplying compatible resource estimates when using X2. The executor
+does not select a device or derive GPU budgets. An optional native command
+such as `generate_plan` or `projector_open` still requires a binding with
+that capability.
+
 ### Catalog-backed recipes
 
-Use `::tclllama::resident::catalogRecipe store digest size ?loadMode?` with
+Use `::tclllama::resident::catalogRecipe store digest size ?loadMode? ?options?` with
 the authorized weight component from `inspect`, or a previously authorized
 blob digest and byte count. The recipe is cold configuration. It can be
 constructed without opening or hashing the blob. A mutable name or tag

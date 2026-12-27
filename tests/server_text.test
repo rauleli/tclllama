@@ -107,6 +107,54 @@ test text-1.7 {smaller operator maxima and omission compose before observation v
     }]
 } -result {4 1}
 
+test text-1.8 {automatic thinking applies only to eligible rendered text} -body {
+    set modes {}
+    foreach json {
+        {{"prompt":"Hi"}}
+        {{"messages":[{"role":"user","content":"Hi"}]}}
+        {{"prompt":"Hi","think":true}}
+        {{"prompt":"Hi","think":false}}
+        {{"prompt":"Hi","raw":true}}
+        {{"prompt":"Hi","format":"json"}}
+        {{"prompt":"Hi","logprobs":true}}
+        {{"prompt":"Hi","suffix":"tail"}}
+        {{"prompt":""}}
+    } {
+        set operation [expr {[string first messages $json] < 0 ? "generate" : "chat"}]
+        set fields [lindex [::tclllama::json::decode [encoding convertto utf-8 $json]] 1]
+        set spec [::tclllama::server::inference::input $operation $fields $standard]
+        lappend modes [dict get [dict merge {thinking ordinary} [dict get $spec native]] thinking]
+    }
+    set modes
+} -result {auto auto on off ordinary ordinary ordinary ordinary ordinary}
+
+test text-1.9 {automatic mode is internal to the worker contract} -body {
+    catch {::tclllama::server::inference::input generate \
+        {prompt {string Hi} think {string auto}} $standard}
+} -result 1
+
+test text-1.10 {ordinary auto deltas preserve initial digits and literal markup} -setup {
+    set saved $::tclllama::execution::native::frame
+    set ::tclllama::execution::native::frame {emit lappendDelta checkpoint {} stages {} contentSelector 0}
+    set deltas {}
+    proc lappendDelta {kind data} {
+        lappend ::deltas [dict create type $kind data $data]
+    }
+} -body {
+    set results {}
+    foreach literal {{0} {1} {á <think>literal</think>}} {
+        ::tclllama::execution::native::stream $literal
+        set item [::tclllama::server::inference::project generate demo stream 0 0 1 \
+            [lindex $deltas end] {}]
+        lappend results [dict get [lindex $item 1 1] response]
+    }
+    set results
+} -cleanup {
+    set ::tclllama::execution::native::frame $saved
+    rename lappendDelta {}
+    unset deltas saved
+} -result {{string 0} {string 1} {string {á <think>literal</think>}}}
+
 test text-2.1 {reserve the full reply after tokenizer-added special tokens} -constraints decoder -body {
     set job [dict create operation generate model $::env(TCLLLAMA_TEST_MODEL) \
         text [string repeat { a} 400] maxTokens 128]

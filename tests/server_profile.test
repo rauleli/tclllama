@@ -1,0 +1,77 @@
+# ========================================================================
+# server_profile.test
+# Project: Tcl-Llama
+# Module: Server-owned execution profiles
+# License: MIT (repository LICENSE).
+# Description: Check closed operator profile configuration and defaults.
+# Public API: Standalone Tcltest suite.
+# Dependencies: Tcl 8.6, Tcltest and the installed server package.
+# Configuration: No native model is needed.
+# Lifecycle: Uses no listener, model or resident service.
+# ========================================================================
+
+if {$argc == 1} {
+    lappend auto_path [file normalize [lindex $argv 0]]
+} elseif {$argc != 0} {
+    error "usage: server_profile.test ?package-directory?"
+}
+set argv {}
+package require Tcl 8.6
+package require tcltest 2
+package require -exact tclllama::server 0.1.0
+namespace import ::tcltest::test
+
+set standard [::tclllama::server::config::effective {}]
+
+test server-profile-1.1 {empty configuration preserves the historical CPU profile} -body {
+    list [dict get $standard executionProfile] [dict get $standard gpuMiB] \
+        [dict get $standard threadBudget]
+} -result {{} 0 0}
+
+test server-profile-1.2 {operator GPU options are canonicalized through tclllama profile} -body {
+    set settings [::tclllama::server::config::effective {
+        executionProfile {n_gpu_layers -1 devices 0 offload_kqv 1 n_threads 4
+            n_threads_batch 4 n_batch 512 n_ubatch 128} gpuMiB 16000 threadBudget 8
+    }]
+    list [dict get $settings executionProfile] [dict get $settings gpuMiB] \
+        [dict get $settings threadBudget]
+} -result {{n_gpu_layers -1 devices 0 n_batch 512 n_ubatch 128 n_threads 4 n_threads_batch 4 offload_kqv 1} 16000 8}
+
+test server-profile-1.3 {unknown binding options and malformed profile dictionaries fail at startup} -body {
+    set errors {}
+    foreach profile {{n_thread 4} {n_gpu_layers -1 devices}} {
+        catch {::tclllama::server::config::effective [list executionProfile $profile]} result options
+        lappend errors [dict get $options -errorcode]
+    }
+    set errors
+} -result {{SERVER CONFIG} {SERVER CONFIG}}
+
+test server-profile-1.4 {GPU budget and thread budget reject noncanonical numbers} -body {
+    set errors {}
+    foreach pairs {{gpuMiB -1} {gpuMiB 016000} {threadBudget 8.0}} {
+        catch {::tclllama::server::config::effective $pairs} result options
+        lappend errors [dict get $options -errorcode]
+    }
+    set errors
+} -result {{SERVER CONFIG} {SERVER CONFIG} {SERVER CONFIG}}
+
+::tcltest::testConstraint localCatalog [info exists ::env(TCLLLAMA_TEST_E2_CATALOG)]
+
+test server-profile-1.5 {text ceilings cannot shrink encoder admission} -constraints localCatalog -body {
+    set rows {}
+    foreach profile {{} {n_batch 512 n_ubatch 128 n_seq_max 1 n_threads 2}} {
+        set config [::tclllama::server::config::effective [list \
+            catalogRoot $::env(TCLLLAMA_TEST_E2_CATALOG) workers 1 models {all-minilm:latest} \
+            threadBudget 4 executionProfile $profile]]
+        set service [::tclllama::server::inference::configure $config]
+        set options [dict get $service owners resident1 resident options]
+        set encoder [dict get $options embedding_context_create]
+        set decoder [dict get $options context_create]
+        lappend rows [list [dict get $decoder n_batch] [dict get $decoder n_ubatch] \
+            [dict get $encoder n_threads] [dict exists $encoder n_batch] \
+            [dict exists $encoder n_ubatch] [dict exists $encoder n_seq_max]]
+    }
+    set rows
+} -result {{128 32 1 0 0 0} {512 128 2 0 0 0}}
+
+::tcltest::cleanupTests

@@ -1,7 +1,7 @@
 # ========================================================================
 # model_resident.tcl
 # Project: Tcl-Llama
-# Module: Immutable CPU model recipes and interpreter-local resident slots
+# Module: Immutable model recipes and interpreter-local resident slots
 # License: See LICENSE.
 # Description: Identify a single weight artifact and retain its model across jobs.
 # Public API: identify, catalogRecipe, kind and ownerSpec in ::tclllama::resident.
@@ -46,14 +46,15 @@ if {[namespace which ::tclllamaRegistryHash::hashFile] eq {}} {
 # ::tclllama::resident::identify
 #
 # Description: Verify the bytes at a trusted path and construct its effective recipe.
-# Syntax: identify path ?descriptor? ?loadMode?
+# Syntax: identify path ?descriptor? ?loadMode? ?options?
 # Arguments: path - Local GGUF path. descriptor - Optional catalog weight descriptor
 #    with path, role, digest and size. loadMode - mapped (default) or read.
+#    options - Ordered native option dictionaries keyed by binding target.
 # Returns: Dict with local path and a canonical identity independent of that path.
 # Errors: RESIDENT ARTIFACT for mismatches. Filesystem and provider errors propagate.
 # Side effects: Reads the weights and checks file metadata around hashing.
 # Processing flow: Validate input, hash the file, then compare the catalog claim.
-proc ::tclllama::resident::identify {path {descriptor {}} {loadMode mapped}} {
+proc ::tclllama::resident::identify {path {descriptor {}} {loadMode mapped} {options {}}} {
     # --- P1. Validate input
     if {$loadMode ni {mapped read} || $path eq {} || [string first \u0000 $path] >= 0} {
         throw {RESIDENT ARTIFACT} "invalid artifact path or load mode"
@@ -81,49 +82,103 @@ proc ::tclllama::resident::identify {path {descriptor {}} {loadMode mapped}} {
             throw {RESIDENT ARTIFACT} "catalog descriptor does not match the verified weights"
         }
     }
-    return [artifactRecipe $path $digest $size $loadMode]
+    return [artifactRecipe $path $digest $size $loadMode $options]
 }
 
 ##########
 # ::tclllama::resident::catalogRecipe
 #
 # Description: Bind an authorized immutable blob identity to an optional resident slot.
-# Syntax: ::tclllama::resident::catalogRecipe store digest size ?loadMode?
+# Syntax: ::tclllama::resident::catalogRecipe store digest size ?loadMode? ?options?
 # Arguments: store - Value returned by openStore. digest - Canonical blob SHA-256.
 #    size - Positive expected bytes. loadMode - mapped (default) or read.
+#    options - Ordered native option dictionaries keyed by binding target.
 # Returns: Recipe for ownerSpec. Startup is cold, even when the blob exists.
 # Errors: Invalid selectors, size, mode or catalog package errors.
 # Side effects: Loads the catalog package on demand. Does not inspect or hash weights.
 # Preconditions: The caller authorizes the exact digest and size. Resolve tags separately.
 # Example: set recipe [::tclllama::resident::catalogRecipe $store $digest $size]
-proc ::tclllama::resident::catalogRecipe {store digest size {loadMode mapped}} {
+proc ::tclllama::resident::catalogRecipe {store digest size {loadMode mapped} {options {}}} {
     package require -exact tclllama::catalog 0.1.0
     set size [::tclllama::catalog::blobByteCount $size 0]
     if {$size == 0 || $loadMode ni {mapped read}} {
         throw {RESIDENT ARTIFACT} "invalid catalog weight size or load mode"
     }
     set component [::tclllama::catalog::blobComponent $store $digest $size]
-    set artifact [artifactRecipe [dict get $component path] $digest $size $loadMode]
+    set artifact [artifactRecipe [dict get $component path] $digest $size $loadMode $options]
     return [dict set artifact store $store]
 }
 
 ##########
 # ::tclllama::resident::artifactRecipe
 #
-# Description: Assemble the canonical CPU identity from checked recipe fields.
-# Syntax: ::tclllama::resident::artifactRecipe path digest size loadMode
+# Description: Assemble a load identity from ordered, resolved binding options.
+# Syntax: ::tclllama::resident::artifactRecipe path digest size loadMode ?options?
 # Arguments: path - Absolute blob path. digest - SHA-256. size - Weight bytes.
-#    loadMode - mapped or read.
-# Returns: Dict with path and path-independent identity.
-# Errors: None expected for validated inputs.
+#    loadMode - Legacy default mapped or read. options - Dict by binding target.
+# Returns: Dict with path, path-independent identity and any resolved options.
+# Errors: RESIDENT ARTIFACT for malformed routing or unsupported resident load mode.
 # Side effects: None.
-proc ::tclllama::resident::artifactRecipe {path digest size loadMode} {
+proc ::tclllama::resident::artifactRecipe {path digest size loadMode {options {}}} {
     variable profile
-    set options [dict create n_gpu_layers 0 load_mode [expr {$loadMode eq "mapped" ? 1 : 0}]]
-    set identity [list $profile $digest $size $options]
-    return [dict create path $path identity $identity]
+    if {[catch {dict size $options} fields] || [llength $options] != 2 * $fields} {
+        throw {RESIDENT ARTIFACT} "expected unique binding targets"
+    }
+    dict for {target values} $options {
+        if {$target ni {model_load context_create embedding_context_create generate_plan
+                fim_generate projector_open} || [catch {dict size $values} keys] ||
+                [llength $values] != 2 * $keys} {
+            throw {RESIDENT ARTIFACT} "invalid resolved binding options"
+        }
+        if {$target in {generate_plan fim_generate}} {
+            foreach key {max_tokens sampling stops diagnostics tokenization} {
+                if {[dict exists $values $key]} {
+                    throw {RESIDENT ARTIFACT} "operation controls are outside the resolved recipe"
+                }
+            }
+        }
+    }
+    set mapped [expr {$loadMode eq "mapped" ? 1 : 0}]
+    set legacy [dict create n_gpu_layers 0 load_mode $mapped]
+    set load $legacy
+    if {[dict exists $options model_load]} {
+        set load [dict merge $load [dict get $options model_load]]
+    }
+    set mode [dict get $load load_mode]
+    if {$mode ni {0 1}} {
+        throw {RESIDENT ARTIFACT} "resident load mode must be read or mapped"
+    }
+    # The producer supplies E1-ordered load keys. Preserve that order after
+    # the two historic defaults. Tensor checking affects acquisition only.
+    set identityOptions [dict remove $load check_tensors]
+    set tag [expr {$identityOptions eq [list n_gpu_layers 0 load_mode $mode]
+        ? $profile : "linux-gguf-v2"}]
+    set artifact [dict create path $path identity [list $tag $digest $size $identityOptions]]
+    if {$fields} {
+        # Materialize load defaults at the recipe boundary, even if the
+        # caller supplied only context options or a partial load dictionary.
+        dict set options model_load $load
+        dict set artifact options $options
+    }
+    return $artifact
 }
 
+##########
+# ::tclllama::resident::recipeOptions
+#
+# Description: Read resolved native options from the immutable worker recipe.
+# Syntax: recipeOptions target
+# Arguments: target - Name of the native binding receiving the options.
+# Returns: Options for target, or the empty dict for historical recipes.
+# Errors: None.
+# Side effects: None.
+proc ::tclllama::resident::recipeOptions {target} {
+    variable configuration
+    if {[dict exists $configuration options $target]} {
+        return [dict get $configuration options $target]
+    }
+    return {}
+}
 
 ##########
 # ::tclllama::resident::fileStamp
@@ -252,9 +307,14 @@ proc ::tclllama::resident::load {checkpointCmd} {
         throw {RESIDENT ARTIFACT} "mapped sharing requires the original verified file"
     }
     set identity [dict get $configuration identity]
-    set options [lindex $identity 3]
-    set mode [expr {[dict get $options load_mode] == 1 ? "mapped" : "read"}]
-    if {[dict get [identify $path {} $mode] identity] ne $identity} {
+    set loadIdentity [lindex $identity 3]
+    set mode [expr {[dict get $loadIdentity load_mode] == 1 ? "mapped" : "read"}]
+    set resolved {}
+    if {[dict exists $configuration options]} {
+        set resolved [dict get $configuration options]
+    }
+    set verified [identify $path {} $mode $resolved]
+    if {[dict get $verified identity] ne $identity} {
         throw {RESIDENT ARTIFACT} "weight bytes no longer match the configured identity"
     }
     {*}$checkpointCmd
@@ -283,7 +343,11 @@ proc ::tclllama::resident::load {checkpointCmd} {
 
     # --- P3. Install the model, retaining ownership even if cleanup fails
     set loading [clock clicks -microseconds]
-    set model [llama::model_load $path -options $options]
+    set load $loadIdentity
+    if {[dict exists $verified options model_load]} {
+        set load [dict get $verified options model_load]
+    }
+    set model [llama::model_load $path -options $load]
     dict incr state modelCreates
     dict set state object [dict get $state modelCreates]
     dict set state loadUs [expr {[clock clicks -microseconds] - $loading}]

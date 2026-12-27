@@ -30,14 +30,14 @@ AC_ARG_WITH([llama-build],
 
 AC_ARG_ENABLE([static-common],
     [AS_HELP_STRING([--enable-static-common],
-        [use the pinned llama-common static PIC CPU build (Linux ELF, opt-in)])],
+        [use the pinned llama-common static PIC CPU or CUDA build (Linux ELF, opt-in)])],
     [STATIC_COMMON="$enableval"],
     [STATIC_COMMON=no])
 AS_CASE([$STATIC_COMMON], [yes|no], [],
     [AC_MSG_ERROR([--enable-static-common accepts only yes or no])])
 AC_ARG_ENABLE([static-mtmd],
     [AS_HELP_STRING([--enable-static-mtmd],
-        [link pinned MTMD into the --enable-static-common CPU profile])],
+        [link pinned MTMD into the --enable-static-common profile])],
     [STATIC_MTMD="$enableval"],
     [STATIC_MTMD=no])
 AS_CASE([$STATIC_MTMD], [yes|no], [],
@@ -60,6 +60,16 @@ AS_IF([test "$STATIC_COMMON" = yes], [
 LLAMA_INCLUDES="-I$llama_path/include -I$llama_path/ggml/include -I$llama_path/common -I$llama_path/vendor"
 LLAMA_DIR="$llama_path"
 LLAMA_ARCHIVES="$llama_build_path/src/libllama.a $llama_build_path/ggml/src/libggml.a $llama_build_path/ggml/src/libggml-cpu.a $llama_build_path/ggml/src/libggml-base.a"
+CUDA_LIBS=
+if test "$STATIC_COMMON" = yes && grep -Fxq 'profile=static-common-cuda' conftest.static-common; then
+    cuda_archive="$llama_build_path/ggml/src/ggml-cuda/libggml-cuda.a"
+    cuda_libdir=$(sed -n 's/^cuda_libdir=//p' conftest.static-common)
+    if test ! -f "$cuda_archive" || test -z "$cuda_libdir"; then
+        AC_MSG_ERROR([static-common CUDA receipt lacks its archive or link directory])
+    fi
+    LLAMA_ARCHIVES="$LLAMA_ARCHIVES $cuda_archive"
+    CUDA_LIBS="-L$cuda_libdir -Wl,-rpath,$cuda_libdir -lcudart -lcublas -lcublasLt -lcuda"
+fi
 for archive in $LLAMA_ARCHIVES; do
     if test ! -f "$archive"; then
         AC_MSG_ERROR([Falta $archive; se requiere una build estática PIC de llama.cpp])
@@ -87,6 +97,7 @@ AC_SUBST([SHLIB_CFLAGS])
 AC_SUBST([LLAMA_INCLUDES])
 AC_SUBST([LLAMA_DIR])
 AC_SUBST([LLAMA_ARCHIVES])
+AC_SUBST([CUDA_LIBS])
 AC_SUBST([llama_build_path])
 AC_SUBST([STATIC_COMMON])
 AC_SUBST([STATIC_MTMD])

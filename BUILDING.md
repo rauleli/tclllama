@@ -151,7 +151,11 @@ containing `tclConfig.sh` when Tcl is outside standard system paths.
 ### Opt-in static common/chat profile on Linux ELF
 
 `--enable-static-common` composes the pinned upstream `llama-common` with
-the same llama.cpp and ggml CPU archives. The Tcl JSON Schema adapter uses
+the same llama.cpp and ggml CPU archives. A verified CMake build with both
+`GGML_CPU=ON` and `GGML_CUDA=ON` is also supported: configure adds the pinned
+`ggml-cuda` archive and resolves CUDA runtime, cuBLAS, cuBLASLt and driver
+link inputs from that build's CMake cache. CUDA remains an optional backend;
+the CPU-only receipt and link inputs retain their existing form. The Tcl JSON Schema adapter uses
 that single provider in place of the six conventional support objects.
 The opt-in profile adds `llama::chat_render`, its text plan commands, and
 `llama::generate_plan`.
@@ -191,7 +195,7 @@ make install
 
 Set the shell variables to absolute paths before running the example.
 Use the same C++ compiler for both build steps. Configure checks the Git
-revision, CMake source and build paths, CPU-only cache, generated revision
+revision, CMake source and build paths, backend cache, generated revision
 markers and archive hashes. Make verifies the recorded inputs again and
 the shared-library link rejects unresolved symbols and text relocations.
 After rebuilding the engine archives, rerun configure to refresh the

@@ -185,7 +185,7 @@ proc ::tclllama::execution::native::validateTextControls {request} {
         throw {EXECUTION NATIVE INPUT} "raw generation excludes render controls"
     }
     if {[dict exists $request thinking] &&
-            ([dict get $request thinking] ni {on off} || [dict exists $request format] ||
+            ([dict get $request thinking] ni {on off auto} || [dict exists $request format] ||
              ([dict exists $request stopIds] && [dict get $request stopIds] ne {}))} {
         throw {EXECUTION NATIVE INPUT} "invalid or incompatible thinking controls"
     }
@@ -552,6 +552,9 @@ proc ::tclllama::execution::native::control {generated} {
 proc ::tclllama::execution::native::stream {text {selector {}}} {
     variable frame
     # --- P1. Reserve the selector byte within the existing payload cap
+    if {$selector eq {} && [dict exists $frame contentSelector]} {
+        set selector [dict get $frame contentSelector]
+    }
     set bytes [encoding convertto utf-8 $text]
     set length [string length $bytes]
     set capacity [expr {2048 - [string length $selector]}]
@@ -713,7 +716,8 @@ proc ::tclllama::execution::native::settledToolCalls {calls messages} {
 # Syntax: renderTextPlan model messages request
 # Arguments: model - Resident or disposable model handle. messages - Effective input history.
 #    request - Validated text controls with system, template, thinking or tool options.
-# Returns: Owned plan command. The caller must close it.
+# Returns: Owned plan command, or empty for ordinary automatic fallback.
+#    The caller must close any returned plan.
 # Errors: EXECUTION PRODUCER INPUT for unsupported or invalid rendering controls.
 #    Unexpected native failures propagate.
 # Side effects: Acquires a transient render plan in the worker interpreter.
@@ -735,7 +739,13 @@ proc ::tclllama::execution::native::renderTextPlan {model messages request} {
     }
 
     # --- P2. Bind the native template and its requested parser controls
+    set optional [expr {[dict exists $request thinking] &&
+        [dict get $request thinking] eq "auto" && ![dict exists $request toolOptions] &&
+        ![dict exists $request system] && ![dict exists $request template]}]
     if {![llength [info commands ::llama::chat_render]]} {
+        if {$optional} {
+            return {}
+        }
         throw {EXECUTION PRODUCER INPUT} "text template selection requires static common"
     }
     set renderOptions [dict create template $template]
@@ -749,10 +759,39 @@ proc ::tclllama::execution::native::renderTextPlan {model messages request} {
         return [dict get [llama::chat_render $model $messages -options $renderOptions] plan]
     } trap {TCLLLAMA ADVANCED} {message options} {
         if {[lindex [dict get $options -errorcode] end] in {INPUT TEMPLATE UNSUPPORTED LIMIT JSON}} {
+            if {$optional} {
+                return {}
+            }
             throw {EXECUTION PRODUCER INPUT} "invalid text template or history"
         }
         return -options $options $message
     }
+}
+
+##########
+# ::tclllama::execution::native::resourceOptions
+#
+# Description: Overlay trusted owner resource options on historical defaults.
+# Syntax: resourceOptions resident target defaults ?maxContext?
+# Arguments: resident - Whether a resident recipe is in use. target - Binding
+#    name. defaults - Historical native options. maxContext - Existing ceiling
+#    for a binding that takes n_ctx in its options.
+# Returns: A native options dictionary in the original order when no options exist.
+# Errors: EXECUTION PRODUCER INPUT when a resolved context exceeds the ceiling.
+# Side effects: None.
+proc ::tclllama::execution::native::resourceOptions {resident target defaults {maxContext {}}} {
+    if {!$resident} {
+        return $defaults
+    }
+    set resolved [::tclllama::resident::recipeOptions $target]
+    if {$maxContext ne {} && [dict exists $resolved n_ctx]} {
+        set capacity [dict get $resolved n_ctx]
+        if {![string is integer -strict $capacity] || $capacity > $maxContext ||
+                $capacity <= [dict get $defaults max_tokens]} {
+            throw {EXECUTION PRODUCER INPUT} "resolved context exceeds the authorized limits"
+        }
+    }
+    return [dict merge $defaults $resolved]
 }
 
 ##########
@@ -773,6 +812,7 @@ proc ::tclllama::execution::native::inferTextPlan {plan request sampling residen
     # --- P1. Execute with the existing text service bounds and checkpoint hooks
     set options [dict create n_ctx [dict get $request textContext] n_batch 128 n_ubatch 32 n_threads 1 diagnostics 1 \
         max_tokens [dict get $request maxTokens] sampling $sampling]
+    set options [resourceOptions $resident generate_plan $options [dict get $request textContext]]
     set toolMode [dict exists $request toolOptions]
     if {$toolMode && [dict get [$plan info] capabilities structured] ne "supported"} {
         dict set options tokenization flatSpecial
@@ -912,7 +952,8 @@ proc ::tclllama::execution::native::inferVisual {request residentToken checkpoin
         if {[::tclllama::resident::fileStamp $path] ne $stamp} {
             throw {RESIDENT ARTIFACT} "projector file changed before load"
         }
-        set projector [llama::projector_open $model $path -options {threads 2}]
+        set projector [llama::projector_open $model $path \
+            -options [resourceOptions 1 projector_open {threads 2}]]
         if {[::tclllama::resident::fileStamp $path] ne $stamp} {
             throw {RESIDENT ARTIFACT} "projector file changed during load"
         }
@@ -921,6 +962,7 @@ proc ::tclllama::execution::native::inferVisual {request residentToken checkpoin
             seed [dict get $request seed] top_k [dict get $request topK] top_p [dict get $request topP]]
         set options [dict create n_ctx 2048 n_batch 128 n_ubatch 128 n_threads 2 \
             max_tokens [dict get $request maxTokens] sampling $sampling]
+        set options [resourceOptions 1 generate_plan $options 2048]
         try {
             set plan [dict get [llama::chat_render $model $messages] plan]
             set result [llama::generate_plan $plan -projector $projector -options $options \
@@ -987,6 +1029,7 @@ proc ::tclllama::execution::native::inferFim {model request sampling resident lo
     set capacity [expr {min([dict get $request textContext], [dict get [llama::info $model] model n_ctx_train])}]
     set options [dict create n_ctx $capacity n_batch 128 n_ubatch 32 n_threads 1 \
         max_tokens [dict get $request maxTokens] sampling $sampling]
+    set options [resourceOptions $resident fim_generate $options $capacity]
     try {
         set result [llama::fim generate $model [dict get $request text] [dict get $request suffix] \
             -options $options -control [namespace current]::control]
@@ -1101,7 +1144,8 @@ proc ::tclllama::execution::native::infer {request residentToken checkpointCmd} 
                 dict set contextOptions pooling_type mean
             }
             set began [clock clicks -microseconds]
-            set context [llama::embedding_context_create $model 512 -options $contextOptions]
+            set embeddingOptions [resourceOptions $resident embedding_context_create $contextOptions]
+            set context [llama::embedding_context_create $model 512 -options $embeddingOptions]
             set contextUs [expr {[clock clicks -microseconds] - $began}]
             if {$resident} {
                 ::tclllama::resident::contextEvent contextCreates $contextUs
@@ -1146,14 +1190,23 @@ proc ::tclllama::execution::native::infer {request residentToken checkpointCmd} 
         if {[dict exists $request messages]} {
             set messages [dict get $request messages]
         }
-        set parser [expr {[dict exists $request thinking] || [dict exists $request toolOptions]}]
-        set rendered [expr {$parser || [dict exists $request system] ||
-            [dict exists $request template]}]
-        if {$rendered} {
+        set framed [expr {[dict exists $request thinking] || [dict exists $request toolOptions]}]
+        set override [expr {[dict exists $request system] || [dict exists $request template]}]
+        if {$framed || $override} {
             set plan [renderTextPlan $model $messages $request]
-            if {$parser} {
+        }
+        if {$plan ne {}} {
+            if {[dict exists $request toolOptions] || ([dict exists $request thinking] &&
+                    ([dict get $request thinking] ne "auto" ||
+                     [dict get [$plan info] capabilities thinking] eq "supported"))} {
                 return [inferTextPlan $plan $request $sampling $resident $loadUs]
             }
+            if {!$override} {
+                $plan close
+                set plan {}
+            }
+        }
+        if {$plan ne {}} {
             try {
                 set ids [dict get [$plan tokenize -policy structured] tokenIds]
             } trap {TCLLLAMA ADVANCED} {message details} {
@@ -1168,8 +1221,13 @@ proc ::tclllama::execution::native::infer {request residentToken checkpointCmd} 
             $plan close
             set plan {}
         }
+        if {$framed} {
+            variable frame
+            dict set frame contentSelector 0
+        }
         set began [clock clicks -microseconds]
-        set context [llama::context_create $model $capacity -options $contextOptions]
+        set context [llama::context_create $model $capacity \
+            -options [resourceOptions $resident context_create $contextOptions]]
         if {$resident} {
             ::tclllama::resident::contextEvent contextCreates \
                 [expr {[clock clicks -microseconds] - $began}]
@@ -1182,7 +1240,7 @@ proc ::tclllama::execution::native::infer {request residentToken checkpointCmd} 
         if {[dict get $request stream]} {
             lappend switches -callback [namespace current]::stream
         }
-        if {$rendered} {
+        if {$override} {
             set result [llama::generate $context {} -prompt_ids $ids {*}$switches]
         } elseif {$operation eq "chat" || [dict get $request render]} {
             set result [llama::chat $context $messages {*}$switches]

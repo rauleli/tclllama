@@ -39,6 +39,7 @@ namespace eval ::tclllama::server::config {
         drainMs         {1000 1 10000}
         shutdownMs      {5000 100 10000}
         workers         {0 0 16}
+        threadBudget    {0 0 128}
         executionSlots  {16 1 4096}
         queueCount      {16 0 4096}
         queueBytes      {262144 0 16777216}
@@ -49,10 +50,12 @@ namespace eval ::tclllama::server::config {
         textDefaultTokens {16 1 1024}
         textMaxTokens   {128 1 1024}
         residentMiB     {2048 1 32768}
+        gpuMiB          {0 0 1048576}
         residentCount   {1 1 16}
         catalogRoot     {}
         catalogLayout   registry
         models          {}
+        executionProfile {}
         adminRoot       {}
         adminLayout     registry
         adminAliases    {}
@@ -118,6 +121,9 @@ proc ::tclllama::server::config::values {pairs} {
                 set valid [expr {![catch {llength $value} count] && $count <= 16 &&
                     [string bytelength $value] <= 4096}]
             }
+            executionProfile {
+                set valid [expr {![catch {dict size $value}] && [string bytelength $value] <= 4096}]
+            }
             pullBytes {
                 # Only this quota accepts a canonical positive signed 64-bit count.
                 set valid [expr {[regexp {^[1-9][0-9]{0,18}$} $value] &&
@@ -162,6 +168,13 @@ proc ::tclllama::server::config::effective {overrides} {
         if {![dict get $settings workers] || [dict get $settings catalogRoot] eq {}} {
             throw {SERVER CONFIG} "models require catalogRoot and workers"
         }
+    }
+    if {[dict get $settings executionProfile] ne {}} {
+        package require -exact tclllama::profile 0.1.0
+        if {[catch {::tclllama::profile::check [dict get $settings executionProfile]} profile]} {
+            throw {SERVER CONFIG} "invalid executionProfile"
+        }
+        dict set settings executionProfile $profile
     }
     if {[dict get $settings adminRoot] eq {} && [dict get $settings adminAliases] ne {}} {
         throw {SERVER CONFIG} "adminAliases requires adminRoot"

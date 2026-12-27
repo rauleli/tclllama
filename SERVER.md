@@ -70,6 +70,7 @@ Port `0` requests an ephemeral port. The address is fixed.
 | `drainMs` | 1000 | 1–10000 | HTTP retired drain window in ms |
 | `shutdownMs` | 5000 | 100–10000 | Total in-host stop window in ms |
 | `workers` | 0 | 0–16 | Native Thread owner count without models. With models, maximum distinct weight/projector recipes. X2 reserves one extra CPU thread per visual owner |
+| `threadBudget` | 0 | 0–128 | X2 CPU thread ceiling for resident work. Zero retains the historical `workers`-based budget |
 | `catalogRoot` | empty | up to 1024 characters | Operator-selected local catalog root, relative to the startup directory if relative |
 | `catalogLayout` | `registry` | `registry`, `ollama` | Local manifest directory layout |
 | `adminRoot` | empty | up to 1024 characters | Explicit local administrative store. A relative root is anchored at startup |
@@ -84,6 +85,8 @@ Port `0` requests an ephemeral port. The address is fixed.
 | `textDefaultTokens` | 16 | 1–1024 | Text completion reservation when the request omits `options.num_predict` |
 | `textMaxTokens` | 128 | 1–1024 | Operator ceiling for one textual completion |
 | `residentMiB` | 2048 | 1–32768 | Estimated X2 memory budget in MiB |
+| `gpuMiB` | 0 | 0–1048576 | Estimated per-process GPU memory budget in MiB. Zero disables GPU execution |
+| `executionProfile` | empty | Closed `tclllama::profile` option dictionary, up to 4096 representation bytes | Operator-owned native resource options. The default selects CPU (`n_gpu_layers 0`). A GPU profile must name exactly one process-local GPU index in `devices`, set a positive `gpuMiB`, and pass startup inventory and free-memory checks. HTTP requests cannot alter this profile |
 | `residentCount` | 1 | 1–16 | Maximum simultaneously charged weight identities |
 | `executionSlots` | 16 | 1–4096 | Application correlation slots |
 | `queueCount` | 16 | 0–4096 | Maximum queued X1 jobs |
@@ -736,9 +739,20 @@ thinking support. The original Qwen3 1.7B template is the qualified
 profile. Llama 3.2 1B, unverified templates and the conventional build
 return 400 for either explicit value. Capability is checked by the
 native renderer against the loaded model and template, independent of
-the catalog name. Ordinary requests that omit `think` retain the S2A
-path and its undivided text response. Advanced chat uses the template's
-automatic thinking policy when `think` is omitted.
+the catalog name. When you omit `think` on either text endpoint, the
+worker uses the selected template's automatic policy if the native
+renderer reports supported thinking. Fixed and streamed responses
+then separate reasoning using the fields below. Templates with unknown
+or unsupported capability and conventional builds retain ordinary text
+delivery. Raw generation, structured format, logprob observation, FIM
+and visual requests keep their dedicated paths. Advanced chat continues
+to use the native automatic policy for tools and history.
+
+With automatic thinking, reasoning can consume part or all of the request's
+token budget. If it exhausts the budget during reasoning, the terminal
+record reports `done_reason: "length"` and the answer can be empty.
+Clients that omit `think` and hide reasoning may see a longer wait for
+visible text or an empty answer.
 
 The control accepts JSON booleans only. Levels, `null`, raw requests,
 preload, unload and requests with an active `format` return 400.
@@ -850,7 +864,8 @@ and is zero on reuse. Prompt and output token counts and durations
 come from the disposable native context.
 
 `/api/ps` includes `model`, `name`, manifest `digest`, on-disk weight
-`size`, `size_vram:0`, `context_length` (textContext, default 512), `details.format:"gguf"` and
+`size`, `size_vram` (the conservative configured GPU-memory estimate, or zero for CPU),
+`details.vram_estimated` and `details.vram_measured:false`, `context_length` (textContext, default 512), `details.format:"gguf"` and
 `expires_at`. A reserved or indefinitely retained object uses a year-9999
 expiry; finite idle expiry is approximate UTC. Loaded objects remain
 charged until X2 confirms unload.
@@ -959,7 +974,11 @@ also applies. Its route response ceiling is 49,152 octets and 1,552 JSON
 values. Two full-width vectors use 1,536 numeric values and at most 6,144
 binary octets before Base64 encapsulation in the X1 result. The existing
 16 KiB producer limit and the 100,352-octet baseline HTTP response limit apply.
-Embedding uses a fresh CPU context per request and one native batch.
+Embedding uses a fresh context per request and one native batch. The
+server reserves 512 context tokens, two sequences and 256 tokens per
+batch and microbatch. General execution profile settings for `n_batch`,
+`n_ubatch` and `n_seq_max` apply to text decoding. The embedding worker
+retains its operation limits and shares the resolved device and thread policy.
 
 Responses contain `model`, `embeddings`, and `prompt_eval_count` summed
 across evaluated texts. Durations are integer nanoseconds.

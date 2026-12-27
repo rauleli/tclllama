@@ -40,6 +40,7 @@ proc ::tclllama::server::inference::configure {settings} {
     package require -exact tclllama::catalog 0.1.0
     package require -exact tclllama::resident 0.1.0
     package require -exact tclllama::execution::native 0.1.0
+    package require -exact tclllama::profile 0.1.0
     set store [::tclllama::catalog::openStore [dict get $settings catalogRoot] {} \
         [dict get $settings catalogLayout]]
     set models {}
@@ -48,7 +49,59 @@ proc ::tclllama::server::inference::configure {settings} {
     set byPair {}
     set visualOwners 0
     set profile {privateBytes 67108864 contextBytes 16777216 kvBytes 16777216
-        scratchBytes 33554432 acquireBytes 33554432 threads 1}
+        scratchBytes 33554432 acquireBytes 33554432 threads 1 deviceBytes 0}
+    set executionProfile [dict merge {n_gpu_layers 0 n_threads 1 n_threads_batch 1
+        n_batch 128 n_ubatch 32} [dict get $settings executionProfile]]
+    if {[catch {::tclllama::profile::check $executionProfile} executionProfile]} {
+        throw {SERVER CONFIG} "invalid execution profile"
+    }
+    set loadOptions [::tclllama::profile::resolve $executionProfile model_load]
+    set gpuLayers [dict get $loadOptions n_gpu_layers]
+    if {![string is entier -strict $gpuLayers] || $gpuLayers < -1} {
+        throw {SERVER CONFIG} "n_gpu_layers must be -1 or a nonnegative integer"
+    }
+    set selectedDevices {}
+    set deviceMemory {}
+    if {$gpuLayers != 0} {
+        if {![dict exists $loadOptions devices] || [llength [dict get $loadOptions devices]] != 1 ||
+                [dict get $settings gpuMiB] < 1} {
+            throw {SERVER CONFIG} "GPU execution requires one device and a positive gpuMiB budget"
+        }
+        package require -exact tclllama 0.1.0
+        set inventory [llama::devices]
+        set selectedDevices [dict get $loadOptions devices]
+        set selected [lindex $selectedDevices 0]
+        if {![string is entier -strict $selected] || $selected < 0} {
+            throw {SERVER CONFIG} "GPU device must be a nonnegative process-local index"
+        }
+        set found 0
+        foreach device $inventory {
+            if {[dict get $device index] == $selected && [dict get $device type] eq "gpu"} {
+                set found 1
+                dict set deviceMemory total [dict get $device memory_total]
+                dict set deviceMemory free [dict get $device memory_free]
+            }
+        }
+        if {!$found || 1048576 * [dict get $settings gpuMiB] > [dict get $deviceMemory free]} {
+            throw {SERVER CONFIG} "selected GPU is unavailable or its authorized budget exceeds free VRAM"
+        }
+    } elseif {[dict exists $loadOptions devices] || [dict get $settings gpuMiB]} {
+        throw {SERVER CONFIG} "CPU execution cannot reserve a GPU device or VRAM"
+    }
+    set resolvedOptions [dict create]
+    foreach target {model_load context_create embedding_context_create generate_plan fim_generate projector_open} {
+        dict set resolvedOptions $target [::tclllama::profile::resolve $executionProfile $target]
+    }
+    # X1 sizes the encoder batch and its sequences together for each operation.
+    dict set resolvedOptions embedding_context_create [dict remove \
+        [dict get $resolvedOptions embedding_context_create] n_batch n_ubatch n_seq_max]
+    foreach key {n_threads n_threads_batch projector_threads} {
+        if {[dict exists $executionProfile $key] &&
+                (![string is entier -strict [dict get $executionProfile $key]] ||
+                [dict get $executionProfile $key] < 1)} {
+            throw {SERVER CONFIG} "$key must be a positive integer"
+        }
+    }
 
     # --- P2. Resolve descriptors without reading or probing model weights
     foreach name [dict get $settings models] {
@@ -74,10 +127,16 @@ proc ::tclllama::server::inference::configure {settings} {
         set weight [lindex $weights 0]
         set digest [dict get $weight digest]
         set size [dict get $weight size]
-        set recipe [::tclllama::resident::catalogRecipe $store $digest $size]
+        set recipe [::tclllama::resident::catalogRecipe $store $digest $size mapped $resolvedOptions]
         set projectorDigest {}
         set contextLength [dict get $settings textContext]
         set estimate $profile
+        set activeThreads [dict get $executionProfile n_threads]
+        set batchThreads $activeThreads
+        if {[dict exists $executionProfile n_threads_batch]} {
+            set batchThreads [dict get $executionProfile n_threads_batch]
+        }
+        dict set estimate threads [expr {max($activeThreads, $batchThreads)}]
         if {[llength $projectors]} {
             if {[llength $projectors] != 1} {
                 throw {SERVER CONFIG} "expected exactly one authorized projector"
@@ -97,11 +156,26 @@ proc ::tclllama::server::inference::configure {settings} {
             dict set byPair $pair $owner
             dict set owners $owner [::tclllama::resident::ownerSpec $recipe $owner]
             if {$projectorDigest ne {}} {
-                dict set estimate threads 2
+                set projectorThreads 2
+                if {[dict exists $executionProfile projector_threads]} {
+                    set projectorThreads [dict get $executionProfile projector_threads]
+                }
+                dict set estimate threads [expr {max($activeThreads, $batchThreads) + $projectorThreads}]
                 incr visualOwners
             }
             if {[dict get $settings textContext] > 512} {
                 set estimate [textEstimate $recipe $estimate [dict get $settings textContext]]
+            }
+            if {$gpuLayers != 0} {
+                set layerCount [modelLayerCount $recipe]
+                set fraction [expr {$gpuLayers < 0 ? 1.0 : min(1.0, double($gpuLayers) / $layerCount)}]
+                set weights [expr {wide(ceil($size * $fraction))}]
+                set kv [dict get $estimate kvBytes]
+                if {[dict exists $resolvedOptions context_create offload_kqv] &&
+                        ![dict get $resolvedOptions context_create offload_kqv]} {
+                    set kv 0
+                }
+                dict set estimate deviceBytes [expr {$weights + $kv + 1073741824}]
             }
             dict set profiles $owner $estimate
         }
@@ -110,7 +184,7 @@ proc ::tclllama::server::inference::configure {settings} {
         set shortName [::tclllama::catalog::displayName $normalized]
         dict set models $canonical [dict create owner [dict get $byPair $pair] \
             name $shortName digest $manifest size $size visual [expr {$projectorDigest ne {}}] \
-            contextLength $contextLength]
+            contextLength $contextLength estimatedVram [dict get $profiles [dict get $byPair $pair] deviceBytes]]
     }
 
     # --- P3. Apply X2 admission estimates to these owners
@@ -118,10 +192,44 @@ proc ::tclllama::server::inference::configure {settings} {
     if {[dict size $owners] > $workers} {
         throw {SERVER CONFIG} "workers is smaller than the authorized recipe set"
     }
+    set threadLimit [dict get $settings threadBudget]
+    if {!$threadLimit} {
+        set threadLimit [expr {$workers + $visualOwners}]
+    }
     set limits [dict create memoryBytes [expr {1048576 * [dict get $settings residentMiB]}] \
-        marginBytes 33554432 threads [expr {$workers + $visualOwners}] residents [dict get $settings residentCount] acquisitions 1]
+        deviceBytes [expr {1048576 * [dict get $settings gpuMiB]}] \
+        marginBytes 33554432 threads $threadLimit residents [dict get $settings residentCount] acquisitions 1]
     set policy [dict create profiles $profiles limits $limits ttl 300000]
     return [dict create models $models owners $owners policy $policy visual [expr {$visualOwners > 0}]]
+}
+
+##########
+# ::tclllama::server::inference::modelLayerCount
+#
+# Description: Read the layer count needed to estimate delegated model weights.
+# Syntax: modelLayerCount recipe
+# Arguments: recipe - Verified local catalog recipe.
+# Returns: Positive transformer layer count from GGUF metadata.
+# Errors: SERVER CONFIG when architecture metadata is unavailable or invalid.
+# Side effects: Opens and closes a metadata-only GGUF handle.
+proc ::tclllama::server::inference::modelLayerCount {recipe} {
+    set handle {}
+    try {
+        set handle [llama::gguf_open [dict get $recipe path]]
+        set fields [::tclllama::catalog::administrativeGgufFields $handle]
+        set arch [dict get $fields general.architecture value]
+        set count [dict get $fields $arch.block_count value]
+        if {![string is integer -strict $count] || $count < 1} {
+            error "invalid GGUF block count"
+        }
+        return $count
+    } on error {message options} {
+        throw {SERVER CONFIG} "GPU delegation requires a valid GGUF layer count"
+    } finally {
+        if {$handle ne {}} {
+            llama::gguf_close $handle
+        }
+    }
 }
 
 ##########
@@ -564,6 +672,13 @@ proc ::tclllama::server::inference::input {operation values settings} {
             error "requested generation exceeds the authorized text budget"
         }
     }
+    # Reserve selector framing before dispatch. Only the owner can inspect the plan.
+    if {!$empty && ($operation eq "chat" || [dict get $native render]) &&
+            ![dict exists $native thinking] && ![dict exists $native media] &&
+            ![dict exists $native format] && ![dict exists $native toolOptions] &&
+            (![dict exists $native logprobs] || ![dict get $native logprobs])} {
+        dict set native thinking auto
+    }
     dict set native stream $stream
     ::tclllama::execution::native::validate [dict merge $native {model resident}]
     return [dict create native $native ttl $ttl mode [expr {$stream ? "stream" : "fixed"}] \
@@ -861,7 +976,7 @@ proc ::tclllama::server::inference::project {operation name mode began restricte
         }
         if {$mode eq "fixed"} {
             set text $output
-            if {$separated} {
+            if {$separated && [dict exists $details reasoning]} {
                 set thinking [dict get $details reasoning]
             }
         }
@@ -1039,11 +1154,14 @@ proc ::tclllama::server::inference::ps {service request} {
                 set expiry [timeString [expr {$seconds + (max(0, $expires - $stamp) + 999) / 1000}]]
             }
             set name [list string [dict get $model name]]
+            set vram [dict get $model estimatedVram]
             set row [dict create name $name model $name digest [list string [dict get $model digest]] \
-                size [list number [dict get $model size]] size_vram {number 0} \
+                size [list number [dict get $model size]] size_vram [list number $vram] \
                 context_length [list number [dict get $model contextLength]] \
                 expires_at [list string $expiry] \
-                details {object {format {string gguf}}}]
+                details [list object [dict create format {string gguf} \
+                    vram_estimated [list boolean [expr {$vram > 0 ? "true" : "false"}]] \
+                    vram_measured {boolean false}]]]
             lappend rows [list object $row]
         }
     }

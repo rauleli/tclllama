@@ -643,6 +643,7 @@ TCL_SHLIB_SUFFIX
 TCL_INCLUDE_SPEC
 STATIC_MTMD
 STATIC_COMMON
+CUDA_LIBS
 llama_build_path
 LLAMA_ARCHIVES
 LLAMA_DIR
@@ -1405,9 +1406,9 @@ Optional Features:
   --disable-option-checking  ignore unrecognized --enable/--with options
   --disable-FEATURE       do not include FEATURE (same as --enable-FEATURE=no)
   --enable-FEATURE[=ARG]  include FEATURE [ARG=yes]
-  --enable-static-common  use the pinned llama-common static PIC CPU build
-                          (Linux ELF, opt-in)
-  --enable-static-mtmd    link pinned MTMD into the --enable-static-common CPU
+  --enable-static-common  use the pinned llama-common static PIC CPU or CUDA
+                          build (Linux ELF, opt-in)
+  --enable-static-mtmd    link pinned MTMD into the --enable-static-common
                           profile
   --enable-threads        build with threads (default: on)
   --enable-shared         build and link with shared libraries (default: on)
@@ -5685,6 +5686,16 @@ fi
 LLAMA_INCLUDES="-I$llama_path/include -I$llama_path/ggml/include -I$llama_path/common -I$llama_path/vendor"
 LLAMA_DIR="$llama_path"
 LLAMA_ARCHIVES="$llama_build_path/src/libllama.a $llama_build_path/ggml/src/libggml.a $llama_build_path/ggml/src/libggml-cpu.a $llama_build_path/ggml/src/libggml-base.a"
+CUDA_LIBS=
+if test "$STATIC_COMMON" = yes && grep -Fxq 'profile=static-common-cuda' conftest.static-common; then
+    cuda_archive="$llama_build_path/ggml/src/ggml-cuda/libggml-cuda.a"
+    cuda_libdir=$(sed -n 's/^cuda_libdir=//p' conftest.static-common)
+    if test ! -f "$cuda_archive" || test -z "$cuda_libdir"; then
+        as_fn_error $? "static-common CUDA receipt lacks its archive or link directory" "$LINENO" 5
+    fi
+    LLAMA_ARCHIVES="$LLAMA_ARCHIVES $cuda_archive"
+    CUDA_LIBS="-L$cuda_libdir -Wl,-rpath,$cuda_libdir -lcudart -lcublas -lcublasLt -lcuda"
+fi
 for archive in $LLAMA_ARCHIVES; do
     if test ! -f "$archive"; then
         as_fn_error $? "Falta $archive; se requiere una build estática PIC de llama.cpp" "$LINENO" 5

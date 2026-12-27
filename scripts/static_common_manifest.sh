@@ -65,7 +65,20 @@ require_value CMAKE_POSITION_INDEPENDENT_CODE ON
 require_value BUILD_SHARED_LIBS OFF
 require_value LLAMA_BUILD_COMMON ON
 require_value GGML_CPU ON
-require_value GGML_AVAILABLE_BACKENDS ggml-cpu
+backends=$(cache_value GGML_AVAILABLE_BACKENDS)
+case "$backends" in
+    ggml-cpu)
+        require_value GGML_CUDA OFF
+        cuda=no
+        ;;
+    'ggml-cpu;ggml-cuda')
+        require_value GGML_CUDA ON
+        require_value GGML_BACKEND_DL OFF
+        cuda=yes
+        profile=static-common-cuda
+        ;;
+    *) fail "GGML_AVAILABLE_BACKENDS must be ggml-cpu or ggml-cpu;ggml-cuda (found ${backends:-unset})" ;;
+esac
 
 for option in LLAMA_BUILD_SERVER LLAMA_BUILD_APP LLAMA_BUILD_UI \
     LLAMA_BUILD_TOOLS LLAMA_BUILD_EXAMPLES LLAMA_BUILD_TESTS LLAMA_OPENSSL \
@@ -105,6 +118,10 @@ verify_archive() (
     awk '/^(C|CXX|ASM)_FLAGS =/ {
         count++;
         if ($0 !~ /(^|[[:space:]])-fPIC([[:space:]]|$)/) invalid = 1;
+    }
+    /^CUDA_FLAGS =/ {
+        count++;
+        if ($0 !~ /-Xcompiler=-fPIC([[:space:]]|$)/) invalid = 1;
     } END { exit !(count && !invalid) }' "$flags" ||
         fail "missing PIC flags for $archive"
     roster=$(sed -n '1{ s/"//g; p; }' "CMakeFiles/$target.dir/link.txt")
@@ -139,8 +156,20 @@ verify_archive() (
 
 set -- common/libllama-common.a common/libllama-common-base.a src/libllama.a \
     ggml/src/libggml.a ggml/src/libggml-base.a ggml/src/libggml-cpu.a
+if test "$cuda" = yes; then
+    set -- "$@" ggml/src/ggml-cuda/libggml-cuda.a
+fi
 if test "$static_mtmd" = yes; then
     set -- "$@" tools/mtmd/libmtmd.a vendor/hash/libvendor-hash.a
+    cmake_ar=$(cache_value CMAKE_AR)
+    test -x "$cmake_ar" || fail "missing CMake archiver"
+    scratch=$(mktemp -d) || fail "cannot create temporary archive directory"
+    trap 'rm -rf -- "$scratch"' EXIT
+    trap 'exit 1' HUP INT TERM
+    for archive do
+        verify_archive "$archive"
+    done
+elif test "$cuda" = yes; then
     cmake_ar=$(cache_value CMAKE_AR)
     test -x "$cmake_ar" || fail "missing CMake archiver"
     scratch=$(mktemp -d) || fail "cannot create temporary archive directory"
@@ -153,6 +182,20 @@ fi
 
 printf 'profile=%s\nllama.cpp=%s\ncxx=%s\n' \
     "$profile" "$pin" "$("$compiler_path" -dumpfullversion -dumpversion)"
+if test "$cuda" = yes; then
+    cudart=$(cache_value CUDA_cudart_LIBRARY)
+    cublas=$(cache_value CUDA_cublas_LIBRARY)
+    cublaslt=$(cache_value CUDA_cublasLt_LIBRARY)
+    for library in "$cudart" "$cublas" "$cublaslt"; do
+        test -f "$library" || fail "missing CUDA link dependency: ${library:-unset}"
+    done
+    cuda_libdir=$(dirname "$(realpath -e -- "$cudart")")
+    for library in "$cublas" "$cublaslt"; do
+        test "$(dirname "$(realpath -e -- "$library")")" = "$cuda_libdir" ||
+            fail "CUDA runtime and BLAS libraries must share one resolved library directory"
+    done
+    printf 'cuda_libdir=%s\n' "$cuda_libdir"
+fi
 awk '/^(GGML_(NATIVE|SSE42|AVX[^:]*|BMI2|F16C|FMA|AMX[^:]*|OPENMP)|CMAKE_BUILD_TYPE|CMAKE_(C|CXX)_FLAGS|LLAMA_BUILD_MTMD|MTMD_VIDEO)(:|_)/' \
     CMakeCache.txt
 if test "$static_mtmd" = yes; then

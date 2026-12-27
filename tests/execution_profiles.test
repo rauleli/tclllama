@@ -1,0 +1,302 @@
+# ========================================================================
+# execution_profiles.test
+# Project: Tcl-Llama
+# Module: Resolved resource options in resident Thread owners
+# License: See LICENSE.
+# Description: Verify trusted recipe boundaries and effective native settings.
+# Dependencies: Tcl 8.6, Tcltest, the installed binding and optional Thread.
+# Usage: tclsh execution_profiles.test packageDirectory
+# Configuration: TCLLLAMA_TEST_E2_MODEL supplies local weights.
+#    TCLLLAMA_TEST_E2_GPU enables the CUDA owner only when set to 1.
+# ========================================================================
+
+lappend auto_path [file normalize [lindex $argv 0]]
+set argv {}
+package require tcltest 2
+package require -exact tclllama::profile 0.1.0
+package require -exact tclllama::resident 0.1.0
+package require -exact tclllama::execution::native 0.1.0
+namespace import ::tcltest::test
+
+##########
+##########
+## Namespace: ::executionProfilesTest
+## Description: Resolve consumer profiles and drive bounded test requests.
+## State: Test executor, per-job results and trace observations.
+namespace eval ::executionProfilesTest {
+    variable serial 0
+    variable executor {}
+    variable frames {}
+}
+
+##########
+# ::executionProfilesTest::resolve
+#
+# Description: Project one consumer profile for all E1 targets.
+# Arguments: profile - Resource profile supplied by the test.
+# Returns: Native dictionaries keyed by target.
+proc ::executionProfilesTest::resolve {profile} {
+    set result {}
+    foreach target [::tclllama::profile::targets] {
+        dict set result $target [::tclllama::profile::resolve $profile $target]
+    }
+    return $result
+}
+
+##########
+# ::executionProfilesTest::record
+#
+# Description: Observe terminal and release independently and cancel on demand.
+# Arguments: cancel - Cancel after the first delta when true. event - X1 frame.
+# Side effects: Updates the local ledger and may request cancellation.
+proc ::executionProfilesTest::record {cancel event} {
+    variable frames
+    variable executor
+    set id [dict get $event id]
+    set type [dict get $event type]
+    dict lappend frames $id $event
+    if {$cancel && $type eq "delta"} {
+        $executor cancel $id profileTest
+    }
+}
+
+##########
+# ::executionProfilesTest::run
+#
+# Description: Submit one bounded job and wait for its separate release.
+# Arguments: kind - Resident capability. limit - Generated token ceiling.
+#    expected - Terminal outcome. cancel - Whether the callback cancels on a delta.
+# Returns: Native result or the terminal cancellation reason.
+proc ::executionProfilesTest::run {kind limit {expected ok} {cancel 0} {overrides {}}} {
+    variable serial
+    variable frames
+    variable executor
+    set id [incr serial]
+    set request [dict create operation generate text         {Write forty numbered sentences about weather. Start immediately with number one.}         metrics 1 maxTokens $limit textContext 4096 stream $cancel]
+    set request [dict merge $request $overrides]
+    if {[dict get $request operation] eq "embed"} {
+        dict unset request textContext
+        dict set request metrics 0
+    }
+    set data [::tclllama::execution::native::pack $request]
+    set admission [$executor submit [dict create id $id kind $kind data $data runTimeout 60000]         [list [namespace current]::record $cancel]]
+    if {[dict get $admission state] ne "accepted"} {
+        error "unexpected admission: $admission"
+    }
+    set deadline [expr {[clock milliseconds] + 65000}]
+    while {1} {
+        update
+        if {[dict exists $frames $id] &&
+                [dict get [lindex [dict get $frames $id] end] type] eq "released"} {
+            break
+        }
+        if {[clock milliseconds] >= $deadline} {error "job did not release"}
+        after 1
+    }
+    set terminals {}
+    set results {}
+    foreach event [dict get $frames $id] {
+        switch -- [dict get $event type] {
+            terminal {lappend terminals $event}
+            result {lappend results $event}
+        }
+    }
+    if {[llength $terminals] != 1 || [dict get [lindex $terminals 0] outcome] ne $expected} {
+        error "unexpected terminal events: $terminals"
+    }
+    if {$expected ne "ok"} {return [dict get [lindex $terminals 0] reason]}
+    return [::tclllama::execution::native::unpack [dict get [lindex $results 0] data]]
+}
+
+##########
+# ::executionProfilesTest::observe
+#
+# Description: Install test-only native leave traces in each resident worker.
+# Arguments: baseline - Threads present before creating the executor.
+# Side effects: Records effective context options and load options in TSV.
+proc ::executionProfilesTest::observe {baseline} {
+    foreach tid [thread::names] {
+        if {$tid in $baseline} {continue}
+        thread::send $tid {
+            set child $::tclllama::execution::thread::owner::residentChild
+            interp alias $child ::recordProfileEvidence {} ::tsv::lappend executionProfileEvidence
+            interp eval $child {
+                if {[package provide tclllama::profile] ne {}} {
+                    error "worker unexpectedly requires profile"
+                }
+                package require -exact tclllama 0.1.0
+                proc ::observeProfile {owner command code result operation} {
+                    if {$code != 0} {return}
+                    set name [namespace tail [lindex $command 0]]
+                    if {$name in {context_create embedding_context_create}} {
+                        set effective [dict get [llama::info $result] context effective]
+                        ::recordProfileEvidence $owner [list context \
+                            [dict get $effective n_threads] [dict get $effective n_threads_batch]]
+                    } elseif {$name eq "generate_plan"} {
+                        set prefill [dict get $result prefill]
+                        ::recordProfileEvidence $owner [list plan [dict get $prefill n_threads] \
+                            [dict get $prefill n_threads_batch] [dict get $prefill n_ctx]]
+                    } else {
+                        ::recordProfileEvidence $owner [list load [lindex $command end]]
+                    }
+                }
+            }
+            set label [lindex $::tclllama::execution::thread::owner::ownerIdentity 0]
+            foreach command {model_load context_create embedding_context_create generate_plan} {
+                if {[interp eval $child [list namespace which ::llama::$command]] ne {}} {
+                    set callback [list ::observeProfile $label]
+                    interp eval $child [list trace add execution ::llama::$command leave $callback]
+                }
+            }
+        }
+    }
+}
+
+namespace eval ::executionProfilesTest {
+    set options [resolve {n_gpu_layers 0 load_mode 1 check_tensors 1 n_threads 4}]
+    test recipe-profile-1.1 {cold checks and context options preserve historical weight identity} -body {
+        set legacy [::tclllama::resident::artifactRecipe /trusted sha256:fixture 100 mapped]
+        set profiled [::tclllama::resident::artifactRecipe /trusted sha256:fixture 100 mapped $options]
+        set gpu [::tclllama::resident::artifactRecipe /trusted sha256:fixture 100 mapped             [resolve {n_gpu_layers -1 devices {4}}]]
+        list [dict get $profiled identity]             [expr {[::tclllama::resident::kind $legacy] eq [::tclllama::resident::kind $profiled]}]             [dict get $profiled options model_load check_tensors]             [expr {[::tclllama::resident::kind $legacy] ne [::tclllama::resident::kind $gpu]}]
+    } -result {{linux-cpu-gguf-v1 sha256:fixture 100 {n_gpu_layers 0 load_mode 1}} 1 1 1}
+
+    test recipe-profile-1.2 {request controls remain closed and recipe cannot inject plan sampling} -body {
+        list [catch {::tclllama::execution::native::validate             {operation generate model fixture text test options {context_create {n_threads 4}}}}]             [catch {::tclllama::resident::artifactRecipe /trusted sha256:fixture 100 mapped                 {generate_plan {max_tokens 1024}}}]
+    } -result {1 1}
+
+    test recipe-profile-1.3 {resolved resources can lower but never raise the plan ceiling} -setup {
+        set saved $::tclllama::resident::configuration
+        set ::tclllama::resident::configuration             {options {generate_plan {n_ctx 768 n_threads 4} fim_generate {n_ctx 2048}}}
+    } -body {
+        list [::tclllama::execution::native::resourceOptions 1 generate_plan             {n_ctx 1024 n_threads 1 max_tokens 48} 1024]             [catch {::tclllama::execution::native::resourceOptions 1 fim_generate                 {n_ctx 1024 max_tokens 48} 1024}]
+    } -cleanup {
+        set ::tclllama::resident::configuration $saved
+    } -result {{n_ctx 768 n_threads 4 max_tokens 48} 1}
+
+    ::tcltest::testConstraint nativeOwner [expr {[info exists ::env(TCLLLAMA_TEST_E2_MODEL)] &&
+        [file isfile $::env(TCLLLAMA_TEST_E2_MODEL)]}]
+    test recipe-profile-2.1 {CPU and optional GPU owners apply effective threads and balance lifetimes}             -constraints nativeOwner -body {
+        package require -exact tclllama::execution::thread 0.1.0
+        package require -exact tclllama 0.1.0
+        set file $::env(TCLLLAMA_TEST_E2_MODEL)
+        set base [::tclllama::resident::identify $file]
+        lassign [dict get $base identity] tag digest size
+        set owners {}
+        set useGpu [expr {[info exists ::env(TCLLLAMA_TEST_E2_GPU)] && $::env(TCLLLAMA_TEST_E2_GPU) eq "1"}]
+        foreach {owner threads} {one 1 four 4} {
+            set profile [dict create n_gpu_layers 0 check_tensors 1 \
+                n_threads $threads n_threads_batch $threads]
+            if {$useGpu} {dict set profile devices {}}
+            set options [resolve $profile]
+            set recipe [::tclllama::resident::artifactRecipe [dict get $base path] $digest $size mapped $options]
+            dict set owners $owner [::tclllama::resident::ownerSpec $recipe $owner]
+        }
+        if {$useGpu} {
+            set gpuThreads 4
+            if {[info exists ::env(TCLLLAMA_TEST_E2_GPU_THREADS)]} {
+                set gpuThreads $::env(TCLLLAMA_TEST_E2_GPU_THREADS)
+                if {$gpuThreads ni {1 4}} {error "expected one or four GPU host threads"}
+            }
+            set devices {}
+            foreach device [llama::devices] {
+                if {[dict get $device type] eq "gpu"} {lappend devices [dict get $device index]}
+            }
+            if {[llength $devices] != 1} {error "expected one authorized GPU"}
+            set options [resolve [dict create n_gpu_layers -1 devices $devices \
+                n_threads $gpuThreads n_threads_batch $gpuThreads]]
+            set recipe [::tclllama::resident::artifactRecipe [dict get $base path] $digest $size mapped $options]
+            if {[info exists ::env(TCLLLAMA_TEST_E2_CATALOG)]} {
+                package require -exact tclllama::catalog 0.1.0
+                set store [::tclllama::catalog::openStore $::env(TCLLLAMA_TEST_E2_CATALOG)]
+                set recipe [::tclllama::resident::catalogRecipe $store $digest $size mapped \
+                    [dict get $recipe options]]
+            }
+            dict set owners gpu [::tclllama::resident::ownerSpec $recipe gpu]
+        }
+        set embed [info exists ::env(TCLLLAMA_TEST_E2_EMBED)]
+        if {$embed} {
+            set recipe [::tclllama::resident::identify $::env(TCLLLAMA_TEST_E2_EMBED) {} mapped \
+                [resolve {n_threads 4 n_threads_batch 4}]]
+            dict set owners embedding [::tclllama::resident::ownerSpec $recipe embedding]
+        }
+        set baseline [thread::names]
+        set executor [::tclllama::execution::thread::create $owners]
+        observe $baseline
+        foreach {owner threads} {one 1 four 4} {
+            run $owner 8
+            set trace [tsv::get executionProfileEvidence $owner]
+            if {[lindex $trace end] ne [list context $threads $threads] ||
+                    [dict get [lindex $trace 0 1] check_tensors] != 1} {
+                error "unapplied owner options: $trace"
+            }
+            puts [list effective $owner $trace]
+        }
+        if {$embed} {
+            set embedded [run embedding 8 ok 0 {operation embed text {profile embedding}}]
+            set trace [tsv::get executionProfileEvidence embedding]
+            if {[dict get $embedded count] != 384 || [lindex $trace end] ne {context 4 4}} {
+                error "unexpected embedding context: $trace"
+            }
+            puts [list effective embedding $trace]
+        }
+        if {[llength [info commands ::llama::generate_plan]]} {
+            set history [list [dict create role user content {Reply with a short greeting.}]]
+            run four 8 ok 0 [dict create operation chat text {} messages $history toolOptions {}]
+            set plan [lindex [tsv::get executionProfileEvidence four] end]
+            if {$plan ne {plan 4 4 4096}} {error "unexpected plan resources: $plan"}
+            puts [list effective advancedPlan $plan]
+        }
+        if {$useGpu} {
+            puts [list gpu_generation_start [pid] [clock milliseconds]]
+            flush stdout
+            set result [run gpu 128]
+            puts [list gpu_generation_end [pid] [clock milliseconds] [dict get $result telemetry]]
+            if {[dict get $result telemetry n_gen] < 96} {error "GPU turn ended early"}
+            if {[run gpu 128 cancelled 1] ne "profileTest"} {error "lost cancellation reason"}
+            set warm [run gpu 8]
+            set before [$executor ownerControl gpu status]
+            if {[dict get $warm loadUs] != 0 || [dict get $before modelCreates] != 1 ||
+                    [dict get $before contextCreates] != [dict get $before contextFrees]} {
+                error "GPU ownership did not settle"
+            }
+            $executor ownerControl gpu unload
+            set deadline [expr {[clock milliseconds] + 10000}]
+            while {[dict get [$executor ownerControl gpu status] state] ne "unloaded"} {
+                if {[clock milliseconds] >= $deadline} {error "GPU unload timed out"}
+                after 1
+                update
+            }
+            run gpu 8
+            set after [$executor ownerControl gpu status]
+            if {[dict get $after modelCreates] != 2 || [dict get $after modelFrees] != 1 ||
+                    [dict get $after contextCreates] != [dict get $after contextFrees]} {
+                error "unbalanced GPU lifecycle: $after"
+            }
+            set trace [tsv::get executionProfileEvidence gpu]
+            if {[lindex $trace end] ne [list context $gpuThreads $gpuThreads]} {
+                error "unapplied GPU context threads: $trace"
+            }
+            puts [list gpu_lifecycle $before $after $trace]
+        }
+        set result ok
+    } -cleanup {
+        if {$executor ne {}} {
+            $executor close cancel 0
+            set deadline [expr {[clock milliseconds] + 10000}]
+            while {[dict get [$executor info] state] ne "closed"} {
+                if {[clock milliseconds] >= $deadline} {error "owner shutdown timed out"}
+                after 1
+                update
+            }
+            $executor destroy
+            set executor {}
+        }
+        if {[lsearch -exact [tsv::names] executionProfileEvidence] >= 0} {
+            tsv::unset executionProfileEvidence
+        }
+    } -result ok
+}
+set failed $::tcltest::numTests(Failed)
+::tcltest::cleanupTests
+exit [expr {$failed > 0}]

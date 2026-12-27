@@ -53,9 +53,9 @@ oo::class create ::tclllama::execution::ResidentPolicy {
                 throw {EXECUTION CONFIG} "invalid resource policy timeout"
             }
         }
-        set limits [dict merge {marginBytes 0 pssBytes unlimited observedPrivateBytes unlimited} \
+        set limits [dict merge {marginBytes 0 deviceBytes unlimited pssBytes unlimited observedPrivateBytes unlimited} \
             [dict get $config limits]]
-        set limitKeys {memoryBytes threads residents acquisitions marginBytes pssBytes
+        set limitKeys {memoryBytes deviceBytes threads residents acquisitions marginBytes pssBytes
             observedPrivateBytes}
         if {[dict size [dict remove $limits {*}$limitKeys]]} {
             throw {EXECUTION CONFIG} "unknown resource limit"
@@ -66,7 +66,7 @@ oo::class create ::tclllama::execution::ResidentPolicy {
             }
             set value [dict get $limits $key]
             if {![::tclllama::execution::uint $value] &&
-                    !($key in {pssBytes observedPrivateBytes} && $value eq "unlimited")} {
+                    !($key in {deviceBytes pssBytes observedPrivateBytes} && $value eq "unlimited")} {
                 throw {EXECUTION CONFIG} "invalid resource limit $key"
             }
         }
@@ -120,8 +120,8 @@ oo::class create ::tclllama::execution::ResidentPolicy {
     # Errors: EXECUTION CONFIG for invalid profiles.
     # Side effects: None.
     method normalizeProfile {profile} {
-        set costs {privateBytes contextBytes kvBytes scratchBytes acquireBytes threads}
-        set profile [dict merge [dict create ttl $defaultTtl mapping {}] $profile]
+        set costs {privateBytes contextBytes kvBytes scratchBytes acquireBytes threads deviceBytes}
+        set profile [dict merge [dict create ttl $defaultTtl mapping {} deviceBytes 0] $profile]
         if {[dict size [dict remove $profile identity ttl mapping {*}$costs]] ||
                 ![dict exists $profile identity] || ![my validTtl [dict get $profile ttl]]} {
             throw {EXECUTION CONFIG} "invalid resident resource profile"
@@ -216,7 +216,7 @@ oo::class create ::tclllama::execution::ResidentPolicy {
     # Errors: None expected for validated profiles.
     # Side effects: None.
     method totals {ledger} {
-        set sums [dict create mappedBytes 0 readBytes 0 privateBytes 0 contextBytes 0 kvBytes 0 \
+        set sums [dict create mappedBytes 0 readBytes 0 privateBytes 0 contextBytes 0 kvBytes 0 deviceBytes 0 \
             scratchBytes 0 acquireBytes 0 threads 0 residents 0 acquisitions 0 replicas 0 \
             marginBytes [dict get $limits marginBytes]]
         set mappings {}
@@ -238,6 +238,7 @@ oo::class create ::tclllama::execution::ResidentPolicy {
             }
             dict incr sums residents
             dict incr sums privateBytes [dict get $profile privateBytes]
+            dict incr sums deviceBytes [dict get $profile deviceBytes]
             if {[dict get $entry acquisition]} {
                 dict incr sums acquisitions
                 dict incr sums acquireBytes [dict get $profile acquireBytes]
@@ -267,7 +268,7 @@ oo::class create ::tclllama::execution::ResidentPolicy {
     # Side effects: None.
     method fits {ledger} {
         set sums [my totals $ledger]
-        foreach key {memoryBytes threads residents acquisitions} {
+        foreach key {memoryBytes deviceBytes threads residents acquisitions} {
             if {[dict get $sums $key] > [dict get $limits $key]} {
                 return 0
             }
