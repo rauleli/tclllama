@@ -81,9 +81,9 @@ Port `0` requests an ephemeral port. The address is fixed.
 | `writeAliases` | empty | up to 16 alias/selector pairs and 4096 representation bytes | Aliases scoped to the writable store |
 | `models` | empty | Tcl list, up to 16 named references and 4096 representation bytes | Authorized catalog model names, optionally manifest-pinned |
 | `inferenceMs` | 60000 | 1000–600000 | Prepared HTTP and committed stream deadlines, applied separately. Also bounds X1 execution from dispatch |
-| `textContext` | 512 | 512–32768 in multiples of 256 | Text positions per disposable sequence, including prefill and completion |
-| `textDefaultTokens` | 16 | 1–1024 | Text completion reservation when the request omits `options.num_predict` |
-| `textMaxTokens` | 128 | 1–1024 | Operator ceiling for one textual completion |
+| `textContext` | 512 | 512–32768 in multiples of 256 | Default and operator ceiling for text positions per disposable sequence, including prefill and completion |
+| `textDefaultTokens` | 16 | 1–4096 | Text completion reservation when the request omits `options.num_predict` |
+| `textMaxTokens` | 128 | 1–4096 | Operator ceiling for one textual completion |
 | `residentMiB` | 2048 | 1–32768 | Estimated X2 memory budget in MiB |
 | `gpuMiB` | 0 | 0–1048576 | Estimated per-process GPU memory budget in MiB. Zero disables GPU execution |
 | `executionProfile` | empty | Closed `tclllama::profile` option dictionary, up to 4096 representation bytes | Operator-owned native resource options. The default selects CPU (`n_gpu_layers 0`). A GPU profile must name exactly one process-local GPU index in `devices`, set a positive `gpuMiB`, and pass startup inventory and free-memory checks. HTTP requests cannot alter this profile |
@@ -571,12 +571,35 @@ owner estimate and the following CPU estimates per active job:
   charges still apply. X2 can reject a cold or active lease with 503 if the
   configured memory cannot accommodate it. These charges are estimates.
 
-Both generation routes share this operator policy. For text, omit
-`options.num_predict` to use the configured default or supply an integer
-between 1 and the configured ceiling. A client cannot set the context,
-override the ceiling or request unlimited inference. Empty load and unload
-requests reserve no decoder. Visual inputs keep the original output range
-and default. Embedding batches retain their own limits.
+Both routes use `textContext` when `options.num_ctx` is omitted. A request can
+choose an aligned context of at least 512 positions in multiples of 256, up to
+`textContext` and the model training capacity. Visual requests without an
+override retain their 2048 positions. An explicit visual context also has a
+2048-position ceiling. The request does not alter the resident model or
+the settings of later requests. X2 uses the request's text context for its
+context and KV estimates, with the existing floors for each category.
+Visual work keeps its qualified resource reservation.
+
+Omit `options.num_predict` to use the configured default. A positive value
+reserves exactly that many decoded tokens after prefill and must fit the
+effective context. Use `-1` to request no client output limit or the
+historical `-2` mode to request all remaining context positions. Both become
+the smaller of the space after prefill and the administrator's output cap.
+They converge under this service's bounded policy. Unlike configurations of
+Ollama that permit a longer completion, this server also enforces its existing
+deadlines, memory, response byte and streaming quotas. Natural termination
+and matching text stops produce `done_reason: "stop"`. Reaching the context
+or output limit produces `"length"`. Reasoning and answer share the same
+token budget. Empty load and unload requests create no decoder.
+
+`options.stop` accepts a nonempty string or up to eight such strings,
+each at most 128 UTF-8 bytes. An empty array adds no stops. Matching is
+case sensitive across token boundaries. JSON and NDJSON exclude the marker
+and subsequent text. A prefix that never completes is emitted at the end.
+Overlaps resolve at the earliest start, holding a tentative longer match
+until it resolves. Plan parsing protects tool framing and structured JSON,
+and distinguishes reasoning from answer text. An explicit stop can end
+a provisional plan without publishing unsettled tool calls.
 
 The entire tokenized prompt plus the selected generation allowance must
 fit. Count special tokens, role markers, the effective template, system
@@ -630,8 +653,8 @@ request combinations produce 400. N4 also enforces its pixel, decoder
 heap, tile and prefill limits. Visual inference uses a fresh 2048-position
 context and two CPU threads. Raw prompts, format/schema controls, template
 and system overrides, thinking and tools are outside this visual profile.
-Visual sampling accepts `num_predict`, `seed`, `temperature`, `top_k`
-and `top_p`.
+Visual sampling accepts `num_ctx`, `stop`, `num_predict`, `seed`, `temperature`,
+`top_k` and `top_p`. The visual output cap stays at 128 and its default at 16.
 
 The listener validates the bounded JSON envelope. X1 transfers up to 96 KiB,
 including request metadata, and applies the queue byte and count limits.
@@ -663,7 +686,9 @@ and `keep_alive`. The closed option set is:
 
 | Option | Default | Type and range |
 | --- | ---: | --- |
-| `num_predict` | `textDefaultTokens` | Integer, 1 through `textMaxTokens` for text. Visual requests retain 16 and 1–128 |
+| `num_ctx` | `textContext` (2048 for visual) | Aligned integer within the limits above |
+| `stop` | None | String or array of up to eight strings |
+| `num_predict` | `textDefaultTokens` (16 for visual) | `-1`, `-2`, or a positive integer up to `textMaxTokens` (128 for visual) |
 | `seed` | 7 | Integer, 0–2147483647 |
 | `temperature` | 0 | Finite number, 0–2 |
 | `top_k` | 40 | Integer, 1–1000 |
@@ -760,7 +785,7 @@ preload, unload and requests with an active `format` return 400.
 can be combined with thinking. Chat accepts structured tool history as
 described below. The configured text context budget must accommodate
 both the rendered input and the requested output. Reasoning consumes
-the same `num_predict` budget as the answer (historical default 16, maximum 128).
+the same `num_predict` budget as the answer (defaults 16 and a ceiling of 128).
 For example:
 
 ```json

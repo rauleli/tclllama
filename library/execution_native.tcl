@@ -87,7 +87,7 @@ proc ::tclllama::execution::native::signalBridge {action correlation} {
 # Errors: Invalid integer arithmetic propagates.
 # Side effects: None.
 proc ::tclllama::execution::native::resultLimit {tokens} {
-    return [expr {16384 + 64 * max(0, $tokens - 128)}]
+    return [expr {min(131072, 16384 + 64 * max(0, $tokens - 128))}]
 }
 
 ##########
@@ -298,7 +298,7 @@ proc ::tclllama::execution::native::validate {request} {
     dict for {key value} $request {
         if {$key ni {operation model text stream maxTokens seed stops stopIds loadMode projector rgb128
                 messages render temperature topK topP metrics preload texts dimensions truncate
-                system template format sampling thinking toolOptions media suffix logprobs topLogprobs textContext}} {
+                system template format sampling thinking toolOptions media suffix logprobs topLogprobs textContext fitContext explicitContext}} {
             throw {EXECUTION NATIVE INPUT} "unknown native request field"
         }
     }
@@ -361,15 +361,30 @@ proc ::tclllama::execution::native::validate {request} {
             throw {EXECUTION NATIVE INPUT} "native real outside its accepted range"
         }
     }
+    foreach key {fitContext explicitContext} {
+        if {[dict exists $request $key] &&
+                ($operation ni {generate chat} || [dict get $request $key] ne "1")} {
+            throw {EXECUTION NATIVE INPUT} "invalid request context policy"
+        }
+    }
+    if {[dict exists $request explicitContext] && ![dict exists $request textContext]} {
+        throw {EXECUTION NATIVE INPUT} "explicit context is missing"
+    }
     set ceiling 128
     if {[dict exists $request textContext]} {
         set capacity [dict get $request textContext]
-        if {$operation ni {generate chat} || [dict exists $request media] ||
+        if {$operation ni {generate chat} ||
                 ![regexp {^[1-9][0-9]{2,4}$} $capacity] ||
                 $capacity < 512 || $capacity > 32768 || $capacity % 256} {
             throw {EXECUTION NATIVE INPUT} "invalid text context"
         }
-        set ceiling [expr {min(1024, $capacity - 1)}]
+        if {[dict exists $request media]} {
+            if {$capacity > 2048} {
+                throw {EXECUTION NATIVE INPUT} "invalid visual context"
+            }
+        } else {
+            set ceiling [expr {min(4096, $capacity - 1)}]
+        }
     } elseif {$operation in {generate chat} && ![dict exists $request media]} {
         dict set request textContext 512
     }
@@ -404,7 +419,7 @@ proc ::tclllama::execution::native::validate {request} {
 
     # --- P3. Validate termination and media inputs
     set stops [dict get $request stops]
-    if {[llength $stops] > 8 || ($operation ni {plan vision} && $stops ne {})} {
+    if {[llength $stops] > 8 || ($operation ni {plan vision generate chat} && $stops ne {})} {
         throw {EXECUTION NATIVE INPUT} "invalid list of stop strings"
     }
     foreach stop $stops {
@@ -637,7 +652,7 @@ proc ::tclllama::execution::native::thinkingReason {result} {
     if {[dict get $result status] eq "complete"} {
         return [dict get $result reason]
     }
-    if {[dict get $result reason] in {token_limit context_limit}} {
+    if {[dict get $result reason] in {token_limit context_limit requested_stop}} {
         return [dict get $result reason]
     }
     throw {EXECUTION PRODUCER NATIVE} "text plan generation did not complete its framing"
@@ -772,19 +787,22 @@ proc ::tclllama::execution::native::renderTextPlan {model messages request} {
 # ::tclllama::execution::native::resourceOptions
 #
 # Description: Overlay trusted owner resource options on historical defaults.
-# Syntax: resourceOptions resident target defaults ?maxContext?
+# Syntax: resourceOptions resident target defaults ?maxContext? ?explicitContext?
 # Arguments: resident - Whether a resident recipe is in use. target - Binding
 #    name. defaults - Historical native options. maxContext - Existing ceiling
 #    for a binding that takes n_ctx in its options.
 # Returns: A native options dictionary in the original order when no options exist.
 # Errors: EXECUTION PRODUCER INPUT when a resolved context exceeds the ceiling.
 # Side effects: None.
-proc ::tclllama::execution::native::resourceOptions {resident target defaults {maxContext {}}} {
+proc ::tclllama::execution::native::resourceOptions {resident target defaults {maxContext {}}
+        {explicitContext 0}} {
     if {!$resident} {
         return $defaults
     }
     set resolved [::tclllama::resident::recipeOptions $target]
-    if {$maxContext ne {} && [dict exists $resolved n_ctx]} {
+    if {$explicitContext} {
+        dict unset resolved n_ctx
+    } elseif {$maxContext ne {} && [dict exists $resolved n_ctx]} {
         set capacity [dict get $resolved n_ctx]
         if {![string is integer -strict $capacity] || $capacity > $maxContext ||
                 $capacity <= [dict get $defaults max_tokens]} {
@@ -812,7 +830,13 @@ proc ::tclllama::execution::native::inferTextPlan {plan request sampling residen
     # --- P1. Execute with the existing text service bounds and checkpoint hooks
     set options [dict create n_ctx [dict get $request textContext] n_batch 128 n_ubatch 32 n_threads 1 diagnostics 1 \
         max_tokens [dict get $request maxTokens] sampling $sampling]
-    set options [resourceOptions $resident generate_plan $options [dict get $request textContext]]
+    set options [resourceOptions $resident generate_plan $options [dict get $request textContext] \
+        [dict exists $request explicitContext]]
+    dict set options stops [dict get $request stops]
+    dict set options report_requested_stop 1
+    if {[dict exists $request fitContext]} {
+        dict set options fit_context 1
+    }
     set toolMode [dict exists $request toolOptions]
     if {$toolMode && [dict get [$plan info] capabilities structured] ne "supported"} {
         dict set options tokenization flatSpecial
@@ -962,7 +986,19 @@ proc ::tclllama::execution::native::inferVisual {request residentToken checkpoin
             seed [dict get $request seed] top_k [dict get $request topK] top_p [dict get $request topP]]
         set options [dict create n_ctx 2048 n_batch 128 n_ubatch 128 n_threads 2 \
             max_tokens [dict get $request maxTokens] sampling $sampling]
-        set options [resourceOptions 1 generate_plan $options 2048]
+        if {[dict exists $request explicitContext]} {
+            dict set options n_ctx [dict get $request textContext]
+            if {[dict get $options n_ctx] > [dict get [llama::info $model] model n_ctx_train]} {
+                throw {EXECUTION PRODUCER INPUT} "visual context exceeds model training capacity"
+            }
+        }
+        set options [resourceOptions 1 generate_plan $options 2048 \
+            [dict exists $request explicitContext]]
+        dict set options stops [dict get $request stops]
+        dict set options report_requested_stop 1
+        if {[dict exists $request fitContext]} {
+            dict set options fit_context 1
+        }
         try {
             set plan [dict get [llama::chat_render $model $messages] plan]
             set result [llama::generate_plan $plan -projector $projector -options $options \
@@ -1029,7 +1065,12 @@ proc ::tclllama::execution::native::inferFim {model request sampling resident lo
     set capacity [expr {min([dict get $request textContext], [dict get [llama::info $model] model n_ctx_train])}]
     set options [dict create n_ctx $capacity n_batch 128 n_ubatch 32 n_threads 1 \
         max_tokens [dict get $request maxTokens] sampling $sampling]
-    set options [resourceOptions $resident fim_generate $options $capacity]
+    set options [resourceOptions $resident fim_generate $options $capacity \
+        [dict exists $request explicitContext]]
+    dict set options stops [dict get $request stops]
+    if {[dict exists $request fitContext]} {
+        dict set options fit_context 1
+    }
     try {
         set result [llama::fim generate $model [dict get $request text] [dict get $request suffix] \
             -options $options -control [namespace current]::control]
@@ -1128,7 +1169,7 @@ proc ::tclllama::execution::native::infer {request residentToken checkpointCmd} 
         }
         if {[dict exists $request textContext]} {
             set capacity [dict get $request textContext]
-            if {$capacity > 512 && $capacity > [dict get [llama::info $model] model n_ctx_train]} {
+            if {($capacity > 512 || [dict exists $request explicitContext]) && $capacity > [dict get [llama::info $model] model n_ctx_train]} {
                 throw {EXECUTION PRODUCER INPUT} "text context exceeds model training capacity"
             }
         }
@@ -1215,7 +1256,8 @@ proc ::tclllama::execution::native::infer {request residentToken checkpointCmd} 
                 }
                 return -options $details $message
             }
-            if {![llength $ids] || [llength $ids] > $capacity - $maxTokens} {
+            if {![llength $ids] || (![dict exists $request fitContext] &&
+                    [llength $ids] > $capacity - $maxTokens)} {
                 throw {EXECUTION PRODUCER INPUT} "rendered prompt exceeds text context capacity"
             }
             $plan close
@@ -1234,6 +1276,12 @@ proc ::tclllama::execution::native::infer {request residentToken checkpointCmd} 
         }
         set switches [list -max_tokens $maxTokens -details true -options $sampling \
             -control [namespace current]::control -stop_ids [dict get $request stopIds]]
+        if {[dict exists $request fitContext]} {
+            lappend switches -fit_context true
+        }
+        if {$stops ne {}} {
+            lappend switches -stops $stops
+        }
         if {[dict get $request logprobs]} {
             lappend switches -logprobs true -top_logprobs [dict get $request topLogprobs]
         }

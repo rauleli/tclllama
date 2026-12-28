@@ -40,6 +40,7 @@
  *
  * ========================================================================
  */
+#include "stream_buffer.h"
 #include "chat_render.h"
 
 #include <algorithm>
@@ -1364,6 +1365,7 @@ static int publish(Tcl_Interp *interp, const std::shared_ptr<Plan> &plan) {
 struct GenerateOptions {
     TextGenerationOptions native;
     std::string policy = "structured";
+    bool report_requested_stop = false;
     bool policy_explicit = false;
     std::vector<std::string> stops;
     std::vector<llama_token> stop_ids;
@@ -1416,6 +1418,16 @@ static GenerateOptions generation_options(Tcl_Interp *interp, Tcl_Obj *dict,
                 }
             }
             options.native.sampling = value;
+        } else if (key == "fit_context" || key == "report_requested_stop") {
+            int enabled = 0;
+            if (Tcl_GetBooleanFromObj(interp, value, &enabled) != TCL_OK) {
+                throw Error("INPUT", key + " requires a boolean");
+            }
+            if (key == "fit_context") {
+                options.native.fit_context = enabled;
+            } else {
+                options.report_requested_stop = enabled;
+            }
         } else if (key == "stops" || key == "stop_ids") {
             int count = 0;
             Tcl_Obj **entries = nullptr;
@@ -1567,31 +1579,32 @@ make_plan_grammar(const Plan &plan, const llama_vocab *vocab, common_params_samp
 }
 
 /**
- * @brief Resolve one incompatible framing ID in the accredited Llama JSON tool mode.
- * @param[in] plan Retained template family, PEG format and grammar policy.
- * @param[in] vocab Model vocabulary that generated the plan.
+ * @brief Exclude controls that cannot reach the parser in a required tool plan.
+ * @param[in] plan Retained tool and grammar policy.
+ * @param[in] vocab Vocabulary of the model retained by the plan.
  * @param[in] resolved Native preserved-token policy.
- * @return Resolved control ID to mask, or LLAMA_TOKEN_NULL outside this exact mode.
- * @note The pinned JSON PEG maps this marker to ordinary content. The active
- * grammar admits it through the optional content branch, so grammar alone
- * cannot enforce the strict response boundary.
+ * @param[in] stops Explicit terminal IDs selected by the caller.
+ * @return Vocabulary IDs to mask before selection.
+ * @note An active grammar can admit a control's spelling as ordinary text
+ * even when the transport cannot pass that ID to the parser. EOG, preserved
+ * IDs and explicit stops retain their existing handling.
  */
-static llama_token excluded_tool_control(const Plan &plan, const llama_vocab *vocab,
-    const common_params_sampling &resolved) {
-    if (plan.parser.family != TemplateFamily::llama_3 ||
-        plan.parser.native.format != COMMON_CHAT_FORMAT_PEG_NATIVE ||
-        plan.parser.tool_choice != COMMON_CHAT_TOOL_CHOICE_REQUIRED ||
+static std::vector<llama_token> excluded_tool_controls(const Plan &plan,
+    const llama_vocab *vocab, const common_params_sampling &resolved,
+    const std::vector<llama_token> &stops) {
+    if (plan.parser.tool_choice != COMMON_CHAT_TOOL_CHOICE_REQUIRED ||
         plan.restrictions.lazy || plan.restrictions.grammar.empty()) {
-        return LLAMA_TOKEN_NULL;
+        return {};
     }
-    const std::string marker = "<|python_tag|>";
-    const auto ids = common_tokenize(vocab, marker, false, true);
-    if (ids.size() != 1 || !llama_vocab_is_control(vocab, ids.front()) ||
-        llama_vocab_is_eog(vocab, ids.front()) || resolved.preserved_tokens.count(ids.front()) ||
-        common_token_to_piece(vocab, ids.front(), true) != marker) {
-        return LLAMA_TOKEN_NULL;
+    std::vector<llama_token> excluded;
+    for (llama_token id = 0; id < llama_vocab_n_tokens(vocab); ++id) {
+        if (llama_vocab_is_control(vocab, id) && !llama_vocab_is_eog(vocab, id) &&
+            !resolved.preserved_tokens.count(id) &&
+            std::find(stops.begin(), stops.end(), id) == stops.end()) {
+            excluded.push_back(id);
+        }
     }
-    return ids.front();
+    return excluded;
 }
 
 /* ========================================================================
@@ -1610,12 +1623,14 @@ class GeneratedResponse {
     const ParserPolicy &policy; ///< Parser borrowed from the retained plan.
     common_chat_input wire; ///< Native bytes and byte-indexed token identities.
     std::vector<std::string> stops; ///< Sorted unique transport markers.
+    const std::vector<std::string> &requested_stops; ///< Stops requested for this call.
     size_t cursor = 0; ///< Byte boundary before pending or hidden transport.
     size_t valid = 0; ///< Last UTF-8 scalar boundary at or before cursor.
     size_t depth = 0; ///< JSON container nesting while filtering stops.
     bool quoted = false; ///< Inside a JSON string.
     bool escaped = false; ///< Next byte is escaped within that string.
     bool stopped = false; ///< A full marker ended the response.
+    bool requested_stop = false; ///< A caller stop ended the response outside framing.
     bool structured_json; ///< JSON lexical regions apply to the response.
     bool thinking = false; ///< Inside Qwen thinking framing.
     bool schema_start = true; ///< A quoted or container schema root may start.
@@ -1643,7 +1658,7 @@ class GeneratedResponse {
      */
     GeneratedResponse(const ParserPolicy &parser, const std::vector<std::string> &native,
         const std::vector<std::string> &explicit_stops)
-        : policy(parser), stops(native),
+        : policy(parser), stops(native), requested_stops(explicit_stops),
           structured_json(parser.response_schema || !parser.tool_names.empty()) {
         stops.insert(stops.end(), explicit_stops.begin(), explicit_stops.end());
         std::sort(stops.begin(), stops.end());
@@ -1773,25 +1788,17 @@ class GeneratedResponse {
             }
 
             // --- P2. Resolve stops only outside JSON documents
-            std::string_view match;
-            bool pending = false;
-            for (const auto &marker : stops) {
-                if (ch != marker.front()) {
-                    continue;
-                }
-                if (rest.substr(0, marker.size()) == marker && marker.size() > match.size()) {
-                    match = marker;
-                } else if (!final && rest.size() < marker.size() &&
-                    std::string_view(marker).substr(0, rest.size()) == rest) {
-                    pending = true;
-                }
-            }
-            if (pending) {
+            const auto stop = match_text_stop(rest.data(), rest.size(), stops, final);
+            if (stop.pending) {
                 break;
             }
-            if (!match.empty()) {
-                if (keep_closer(match)) {
-                    cursor += match.size();
+            const auto match = stop.full;
+            if (match) {
+                if (keep_closer(*match)) {
+                    cursor += match->size();
+                } else {
+                    requested_stop = std::find(requested_stops.begin(), requested_stops.end(),
+                        *match) != requested_stops.end();
                 }
                 stopped = true;
                 break;
@@ -1812,6 +1819,11 @@ class GeneratedResponse {
         // --- P3. Commit only complete, observable UTF-8
         valid = complete_utf8_prefix(bytes.substr(0, cursor), valid);
         return stopped;
+    }
+
+    /** @brief Report whether an explicit stop ended the response. */
+    bool stopped_by_request() const {
+        return requested_stop;
     }
 
     /**
@@ -2178,7 +2190,8 @@ int tclllama_generate_plan(ClientData data, Tcl_Interp *interp, int objc,
                 }
             }
             auto grammar = make_plan_grammar(plan, vocab, resolved);
-            options.native.excluded_control = excluded_tool_control(plan, vocab, resolved);
+            options.native.excluded_controls =
+                excluded_tool_controls(plan, vocab, resolved, options.stop_ids);
             // Return the terminal reason for a sampled ID, or null to decode it.
             const auto classify = [&](llama_token id) -> const char * {
                 if (llama_vocab_is_eog(vocab, id)) {
@@ -2231,12 +2244,15 @@ int tclllama_generate_plan(ClientData data, Tcl_Interp *interp, int objc,
         }
 #endif
         // --- P3. Finalize the parser after disposable native resources were released
-        // EOF resolves hidden marker prefixes without changing how generation ended.
         response.scan(true);
+        if (options.report_requested_stop && response.stopped_by_request() &&
+            std::string_view(progress.reason) != "cancelled") {
+            progress.reason = "requested_stop";
+        }
         const std::string_view reason(progress.reason);
         const bool cancelled = reason == "cancelled";
         bool complete = !response.pending_utf8() &&
-            (reason == "eog" || reason == "stop_id" || reason == "text_marker");
+            (reason == "eog" || reason == "stop_id" || reason == "text_marker" || reason == "requested_stop");
         common_chat_msg message;
         if (complete) {
             try {

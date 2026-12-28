@@ -283,6 +283,8 @@ proc ::tclllama::server::inference::textEstimate {recipe estimate length} {
 
     # --- P2. Allow two bytes per K/V element and retain the larger profile charges
     set cache [expr {2 * $length * $shape(block_count) * $shape(attention.head_count_kv) * $width}]
+    dict set estimate textContextCosts [list $length [expr {$cache / $length}] \
+        [dict get $estimate kvBytes] [dict get $estimate contextBytes]]
     dict set estimate kvBytes [expr {max([dict get $estimate kvBytes], $cache)}]
     set metadata [expr {16777216 + 4096 * ($length - 512)}]
     dict set estimate contextBytes [expr {max([dict get $estimate contextBytes], $metadata)}]
@@ -587,6 +589,22 @@ proc ::tclllama::server::inference::input {operation values settings} {
                 dict set native maxTokens [::tclllama::json::toNumber $node int64]
                 continue
             }
+            if {$key eq "num_ctx"} {
+                dict set native textContext [::tclllama::json::toNumber $node int64]
+                continue
+            }
+            if {$key eq "stop"} {
+                if {[lindex $node 0] eq "string"} {
+                    dict set native stops [list [lindex $node 1]]
+                } else {
+                    set stops {}
+                    foreach item [::tclllama::json::payload $node array] {
+                        lappend stops [::tclllama::json::payload $item string]
+                    }
+                    dict set native stops $stops
+                }
+                continue
+            }
             if {[dict exists $options $key]} {
                 lassign [dict get $options $key] nativeKey type low high
             } else {
@@ -665,11 +683,33 @@ proc ::tclllama::server::inference::input {operation values settings} {
         }
     }
     if {![dict exists $native media]} {
-        dict set native textContext [dict get $settings textContext]
+        set ceiling [dict get $settings textContext]
+        if {![dict exists $native textContext]} {
+            dict set native textContext $ceiling
+        } elseif {[dict get $native textContext] > $ceiling} {
+            error "requested context exceeds textContext"
+        } else {
+            dict set native explicitContext 1
+        }
+        set maximum [dict get $settings textMaxTokens]
         if {![dict exists $native maxTokens]} {
             dict set native maxTokens [dict get $settings textDefaultTokens]
-        } elseif {[dict get $native maxTokens] > [dict get $settings textMaxTokens]} {
+        } elseif {[dict get $native maxTokens] in {-1 -2}} {
+            dict set native fitContext 1
+            dict set native maxTokens [expr {min($maximum, [dict get $native textContext] - 1)}]
+        } elseif {[dict get $native maxTokens] > $maximum} {
             error "requested generation exceeds the authorized text budget"
+        }
+    } else {
+        if {[dict exists $native textContext]} {
+            if {[dict get $native textContext] > min(2048, [dict get $settings textContext])} {
+                error "requested context exceeds the authorized visual context"
+            }
+            dict set native explicitContext 1
+        }
+        if {[dict exists $native maxTokens] && [dict get $native maxTokens] in {-1 -2}} {
+            dict set native fitContext 1
+            dict set native maxTokens 128
         }
     }
     # Reserve selector framing before dispatch. Only the owner can inspect the plan.
@@ -783,6 +823,10 @@ proc ::tclllama::server::inference::request {service operation request} {
     set job [dict create id [dict get $instance jobId] kind $owner residentTtl [dict get $settings ttl] \
         runTimeout [dict get $instance settings inferenceMs] \
         data [::tclllama::execution::native::pack [dict get $settings native]]]
+    if {!$visual && [dict exists $settings native explicitContext] &&
+            ![dict exists $settings native preload]} {
+        dict set job workContext [dict get $settings native textContext]
+    }
     set mode [dict get $settings mode]
     return [list executionJson 200 $executor $job $mode \
         [list [namespace current]::project $operation $name $mode $began \

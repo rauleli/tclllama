@@ -643,8 +643,8 @@ TCL_SHLIB_SUFFIX
 TCL_INCLUDE_SPEC
 STATIC_MTMD
 STATIC_COMMON
-CUDA_LIBS
 llama_build_path
+CUDA_LIBS
 LLAMA_ARCHIVES
 LLAMA_DIR
 LLAMA_INCLUDES
@@ -2591,8 +2591,8 @@ ac_cxx_conftest_cxx11_main='
 }
 {
   // Unicode literals
-  char const *utf8 = u8"UTF-8 string \u2500";
-  char16_t const *utf16 = u"UTF-8 string \u2500";
+  auto const *utf8 = u8"UTF-8 string \u2500";
+  char16_t const *utf16 = u"UTF-16 string \u2500";
   char32_t const *utf32 = U"UTF-32 string \u2500";
 }
 '
@@ -9463,6 +9463,7 @@ printf %s "checking for tclsh... " >&6; }
     fi
     { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: ${TCLSH_PROG}" >&5
 printf "%s\n" "${TCLSH_PROG}" >&6; }
+
 
 
 

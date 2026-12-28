@@ -27,6 +27,187 @@ namespace eval ::labRun {
     variable rows {}
     variable repoRoot {}
     variable defaultTimeout 1200
+    variable packagePaths {}
+    variable fixtureVariables {
+        fim TCLLLAMA_TEST_FIM_MODEL
+        fim-bos TCLLLAMA_TEST_FIM_BOS
+        fim-oracle TCLLLAMA_TEST_FIM_ORACLE
+        chat-spm TCLLLAMA_TEST_CHAT_SPM
+        metadata TCLLLAMA_TEST_GGUF
+        catalog TCLLLAMA_TEST_E2_CATALOG
+    }
+
+    ##########
+    # ::labRun::suiteInvocation
+    #
+    # Description: Resolve the public positional interface and qualified resources for a suite.
+    # Syntax: ::labRun::suiteInvocation suite resources model encoder adapter
+    # Arguments: suite - Basename without .test. resources - Campaign resource dictionary.
+    #    model, encoder, adapter - Scenario-local paths, possibly empty.
+    # Returns: List of model, decoder, extra arguments, environment additions and missing roles.
+    # Errors: Tcl dictionary errors if resources were not prepared by the runner.
+    # Side effects: None.
+    proc suiteInvocation {suite resources model encoder adapter} {
+        variable fixtureVariables
+        set arguments {}
+        set missing {}
+        set env {}
+        set decoderRole {}
+        switch -- $suite {
+            model_resident {
+                set arguments [list $model $encoder]
+                foreach {role path} [list generative $model encoder $encoder] {
+                    if {![file isfile $path]} {
+                        lappend missing $role
+                    }
+                }
+            }
+            execution_http {
+                if {[file isfile $model]} {
+                    set arguments [list $model]
+                }
+            }
+            generate_plan {
+                set decoderRole plan-decoder
+            }
+            fim - logprobs {
+                set decoderRole logprobs-decoder
+                if {[file isfile [dict get $resources llama]]} {
+                    dict set env TCLLLAMA_TEST_LOGPROB_TRAINED [dict get $resources llama]
+                }
+            }
+            chat_render - chat_parser - embeddings - embeddings_batch {
+                set decoderRole embedding-decoder
+            }
+            native_state {
+                foreach {role name} {state-model TCLLLAMA_TEST_STATE_MODEL
+                        state-other TCLLLAMA_TEST_OTHER_MODEL} {
+                    set path [dict get $resources $role]
+                    if {[file isfile $path]} {
+                        dict set env $name $path
+                    } else {
+                        lappend missing $role
+                    }
+                }
+                if {[llength $missing]} {
+                    dict unset env TCLLLAMA_TEST_STATE_MODEL
+                    dict unset env TCLLLAMA_TEST_OTHER_MODEL
+                }
+            }
+        }
+        set decoder {}
+        if {$decoderRole ne {}} {
+            set decoder [dict get $resources $decoderRole]
+            if {![file isfile $decoder]} {
+                lappend missing $decoderRole
+                set decoder {}
+            }
+        }
+        foreach {role name} $fixtureVariables {
+            set path [dict get $resources $role]
+            if {$path ne {}} {
+                dict set env $name $path
+            }
+        }
+        foreach {name path} [list TCLLLAMA_TEST_CHAT_LLAMA [dict get $resources llama] \
+                TCLLLAMA_TEST_CHAT_QWEN [dict get $resources qwen] \
+                TCLLLAMA_TEST_E2_MODEL $model TCLLLAMA_TEST_E2_EMBED $encoder \
+                TCLLLAMA_TEST_LORA $adapter TCLLLAMA_TEST_CHAT_DECODER $decoder] {
+            if {[file isfile $path]} {
+                dict set env $name $path
+            }
+        }
+        dict set env TCLLLAMA_TEST_E2_GPU 0
+        return [list $model $decoder $arguments $env $missing]
+    }
+
+    ##########
+    # ::labRun::campaignSuite
+    #
+    # Description: Apply the suite interface and report missing resources before supervision.
+    # Syntax: ::labRun::campaignSuite testPath packageDir tclsh resources model encoder adapter
+    #    chat logDir label extraEnv timeout
+    # Arguments: Paths, configured resources and environment overrides for one scenario.
+    # Returns: Boolean success from testSuite, or 1 for a declared missing prerequisite.
+    # Errors: Unexpected Tcl or filesystem configuration errors propagate.
+    # Side effects: Reports missing resources and launches the eligible suite.
+    proc campaignSuite {testPath packageDir tclsh resources model encoder adapter chat logDir
+                        label extraEnv timeout} {
+        set suite [file rootname [file tail $testPath]]
+        lassign [suiteInvocation $suite $resources $model $encoder $adapter] \
+            model decoder arguments env missing
+        if {[llength $missing]} {
+            record $label "$suite-fixtures" skip "reason=resource_missing roles=$missing"
+            if {$suite eq "model_resident"} {
+                return 1
+            }
+        }
+        return [testSuite $testPath $packageDir $tclsh $model $encoder $decoder $chat $logDir \
+            $label [dict merge $env $extraEnv] $timeout $arguments 0 1]
+    }
+
+    ##########
+    # ::labRun::embeddingSuites
+    #
+    # Description: Run each encoder and exercise the independent causal decoder once.
+    # Syntax: ::labRun::embeddingSuites repo packageDir tclsh resources encoders logDir
+    #    label extraEnv timeout
+    # Arguments: encoders - List of label/path pairs. Remaining arguments select the scenario.
+    # Returns: 1 if every eligible suite completed successfully, 0 otherwise.
+    # Errors: Tcl configuration and reporting failures propagate.
+    # Side effects: Reports missing encoders and starts suite processes.
+    proc embeddingSuites {repo packageDir tclsh resources encoders logDir label extraEnv timeout} {
+        set success 1
+        set decoder [dict get $resources embedding-decoder]
+        foreach fixture [concat $encoders [list [list decoder {}]]] {
+            lassign $fixture name encoder
+            if {$name eq "decoder"} {
+                if {$decoder eq {}} {
+                    continue
+                }
+            } elseif {![file isfile $encoder]} {
+                record $label $name skip {reason=resource_missing role=encoder}
+                continue
+            }
+            foreach testName {embeddings.test embeddings_batch.test} {
+                if {![testSuite [file join $repo tests $testName] $packageDir $tclsh \
+                    {} $encoder $decoder 0 $logDir "$label-$name" $extraEnv $timeout]} {
+                    set success 0
+                }
+            }
+            set decoder {}
+        }
+        return $success
+    }
+
+    ##########
+    # ::labRun::registrySuites
+    #
+    # Description: Exercise the offline registry with both supported SHA-256 suppliers.
+    # Syntax: ::labRun::registrySuites testPath packageDir tclsh logDir label timeout
+    # Arguments: Suite path, package directory, interpreter, log directory, label and limit.
+    # Returns: Boolean success of the eligible supplier runs.
+    # Errors: Tcl configuration and reporting errors propagate.
+    # Side effects: Launches suites and reports a missing native artifact.
+    proc registrySuites {testPath packageDir tclsh logDir label timeout} {
+        set success 1
+        set module [file join $packageDir sha256[info sharedlibextension]]
+        foreach provider {tcllib native} {
+            set env {}
+            if {$provider eq "native"} {
+                if {![file isfile $module]} {
+                    record $label registry-native skip {reason=artifact_missing expected=sha256}
+                    continue
+                }
+                dict set env TCLLLAMA_TEST_SHA256_PROVIDER $module
+            }
+            if {![testSuite $testPath $packageDir $tclsh {} {} {} 0 $logDir \
+                "$label-registry-$provider" $env $timeout]} {
+                set success 0
+            }
+        }
+        return $success
+    }
 
     ##########
     # ::labRun::record
@@ -243,7 +424,7 @@ namespace eval ::labRun {
     #
     # Syntax:
     #    ::labRun::testSuite testPath packageDir tclsh model embedding decoder chat logDir label
-    #        ?extraEnv? ?timeoutSeconds? ?suiteArgs? ?requiredPasses?
+    #        ?extraEnv? ?timeoutSeconds? ?suiteArgs? ?requiredPasses? ?allowAllSkipped?
     #
     # Arguments:
     #    testPath - Test file.
@@ -259,10 +440,12 @@ namespace eval ::labRun {
     #    timeoutSeconds - Canonical seconds, default empty selects defaultTimeout (1200).
     #    suiteArgs - Additional positional arguments after the package directory.
     #    requiredPasses - Minimum passing cases for a required suite, zero by default.
+    #    allowAllSkipped - Whether a nonempty all-skipped result permits campaign continuation.
     #
     # Returns:
     #    1 for a successful process with one consistent summary and enough passing cases.
-    #        Returns 0 for failure, insufficient required coverage or all skipped.
+    #        Returns 0 for failure or insufficient required coverage. For a nonempty
+    #        all-skipped summary, returns allowAllSkipped.
     #
     # Errors:
     #    Missing tools, invalid limits, launch errors, signals, timeout, unreadable logs or invalid
@@ -287,13 +470,31 @@ namespace eval ::labRun {
     #    P4. Read the suite log and validate its summary.
     #    P5. Classify test failures, process exits and passing or skipped cases.
     proc testSuite {testPath packageDir tclsh model embedding decoder chat logDir label
-                    {extraEnv {}} {timeoutSeconds {}} {suiteArgs {}} {requiredPasses 0}} {
+                    {extraEnv {}} {timeoutSeconds {}} {suiteArgs {}} {requiredPasses 0}
+                    {allowAllSkipped 0}} {
         variable defaultTimeout
         # --- P1. Prepare logs and child environment
         set suite [file rootname [file tail $testPath]]
         set logPath [file join $logDir "$label-$suite.log"]
         set monitorPath "${logPath}.monitor"
-        set envCommand [list env "TCLLIBPATH=$packageDir"]
+        variable packagePaths
+        variable fixtureVariables
+        set envCommand [list env]
+        # Clear scenario-owned optional variables so a parent shell cannot change fixture roles.
+        foreach name [concat [dict values $fixtureVariables] {
+                TCLLLAMA_TEST_STATE_MODEL TCLLLAMA_TEST_OTHER_MODEL TCLLLAMA_TEST_LOGPROB_TRAINED
+                TCLLLAMA_TEST_CHAT_LLAMA TCLLLAMA_TEST_CHAT_QWEN TCLLLAMA_TEST_CHAT_DECODER
+                TCLLLAMA_TEST_E2_MODEL TCLLLAMA_TEST_E2_EMBED TCLLLAMA_TEST_E2_GPU
+                TCLLLAMA_TEST_RESIDENT_FAULT TCLLLAMA_TEST_LORA TCLLLAMA_TEST_GGUF_FIXTURE
+                TCLLLAMA_TEST_SHA256_PROVIDER TCLLLAMA_TEST_CHAT_PROFILE}] {
+            lappend envCommand -u $name
+        }
+        lappend envCommand "TCLLIBPATH=[linsert $packagePaths 0 $packageDir]"
+        set packageArg [list $packageDir]
+        if {$suite in {application catalog_integration catalog_push http_transport json_codec
+                server_pull server_pull_progress server_text catalog_create catalog_blobs}} {
+            set packageArg {}
+        }
         foreach {key value} [list \
             TCLLLAMA_TEST_MODEL $model \
             TCLLLAMA_TEST_EMBEDDING_MODEL $embedding \
@@ -329,7 +530,7 @@ namespace eval ::labRun {
                 status=$?
                 printf '%s\n' suite_exec_failed >&2
                 exit "$status"
-            } suite "$tclsh" $testPath $packageDir {*}$suiteArgs
+            } suite "$tclsh" $testPath {*}$packageArg {*}$suiteArgs
         set exitStatus 0
         set processFailure {}
         if {[catch {exec {*}$envCommand > $logPath 2> $monitorPath} message options]} {
@@ -381,9 +582,13 @@ namespace eval ::labRun {
                 "reason=insufficient_coverage passed=$passed required=$requiredPasses; $summary"
             return 0
         }
+        if {$total == 0} {
+            record $label $suite fail "reason=no_cases exit=0; $summary; log=[file tail $logPath]"
+            return 0
+        }
         if {$passed == 0} {
             record $label $suite skip "exit=0; $summary; no cases passed; log=[file tail $logPath]"
-            return 0
+            return $allowAllSkipped
         }
         record $label $suite pass "exit=0; log=[file tail $logPath]; $summary"
         return 1

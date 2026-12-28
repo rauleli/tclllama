@@ -68,5 +68,19 @@ int main() {
     text = incomplete.push("ok\xe2\x82", 4);
     text += incomplete.finish();
     TEST_CHECK(text == "ok\xef\xbf\xbd\xef\xbf\xbd");
+    // --- P6. Keep overlapping, fragmented and UTF-8 markers out of output
+    TextBuffer configured(false, {"STOP", "STOPPED", "🛑"});
+    TEST_CHECK(configured.push("xST", 3) == "x");
+    TEST_CHECK(configured.push("OP", 2).empty() && !configured.stopped());
+    TEST_CHECK(configured.push("PED more", 8).empty() && configured.stopped());
+    TextBuffer unicode(false, {"🛑"});
+    TEST_CHECK(unicode.push("a\xf0\x9f", 3) == "a");
+    TEST_CHECK(unicode.push("\x9b\x91" "tail", 6).empty() && unicode.stopped());
+    TextBuffer overlap(false, {"abcdef", "bc"});
+    TEST_CHECK(overlap.push("abc", 3).empty() && !overlap.stopped());
+    TEST_CHECK(overlap.push("x", 1) == "a" && overlap.stopped());
+    TextBuffer partial_custom(false, {"abab", "zz"});
+    TEST_CHECK(partial_custom.push("xaba", 4) == "x");
+    TEST_CHECK(partial_custom.finish() == "aba");
     return 0;
 }

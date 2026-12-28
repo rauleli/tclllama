@@ -47,11 +47,12 @@ struct TextGenerationOptions {
     int threads = 0;
     int batch_threads = 0;
     int max_tokens = 0;
+    bool fit_context = false; ///< Reduce the output cap to the space after prefill.
     Tcl_Obj *sampling = nullptr;
     bool diagnostics = false; ///< Copy native IDs and the final prefill logits digest.
     bool infill = false; ///< Add the validated FIM sampler before final selection.
     const char *error_stage = "GENERATE"; ///< Constant Tcl error category.
-    llama_token excluded_control = LLAMA_TOKEN_NULL; ///< Resolved incompatible framing ID.
+    std::vector<llama_token> excluded_controls; ///< Controls incompatible with parser delivery.
 };
 
 /** @brief Effective capacity and successful native work on sequence zero. */

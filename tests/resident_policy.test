@@ -617,5 +617,19 @@ test resident-policy-1.19 {Only successful release applies the job lifetime to t
 } -result {invalidRequest {} {} 140}
 
 set failed $::tcltest::numTests(Failed)
+test resident-policy-context-1.1 {admission and reservation use the explicit text context} -body {
+    set profile {identity {cpu weight 100 {load_mode 1}} privateBytes 20
+        contextBytes 18874368 kvBytes 33554432 scratchBytes 5 acquireBytes 30
+        threads 1 textContextCosts {1024 32768 16777216 16777216}}
+    set executor [policyTest::open {memoryBytes 40000000} [dict create profiles [dict create a $profile]]]
+    dict set ::policyTest::snapshots a identity [dict get $profile identity]
+    set large [$executor submit {id 1 kind a data {} workContext 1024} {lappend ::policyTest::events}]
+    set small [$executor submit {id 2 kind a data {} workContext 512} {lappend ::policyTest::events}]
+    list [dict get $large code] [dict get $small state] \
+        [policyTest::get charges kvBytes] [policyTest::get charges contextBytes]
+} -cleanup {
+    rename $::policyTest::executor {}
+} -result {budget accepted 16777216 16777216}
+
 ::tcltest::cleanupTests
 exit [expr {$failed != 0}]

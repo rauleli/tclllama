@@ -47,8 +47,8 @@ namespace eval ::tclllama::server::config {
         releaseMs       {2000 1 60000}
         inferenceMs     {60000 1000 600000}
         textContext     {512 512 32768}
-        textDefaultTokens {16 1 1024}
-        textMaxTokens   {128 1 1024}
+        textDefaultTokens {16 1 4096}
+        textMaxTokens   {128 1 4096}
         residentMiB     {2048 1 32768}
         gpuMiB          {0 0 1048576}
         residentCount   {1 1 16}

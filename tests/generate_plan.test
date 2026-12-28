@@ -417,6 +417,24 @@ test generate-plan-2.10 {terminal stop resolution preserves the token limit and 
     llama::model_free $model
 } -result {truncated token_limit 2 2 0 1 1 done token_limit}
 
+test generate-plan-context-1.1 {explicit stop at the budget boundary and context exhaustion} \
+    -constraints decoder -setup {
+    lassign [::generatePlanTest::fixture] model plan
+} -body {
+    set stop [llama::generate_plan $plan -options [dict merge $execution {
+        max_tokens 2 stops {aa aaa} report_requested_stop 1
+    }]]
+    set fitted [llama::generate_plan $plan -options [dict merge $execution {
+        max_tokens 256 fit_context 1
+    }]]
+    list [dict get $stop reason] [dict get $stop message content] \
+        [dict get $fitted reason] [expr {[dict get $fitted generated_tokens] +
+            [dict get $fitted prefill rows] == 256}]
+} -cleanup {
+    $plan close
+    llama::model_free $model
+} -result {requested_stop {} context_limit 1}
+
 test generate-plan-2.11 {nonframing native control terminates before decode} \
     -constraints decoder -setup {
     lassign [::generatePlanTest::fixture] model plan
@@ -506,6 +524,46 @@ test generate-plan-3.3 {Qwen keeps both parallel envelopes and an argument's lit
     $plan close
     llama::model_free $model
 } -result {complete eog {get_code get_region} 1}
+
+test generate-plan-3.4 {Required grammar masks incompatible controls while honoring explicit stops} \
+    -constraints llama -setup {
+    set model [llama::model_load $::env(TCLLLAMA_TEST_CHAT_LLAMA) -options {n_gpu_layers 0}]
+    set context [llama::context_create $model 512 -options {n_threads 1 n_threads_batch 1}]
+    set plans {}
+} -body {
+    set tokens [llama::tokenize $context {<|start_header_id|>} \
+        -add_special false -parse_special true]
+    lassign $tokens control
+    set descriptor [llama::vocab $context token $control]
+    set messages [list [dict create role user content {Call get_code now.}]]
+    set tool [dict create name get_code description {Returns a code.} \
+        parametersJson {{"type":"object","properties":{},"additionalProperties":false}}]
+    foreach choice {required auto} {
+        set render [llama::chat_render $model $messages \
+            -options [dict create tools [list $tool] toolChoice $choice]]
+        lappend plans [dict get $render plan]
+    }
+    lassign $plans required optional
+    set options [dict create n_ctx 1024 n_batch 64 n_ubatch 64 n_threads 3 max_tokens 1 \
+        tokenization flatSpecial sampling [dict create temperature 0 seed 7 logit_bias [list $control 100]]]
+    set masked [llama::generate_plan $required -options $options]
+    set stopped [llama::generate_plan $required -options [dict replace $options stop_ids [list $control]]]
+    set unmasked [llama::generate_plan $optional -options $options]
+    set output [list [llength $tokens] [dict get $descriptor control] [dict get $descriptor eog]]
+    foreach result [list $masked $stopped $unmasked] {
+        lappend output [list [dict get $result status] [dict get $result reason] \
+            [dict get $result generated_tokens] [dict exists $result message toolCandidates] \
+            [dict exists $result message toolCalls]]
+    }
+    lappend output [expr {[dict get $stopped sampled_stop_id] == $control}] \
+        [expr {[dict get $unmasked sampled_stop_id] == $control}]
+} -cleanup {
+    foreach plan $plans {
+        $plan close
+    }
+    llama::context_free $context
+    llama::model_free $model
+} -result {1 1 0 {truncated token_limit 1 1 0} {truncated stop_id 0 1 0} {truncated control_token 0 1 0} 1 1}
 
 set failures $::tcltest::numTests(Failed)
 ::tcltest::cleanupTests

@@ -286,6 +286,14 @@ test fim-2.5 {The explicit infill stage sees top-k candidates before greedy sele
         [dict get $infill sampled_stop_id] [dict get $infill reason] [dict get $infill insertion]
 } -result {125 token_limit 0 eog {}}
 
+test fim-context-1.1 {fragmented insertion stop works with the fitted output budget} \
+    -constraints fim -body {
+    set options [dict replace $generation max_tokens 512 fit_context true stops {xx xxx zz} \
+        sampling {temperature 0 logit_bias {125 100}}]
+    set result [llama::fim generate $model $promptPrefix $promptSuffix -options $options]
+    list [dict get $result insertion] [dict get $result reason] [dict get $result generated_tokens]
+} -result {{} text_marker 3}
+
 # --- P3. Release the fixtures and return the Tcltest status
 foreach handle [list $bosModel $model] {
     if {$handle ne {}} {

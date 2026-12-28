@@ -216,35 +216,44 @@ test sha256-load-1.4 {Package conflict rolls back registrations in a preexisting
     interp delete $child
 } -result {1 1 9.0 ::sha256::keep keep {}}
 
-test sha256-consumer-1.1 {Ollama discovers the sibling provider and consumes its digest handles offline} \
+test sha256-consumer-1.1 {The shared transport streams and hashes bytes with the discovered sibling provider} \
     -setup {
     set directory [::tcltest::makeDirectory sha256-consumer-[pid]]
     set sourceDir [file dirname $implementation]
     file copy $implementation [file join $sourceDir registry_sha256.tcl] \
-        [file join $sourceDir registry_transaction.tcl] [file join $sourceDir registry_tls.tcl] $directory
+        [file join $sourceDir registry_transaction.tcl] [file join $sourceDir registry_tls.tcl] \
+        [file join $sourceDir registry_client.tcl] $directory
     file link -symbolic [file join $directory sha256[info sharedlibextension]] $module
     set path [file join $directory payload]
-    set fd [open $path wb]
-    puts -nonewline $fd abc
-    close $fd
     set child [interp create]
 } -body {
     $child eval [list source [file join $directory ollama_registry.tcl]]
+    $child eval [list source [file join $directory registry_client.tcl]]
     $child eval [list set file $path]
     $child eval {
-        set id [::ollama_registry::create_download_state $file]
-        set handle [::sha256::init]
-        ::ollama_registry::set_download_state $id sha_ctx $handle
-        ::sha256::update $handle abc
-        list $::ollama_registry::use_fast_sha256 \
-            [::ollama_registry::sha256_file $file] \
-            [::ollama_registry::finish_download_digest $id] \
-            [::ollama_registry::finish_download_digest $id] [catch {::sha256::final $handle}]
+        set provider $::ollama_registry::use_fast_sha256
+        set handle [::tclllamaRegistryHash::streamInit $provider]
+        set channel [open $file wb]
+        try {
+            ::tclllama::catalog::remote::pullWireChunk $channel $provider $handle {} 3 a 1
+            ::tclllama::catalog::remote::pullWireChunk $channel $provider $handle {} 3 bc 3
+        } finally {
+            close $channel
+        }
+        set digest [::tclllamaRegistryHash::streamFinal $provider $handle]
+        set channel [open $file rb]
+        try {
+            set bytes [read $channel]
+        } finally {
+            close $channel
+        }
+        list $provider $bytes [::ollama_registry::sha256_file $file] $digest \
+            [catch {::sha256::final $handle}]
     }
 } -cleanup {
     interp delete $child
     ::tcltest::removeDirectory sha256-consumer-[pid]
-} -result [list 1 $abc $abc {} 1]
+} -result [list 1 abc $abc $abc 1]
 
 test sha256-owner-1.4 {A new interpreter cannot reuse a deleted owner's handle} -setup {
     set first [interp create]
@@ -315,7 +324,13 @@ test sha256-consumer-1.4 {A broken sibling falls back to a usable Tcllib package
 
 test sha256-consumer-1.5 {Missing providers fail at source with a distinct diagnostic} -setup {
     set child [interp create]
-    $child eval {package require http; package unknown {}}
+    $child eval {
+        package require http
+        package require tls
+        package forget sha256
+        set auto_path {}
+        package unknown {}
+    }
 } -body {
     catch {$child eval [list source $implementation]} message options
     dict get $options -errorcode

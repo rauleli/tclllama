@@ -469,6 +469,34 @@ selected build directory, engine and compiler before dispatching `gguf.test`.
 A failed helper build fails the campaign and skips the dependent suite while
 leaving unrelated suites eligible to run.
 
+Use `-package-path` with a Tcl list of dependency directories, including the
+parent of a private `rl_json` package directory. Each child searches its selected
+Tcl-Llama package first, followed by these paths and the interpreter defaults.
+The runner does not use the caller's `TCLLIBPATH`. Catalog suites shared by all
+models run once during regression. The `native` scenario runs the offline
+registry suite with Tcllib and again with the native SHA-256 module when built.
+
+Use `-fixtures` with a Tcl dictionary of locally qualified resource paths.
+Relative paths are resolved from the repository root. A missing resource is
+recorded in the TSV, and independent cases remain eligible.
+
+| Keys | Resource |
+| --- | --- |
+| `embedding-decoder` | Causal embedding fixture, separate from the MiniLM and Nomic encoder fixtures. The legacy `-decoder-model` option still selects the second encoder. |
+| `plan-decoder`, `logprobs-decoder` | Dedicated synthetic decoders for plan and byte-token tests. |
+| `state-model`, `state-other` | Two decoders with compatible geometry and different weights, used only for the native-state identity case. |
+| `fim`, `fim-bos`, `fim-oracle` | Qualified FIM GGUFs and an executable native oracle. |
+| `chat-spm`, `metadata`, `catalog` | SPM chat GGUF, GGUF metadata fixture and a local catalog directory for CPU execution profiles. |
+| `lora-llama`, `lora-qwen` | Architecture-matched LoRA fixtures for each generative model. |
+
+Pass `-static-dir` with the directory containing the installed static-common
+`pkgIndex.tcl` to add the advanced chat render, parser and generation-plan
+suites. Pass `-static-testing-dir` with a separately installed instrumented
+static-common package directory to run resident fault recovery during
+`testing`. The conventional and instrumented Makefile builds retain their
+own directories. Use `-sanitizer-dir` to override the separate ASan build
+directory.
+
 The TSV keeps its existing statuses and records the reason, exit status
 and signal when available. Supervisor diagnostics are written to the
 adjacent `.log.monitor` file.

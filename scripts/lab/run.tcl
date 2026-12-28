@@ -96,6 +96,11 @@ proc usage {} {
   -llama-src PATH       pinned llama.cpp checkout
   -llama-build-dir PATH llama.cpp CMake output used by Makefile.local
   -engine-options LIST  extra explicit CMake options (engine-build scenario)
+  -package-path LIST    additional Tcl package directories for child processes
+  -fixtures DICT        optional role-to-path mapping (see BUILDING.md)
+  -static-dir PATH      preinstalled static-common package for chat contract suites
+  -static-testing-dir PATH preinstalled instrumented static-common package for residents
+  -sanitizer-dir PATH   separate ASan build directory
   -tclsh PATH           Tcl executable (default: current executable)
   -cc PATH              C compiler for the pinned engine CMake build
   -cxx PATH             C++ compiler for make
@@ -108,7 +113,7 @@ proc usage {} {
   -model PATH           generative model override
   -qwen-model PATH      second generative model override
   -embedding-model PATH embedding model override (default: MiniLM blob)
-  -decoder-model PATH   decoder embedding model override (default: Qwen blob)
+  -decoder-model PATH   second encoder override (default: Nomic blob)
   -boundary-fixtures LIST  tokenizer, encoder, decoder and llama-embed GGUF paths
   -input-fixtures LIST     sampling, metadata, template directory, absent-template,
                            unsupported-template and token-piece fixture paths
@@ -129,6 +134,11 @@ set options [dict create \
     -engine-options {} \
     -build-dir {} \
     -test-build-dir {} \
+    -package-path {} \
+    -fixtures {} \
+    -static-dir {} \
+    -static-testing-dir {} \
+    -sanitizer-dir {} \
     -tclsh [info nameofexecutable] \
     -cc cc \
     -cxx c++ \
@@ -210,6 +220,49 @@ if {$decoder eq {}} {
     set decoder \
         [::labRun::blobPath [dict get $options -model-store] 970aa74c0a90ef7482477cf803618e776e173c007bf957f635f1015bfcfef0e6]
 }
+# Package dependency paths apply only to children, with the selected package first.
+if {[catch {
+    foreach path [dict get $options -package-path] {
+        set path [file normalize $path]
+        if {![file isdirectory $path]} {
+            error "package directory does not exist: $path"
+        }
+        lappend ::labRun::packagePaths $path
+    }
+    set roles [concat [dict keys $::labRun::fixtureVariables] {
+        plan-decoder logprobs-decoder embedding-decoder state-model state-other
+        lora-llama lora-qwen
+    }]
+    set resources [dict create llama $model qwen $qwenModel]
+    foreach role $roles {
+        dict set resources $role {}
+    }
+    dict for {role path} [dict get $options -fixtures] {
+        if {$role ni $roles} {
+            error "unknown fixture role: $role"
+        }
+        if {$path ne {}} {
+            dict set resources $role [file normalize $path]
+        }
+    }
+} message]} {
+    puts stderr "Invalid package path or fixture configuration: $message"
+    exit 2
+}
+set tclsh [dict get $options -tclsh]
+set staticDir [dict get $options -static-dir]
+set staticTestingDir [dict get $options -static-testing-dir]
+set embeddingSuites {embeddings.test embeddings_batch.test}
+set chatSuites {chat_render.test chat_parser.test generate_plan.test}
+set catalogSuites {model_catalog.test catalog_mutations.test catalog_pull.test
+    catalog_create.test catalog_blobs.test}
+set commonSuites [concat $catalogSuites {
+    application.test catalog_integration.test catalog_push.test http_transport.test
+    json_codec.test server_pull.test server_pull_progress.test registry.test
+    native_state.test fim.test logprobs.test
+} $chatSuites]
+set generationModels [list [list llama $model] [list qwen $qwenModel]]
+set encoderModels [list [list minilm $embedding] [list nomic $decoder]]
 # --- P3. Initialize reporting and record effective settings
 set packageDir [dict get $options -build-dir]
 set resultPath [dict get $options -results]
@@ -234,12 +287,27 @@ foreach {key value} [list \
     llama_model [file tail $model] \
     qwen_model [file tail $qwenModel] \
     embedding_model [file tail $embedding] \
-    decoder_embedding_model [file tail $decoder] \
+    secondary_encoder_model [file tail $decoder] \
     threads [dict get $options -threads] \
     suite_timeout_seconds $suiteTimeout \
     repetitions [dict get $options -repetitions] \
     llama_revision 1719dbb0ee7bdaf56de083079d3613bb670160a5] {
     ::labRun::record config $key pass $value
+}
+
+foreach role $roles {
+    set path [dict get $resources $role]
+    switch -- $role {
+        catalog {set check isdirectory}
+        fim-oracle {set check executable}
+        default {set check isfile}
+    }
+    if {![file $check $path]} {
+        ::labRun::record resources $role skip {reason=resource_missing}
+        dict set resources $role {}
+    } else {
+        ::labRun::record resources $role pass [file tail $path]
+    }
 }
 
 # --- P4. Dispatch requested scenarios and persist their rows
@@ -275,7 +343,8 @@ foreach scenario [dict get $options -scenarios] {
             # Collect advertised host and package capabilities.
             set inspectPath [file join $repo scripts lab inspect.tcl]
             set inspectOutput [file join [file dirname $resultPath] environment.tsv]
-            if {[catch {exec [dict get $options -tclsh] $inspectPath \
+            if {[catch {exec env "TCLLIBPATH=[linsert $::labRun::packagePaths 0 $packageDir]" \
+                $tclsh $inspectPath \
                 -package-dir $packageDir -output $inspectOutput 2>@1} message]} {
                 ::labRun::record inspect host fail $message
                 set success 0
@@ -313,45 +382,71 @@ foreach scenario [dict get $options -scenarios] {
                 set ggufReady [::labRun::command regression gguf-fixture \
                     [file join $logDir regression-gguf-fixture.log] $ggufCommand]
                 if {!$ggufReady} {set success 0}
-                set regressionEnv [list TCLLLAMA_TEST_LLAMA_SRC [dict get $options -llama-src]]
-                foreach fixture [list [list llama $model] [list qwen $qwenModel]] {
+                set regressionEnv [dict create TCLLLAMA_TEST_LLAMA_SRC [dict get $options -llama-src]]
+                if {$ggufReady} {
+                    dict set regressionEnv TCLLLAMA_TEST_GGUF_FIXTURE [file join $packageDir gguf-fixture]
+                }
+                set tests [lsort [glob -nocomplain [file join $repo tests *.test]]]
+                foreach testPath $tests {
+                    set testName [file tail $testPath]
+                    if {$testName ni $commonSuites || $testName eq "registry.test"} {
+                        continue
+                    }
+                    if {![::labRun::campaignSuite $testPath $packageDir $tclsh $resources \
+                        $model $embedding {} 1 $logDir regression-common $regressionEnv $suiteTimeout]} {
+                        set success 0
+                    }
+                }
+                set registryPath [file join $repo tests registry.test]
+                if {"native" ni [dict get $options -scenarios] && [file isfile $registryPath] &&
+                    ![::labRun::registrySuites $registryPath $packageDir $tclsh \
+                        $logDir regression $suiteTimeout]} {
+                    set success 0
+                }
+                foreach fixture $generationModels {
                     lassign $fixture label fixturePath
                     if {![file isfile $fixturePath]} {
                         ::labRun::record regression $label skip "model blob unavailable: $fixturePath"
                         set success 0
                         continue
                     }
-                    # The catalog has its own model-free run with an optional JSON dependency.
-                    foreach testPath [lsort [glob -nocomplain [file join $repo tests *.test]]] {
-                        if {[file tail $testPath] in {
-                            failure_injection.test native_boundary.test input_validation.test
-                            sha256_load.test model_catalog.test catalog_mutations.test catalog_pull.test
-                            catalog_create.test catalog_blobs.test
-                        }} {
+                    set adapter [dict get $resources "lora-$label"]
+                    foreach testPath $tests {
+                        set testName [file tail $testPath]
+                        if {$testName in $commonSuites || $testName in $embeddingSuites ||
+                            $testName in {failure_injection.test native_boundary.test
+                                input_validation.test sha256_load.test}} {
                             continue
                         }
-                        if {!$ggufReady && [file tail $testPath] eq "gguf.test"} {
+                        if {!$ggufReady && $testName eq "gguf.test"} {
                             ::labRun::record $label gguf skip {reason=gguf_fixture_build_failed}
                             continue
                         }
-                        if {![::labRun::testSuite $testPath $packageDir \
-                            [dict get $options -tclsh] $fixturePath $embedding $fixturePath 1 \
-                            $logDir $label $regressionEnv $suiteTimeout]} {set success 0}
+                        if {![::labRun::campaignSuite $testPath $packageDir $tclsh $resources \
+                            $fixturePath $embedding $adapter 1 $logDir $label \
+                            $regressionEnv $suiteTimeout]} {
+                            set success 0
+                        }
                     }
                 }
-                foreach fixture [list [list minilm $embedding] [list nomic $decoder]] {
-                    lassign $fixture label fixturePath
-                    if {![file isfile $fixturePath]} {
-                        ::labRun::record regression $label skip "model blob unavailable: $fixturePath"
-                        set success 0
-                        continue
+                if {$staticDir eq {}} {
+                    ::labRun::record regression static-chat skip {reason=resource_missing option=-static-dir}
+                } elseif {![file isfile [file join $staticDir pkgIndex.tcl]]} {
+                    ::labRun::record regression static-chat fail {reason=artifact_missing expected=pkgIndex.tcl}
+                    set success 0
+                } else {
+                    foreach testName $chatSuites {
+                        if {![::labRun::campaignSuite [file join $repo tests $testName] $staticDir \
+                            $tclsh $resources $model $embedding {} 1 $logDir regression-static \
+                            {TCLLLAMA_TEST_CHAT_PROFILE static} $suiteTimeout]} {
+                            set success 0
+                        }
                     }
-                    foreach testName {embeddings.test embeddings_batch.test} {
-                        set testPath [file join $repo tests $testName]
-                        if {![::labRun::testSuite $testPath $packageDir \
-                            [dict get $options -tclsh] {} $fixturePath {} 0 \
-                            $logDir $label {} $suiteTimeout]} {set success 0}
-                    }
+                }
+                if {"embeddings" ni [dict get $options -scenarios] &&
+                    ![::labRun::embeddingSuites $repo $packageDir $tclsh $resources \
+                        $encoderModels $logDir regression-embeddings {} $suiteTimeout]} {
+                    set success 0
                 }
                 foreach {suite fixtureOption passes} {
                     native_boundary.test -boundary-fixtures 7
@@ -364,26 +459,13 @@ foreach scenario [dict get $options -scenarios] {
             }
         }
         embeddings {
-            # Run only the encoder and decoder embedding suites.
+            # Run both encoder families, with the causal decoder exercised once.
             if {![file isfile [file join $packageDir tclllama.so]]} {
                 ::labRun::record embeddings package unsupported {build directory has no tclllama.so; use scenario build}
                 set success 0
-            } else {
-                foreach fixture [list \
-                    [list minilm $embedding] \
-                    [list nomic $decoder]] {
-                    lassign $fixture label fixturePath
-                    if {![file isfile $fixturePath]} {
-                        ::labRun::record embeddings $label skip "model blob unavailable: [file tail $fixturePath]"
-                    } else {
-                        foreach testName {embeddings.test embeddings_batch.test} {
-                            set testPath [file join $repo tests $testName]
-                            if {![::labRun::testSuite $testPath $packageDir \
-                                [dict get $options -tclsh] {} $fixturePath {} 0 \
-                                $logDir $label {} $suiteTimeout]} {set success 0}
-                        }
-                    }
-                }
+            } elseif {![::labRun::embeddingSuites $repo $packageDir $tclsh $resources \
+                $encoderModels $logDir embeddings {} $suiteTimeout]} {
+                set success 0
             }
         }
         testing {
@@ -405,12 +487,30 @@ foreach scenario [dict get $options -scenarios] {
                         if {![file isfile $fixturePath]} {
                             ::labRun::record testing $testName skip "model blob unavailable: $fixturePath"
                             set success 0
-                        } elseif {![::labRun::testSuite $testPath $testingDir \
-                            [dict get $options -tclsh] $fixturePath $embedding $fixturePath 0 \
-                            $logDir "testing-$label" {} $suiteTimeout]} {
+                        } elseif {![::labRun::campaignSuite $testPath $testingDir $tclsh \
+                            $resources $fixturePath $embedding {} 0 $logDir "testing-$label" \
+                            {} $suiteTimeout]} {
                             set success 0
                         }
                     }
+                }
+                if {$staticTestingDir eq {}} {
+                    ::labRun::record testing model_resident skip \
+                        {reason=resource_missing option=-static-testing-dir}
+                } elseif {![file isfile [file join $staticTestingDir pkgIndex.tcl]]} {
+                    ::labRun::record testing model_resident fail {reason=artifact_missing expected=pkgIndex.tcl}
+                    set success 0
+                } elseif {![::labRun::campaignSuite [file join $repo tests model_resident.test] \
+                    $staticTestingDir $tclsh $resources $model $embedding {} 1 $logDir \
+                    testing-static {TCLLLAMA_TEST_RESIDENT_FAULT 1} $suiteTimeout]} {
+                    set success 0
+                }
+                if {[file isfile [file join $staticTestingDir pkgIndex.tcl]] &&
+                    $staticTestingDir ne {} &&
+                    ![::labRun::campaignSuite [file join $repo tests generate_plan.test] \
+                        $staticTestingDir $tclsh $resources $model $embedding {} 1 \
+                        $logDir testing-static {TCLLLAMA_TEST_CHAT_PROFILE static} $suiteTimeout]} {
+                    set success 0
                 }
                 if {![::labRun::specialSuite $repo input_validation.test $testingDir \
                     [dict get $options -tclsh] [dict get $options -input-fixtures] \
@@ -419,7 +519,10 @@ foreach scenario [dict get $options -scenarios] {
         }
         sanitizers {
             # Build the ASan profile and run bounded suites when its runtime is available.
-            set sanitizerDir [file join $repo build lab-asan]
+            set sanitizerDir [dict get $options -sanitizer-dir]
+            if {$sanitizerDir eq {}} {
+                set sanitizerDir [file join $repo build lab-asan]
+            }
             set compileFlags {-O1 -g -fno-omit-frame-pointer -fsanitize=address -DTCLLLAMA_TESTING}
             set command [list make -f Makefile.local "LLAMA_DIR=[dict get $options -llama-src]" \
                 "LLAMA_BUILD=[dict get $options -llama-build-dir]" "BUILD_DIR=$sanitizerDir" \
@@ -453,17 +556,9 @@ foreach scenario [dict get $options -scenarios] {
                             }
                         }
                     }
-                    foreach fixture [list \
-                        [list minilm $embedding] \
-                        [list nomic $decoder]] {
-                        lassign $fixture label fixturePath
-                        foreach testName {embeddings.test embeddings_batch.test} {
-                            set testPath [file join $repo tests $testName]
-                            if {[file isfile $fixturePath] && ![::labRun::testSuite $testPath $sanitizerDir \
-                                [dict get $options -tclsh] {} $fixturePath {} 0 $logDir "asan-$label" $extraEnv $suiteTimeout]} {
-                                set success 0
-                            }
-                        }
+                    if {![::labRun::embeddingSuites $repo $sanitizerDir $tclsh $resources \
+                        $encoderModels $logDir asan $extraEnv $suiteTimeout]} {
+                        set success 0
                     }
                 }
             }
@@ -494,8 +589,10 @@ foreach scenario [dict get $options -scenarios] {
                     ::labRun::record native gguf skip {reason=gguf_fixture_build_failed}
                 }
             }
-            if {![::labRun::testSuite [file join $repo tests registry.test] $packageDir \
-                [dict get $options -tclsh] {} {} {} 0 $logDir native {} $suiteTimeout]} {set success 0}
+            if {![::labRun::registrySuites [file join $repo tests registry.test] $packageDir \
+                $tclsh $logDir native $suiteTimeout]} {
+                set success 0
+            }
         }
         benchmark {
             # Capture generative and embedding TSV with separate diagnostics.

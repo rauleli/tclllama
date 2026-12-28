@@ -110,6 +110,10 @@ test missing-summary {zero exit without summary must fail} -body {
 test empty-output {empty output must fail} -body {
     fixture {}
 } -result {0 fail}
+test no-cases {a consistent zero-case summary is a launch failure} -body {
+    set result [fixture {puts "fixture.test: Total 0 Passed 0 Skipped 0 Failed 0"}]
+    list $result [string match {reason=no_cases *} [lindex $::labRun::rows end 3]]
+} -result {{0 fail} 1}
 # Accept one consistent summary with a passing case.
 test passed {valid results pass} -body {
     fixture {puts "fixture.test: Total 2 Passed 1 Skipped 1 Failed 0"}
@@ -265,21 +269,33 @@ proc ggufDispatchFixture {name recipe} {
     set result [file join $mini results.tsv]
     file mkdir $packageDir [file join $mini tests]
     set model [file join $mini model.gguf]
-    foreach path [list $model [file join $packageDir tclllama.so] \
+    set driver [file join $packageDir sha256-faults]
+    foreach path [list $model [file join $packageDir tclllama.so] $driver \
+            [file join $packageDir sha256[info sharedlibextension]] \
             [file join $mini template-255.gguf] [file join $mini template-256.gguf] \
             [file join $mini template-257.gguf]] {
         close [open $path w]
     }
+    file attributes $driver -permissions 0755
     set output [open [file join $mini Makefile.local] w]
     puts $output "gguf-fixture:\n\t$recipe"
     close $output
     foreach {suite count} {gguf 1 other 1 embeddings 1 embeddings_batch 1
-            native_boundary 7 input_validation 8} {
+            native_boundary 7 input_validation 8 sha256_load 18} {
         set output [open [file join $mini tests "$suite.test"] w]
         if {$suite eq "gguf"} {
             puts $output {
                 if {![file isfile [file join [lindex $argv 0] gguf-fixture]]} {
                     error {helper missing when GGUF child started}
+                }
+            }
+        }
+        if {$suite eq "sha256_load"} {
+            puts $output {
+                if {$argc != 2 ||
+                    ![file isfile [file join [lindex $argv 0] sha256[info sharedlibextension]]] ||
+                    ![file executable [lindex $argv 1]]} {
+                    error {SHA-256 artifacts were not forwarded}
                 }
             }
         }
@@ -317,6 +333,65 @@ test gguf-helper-clean {Regression builds the helper before launching the depend
 test gguf-helper-failed {A failed helper build skips the dependent child and fails the campaign} -body {
     ggufDispatchFixture gguf-failed {false}
 } -result {1 fail 0 1 1}
+
+test suite-dispatch {direct suite interfaces share the isolated package search path} -setup {
+    set deps [file join $tmp {private packages}]
+    file mkdir $deps
+    set fd [open [file join $deps pkgIndex.tcl] w]
+    puts $fd {package ifneeded LabTestDependency 1 [list package provide LabTestDependency 1]}
+    close $fd
+    set model [file join $tmp {text model.gguf}]
+    set encoder [file join $tmp {embedding model.gguf}]
+    foreach path [list $model $encoder] {
+        close [open $path w]
+    }
+    set resources [dict create llama $model qwen {}]
+    foreach role [dict keys $::labRun::fixtureVariables] {
+        dict set resources $role {}
+    }
+    set ::labRun::packagePaths [list $deps]
+} -body {
+    set outcomes {}
+    foreach {suite expected} [list application {} model_resident [list $tmp $model $encoder]] {
+        set path [file join $tmp "$suite.test"]
+        set script [open $path w]
+        puts $script [list set expected $expected]
+        puts $script {
+            if {$argv ne $expected || [llength $::env(TCLLIBPATH)] != 2} {
+                error {unexpected positional arguments or package search path}
+            }
+            package require LabTestDependency
+            puts {Total 1 Passed 1 Skipped 0 Failed 0}
+        }
+        close $script
+        lappend outcomes [::labRun::campaignSuite $path $tmp [info nameofexecutable] \
+            $resources $model $encoder {} 0 $tmp dispatch {} 7]
+    }
+    ::labRun::campaignSuite $path $tmp [info nameofexecutable] \
+        $resources $model {} {} 0 $tmp missing {} 7
+    list $outcomes [lindex $::labRun::rows end 2] \
+        [string match {*roles=encoder} [lindex $::labRun::rows end 3]] \
+        [file exists [file join $tmp missing-model_resident.log]]
+} -cleanup {
+    set ::labRun::packagePaths {}
+} -result {{1 1} skip 1 0}
+
+test suite-fixture-roles {plan generation, logprobs and embeddings use distinct decoders} -body {
+    set resources [dict create llama {} qwen {}]
+    foreach role [concat [dict keys $::labRun::fixtureVariables] {
+        plan-decoder logprobs-decoder embedding-decoder
+    }] {
+        set path [file join $tmp $role]
+        close [open $path w]
+        dict set resources $role $path
+    }
+    set names {}
+    foreach suite {generate_plan logprobs embeddings} {
+        lassign [::labRun::suiteInvocation $suite $resources {} {} {}] model decoder
+        lappend names [file tail $decoder]
+    }
+    set names
+} -result {plan-decoder logprobs-decoder embedding-decoder}
 
 # --- P3. Remove the fixtures and report results
 ::tcltest::removeDirectory lab-summary

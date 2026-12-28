@@ -19,6 +19,38 @@
 
 #include <string>
 #include <cstring>
+#include <algorithm>
+#include <vector>
+
+/** @brief Full and tentative stop matches at one candidate byte boundary. */
+struct TextStopMatch {
+    const std::string *full = nullptr;
+    bool pending = false;
+};
+
+/**
+ * @brief Find the longest stop at a boundary and detect incomplete prefixes.
+ * @param[in] bytes Available bytes starting at the candidate boundary.
+ * @param[in] length Number of available bytes.
+ * @param[in] stops Validated nonempty UTF-8 markers.
+ * @param[in] final Whether additional bytes can still arrive.
+ * @return Longest complete match and whether a longer match may arrive.
+ */
+inline TextStopMatch match_text_stop(const char *bytes, size_t length,
+    const std::vector<std::string> &stops, bool final) {
+    TextStopMatch result;
+    for (const auto &stop : stops) {
+        if (std::memcmp(bytes, stop.data(), std::min(length, stop.size())) != 0) {
+            continue;
+        }
+        if (length < stop.size()) {
+            result.pending = result.pending || !final;
+        } else if (!result.full || stop.size() > result.full->size()) {
+            result.full = &stop;
+        }
+    }
+    return result;
+}
 
 /* ========================================================================
  * Module: TextBuffer
@@ -35,17 +67,17 @@
 class TextBuffer {
     std::string pending;         ///< Bytes retained until their output boundary is known.
     bool stopped_ = false;       ///< Latched when an enabled marker terminates output.
-    bool filter_markers_ = true; ///< Marker recognition policy chosen at construction.
+    std::vector<std::string> stops_; ///< Built-in and caller markers for this invocation.
 
     // ---------- Prefix extraction ----------
 
     /**
      * @brief Access the fixed textual stop markers.
-     * @return Borrowed, null-terminated table of immutable strings with static lifetime.
+     * @return Borrowed immutable list of strings with static lifetime.
      */
-    static const char *const *markers() {
-        static const char *const values[] = {
-            "<end_of_turn>", "<start_of_turn>", "<|im_end|>", "<|eot_id|>", "<|endoftext|>", NULL};
+    static const std::vector<std::string> &markers() {
+        static const std::vector<std::string> values = {
+            "<end_of_turn>", "<start_of_turn>", "<|im_end|>", "<|eot_id|>", "<|endoftext|>"};
         return values;
     }
 
@@ -63,22 +95,12 @@ class TextBuffer {
         // --- P1. Determine the emission boundary
         size_t end = pending.size();
         bool marker = false;
-        for (const char *const *m = markers(); filter_markers_ && *m; ++m) {
-            size_t pos = pending.find(*m);
-            if (pos != std::string::npos && pos < end) {
+        for (size_t pos = 0; !stops_.empty() && pos < pending.size(); ++pos) {
+            const auto match = match_text_stop(pending.data() + pos, pending.size() - pos, stops_, final);
+            if (match.pending || match.full) {
                 end = pos;
-                marker = true;
-            }
-        }
-        if (filter_markers_ && !final && !marker) {
-            for (const char *const *m = markers(); *m; ++m) {
-                size_t length = std::strlen(*m);
-                for (size_t n = 1; n < length && n <= pending.size(); ++n) {
-                    if (pending.compare(pending.size() - n, n, *m, n) == 0 &&
-                        pending.size() - n < end) {
-                        end = pending.size() - n;
-                    }
-                }
+                marker = !match.pending;
+                break;
             }
         }
         // --- P2. Decode the available prefix
@@ -130,9 +152,14 @@ class TextBuffer {
 
     /**
      * @brief Start an empty stream with optional textual stop filtering.
-     * @param[in] filter_markers Recognize stop markers if true (the default).
+     * @param[in] filter_markers Recognize built-in stop markers if true.
+     * @param[in] stops Caller-defined markers, copied for this call.
      */
-    explicit TextBuffer(bool filter_markers = true) : filter_markers_(filter_markers) {
+    explicit TextBuffer(bool filter_markers = true, const std::vector<std::string> &stops = {})
+        : stops_(stops) {
+        if (filter_markers) {
+            stops_.insert(stops_.end(), markers().begin(), markers().end());
+        }
     }
 
     /**

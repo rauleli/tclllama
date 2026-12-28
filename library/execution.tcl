@@ -347,7 +347,7 @@ oo::class create ::tclllama::execution::Supervisor {
         if {$state ne "open"} {
             return [dict merge $reject {code closed}]
         }
-        if {[catch {dict size $request} count] || $count < 3 || $count > 10 ||
+        if {[catch {dict size $request} count] || $count < 3 || $count > 11 ||
                 [catch {llength $eventCmd} count] || !$count ||
                 [::tclllama::execution::textSize $eventCmd 1024] < 0} {
             return [dict merge $reject {code invalidRequest}]
@@ -359,7 +359,7 @@ oo::class create ::tclllama::execution::Supervisor {
             switch -- $key {
                 data {}
                 id - kind - queueDeadline - runTimeout - initialBytes - initialEvents -
-                cancelMilliseconds - releaseMilliseconds - residentTtl {
+                cancelMilliseconds - releaseMilliseconds - residentTtl - workContext {
                     dict set metadata $key $value
                 }
                 default {return [dict merge $reject {code invalidRequest}]}
@@ -403,8 +403,16 @@ oo::class create ::tclllama::execution::Supervisor {
                 return [dict merge $reject {code invalidRequest}]
             }
         }
+        set workContext 0
+        if {[dict exists $metadata workContext]} {
+            set workContext [dict get $metadata workContext]
+            if {$managed eq {} || ![::tclllama::execution::uint $workContext 32768] ||
+                    $workContext < 512 || $workContext % 256} {
+                return [dict merge $reject {code invalidRequest}]
+            }
+        }
         if {$managed ne {}} {
-            if {[$resourcePolicy impossible $managed]} {
+            if {[$resourcePolicy impossible $managed $workContext]} {
                 $resourcePolicy reject budget
                 return [dict merge $reject {code budget}]
             }
@@ -435,7 +443,7 @@ oo::class create ::tclllama::execution::Supervisor {
                 if {$idle in [$resourcePolicy expired $stamp]} {
                     set waitReason budget
                 } else {
-                    set verdict [lindex [$resourcePolicy plan $idle] 0]
+                    set verdict [lindex [$resourcePolicy plan $idle $workContext] 0]
                     if {$verdict ne "ready"} {
                         set waitReason $verdict
                     }
@@ -465,10 +473,12 @@ oo::class create ::tclllama::execution::Supervisor {
         set lastId $id
         set policy [dict merge $settings $metadata]
         dict unset metadata residentTtl
+        dict unset metadata workContext
         dict set metadata data [binary format a* [dict get $request data]]
         dict set jobs $id [dict create id $id kind $kind epoch $epoch admission $admission \
             owner $idle request $metadata size $size consumer $eventCmd acceptedAt $stamp \
             queueDeadline $deadline runTimeout [dict get $metadata runTimeout] residentTtl $ttl \
+            workContext $workContext \
             cancelMilliseconds [dict get $policy cancelMilliseconds] \
             releaseMilliseconds [dict get $policy releaseMilliseconds] \
             generation {} lastProgressAt {} lastStage {} lossAt {} lossReason {} \
@@ -871,7 +881,7 @@ oo::class create ::tclllama::execution::Supervisor {
                 throw {EXECUTION RESIDENT UNSAFE} "resident owner is unavailable for reservation"
             }
             $resourcePolicy reserve $owner [dict create owner $owner generation $generation \
-                epoch $epoch id $id]
+                epoch $epoch id $id] [dict get $jobs $id workContext]
         }]} {
             my Escalate ownerControlFailure $owner 0
             return
@@ -1249,7 +1259,7 @@ oo::class create ::tclllama::execution::Supervisor {
                 break
             }
             if {$resourcePolicy ne {} && [$resourcePolicy manages $owner]} {
-                set plan [$resourcePolicy plan $owner]
+                set plan [$resourcePolicy plan $owner [dict get $jobs $id workContext]]
                 set verdict [lindex $plan 0]
                 if {$verdict ne "ready"} {
                     foreach victim [lrange $plan 1 end] {

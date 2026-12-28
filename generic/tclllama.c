@@ -1261,7 +1261,41 @@ static int InvokeCallback(
  * The caller keeps the argument objects alive through synchronous evaluation.
  * Default construction disables polling and selects the legacy result.
  */
+/**
+ * @brief Parse caller-provided stop strings for a native text decoder.
+ * @param[in,out] interp Interpreter used for Tcl list conversion and errors.
+ * @param[in] value Borrowed stop list.
+ * @param[out] stops Call-local destination.
+ * @return TCL_OK on success, otherwise TCL_ERROR with a Tcl diagnostic.
+ */
+static int ParseTextStops(Tcl_Interp *interp, Tcl_Obj *value, std::vector<std::string> &stops) {
+    int count = 0;
+    Tcl_Obj **elements = nullptr;
+    if (Tcl_ListObjGetElements(interp, value, &count, &elements) != TCL_OK || count > 8) {
+        Tcl_SetObjResult(interp, Tcl_NewStringObj("expected at most eight text stops", -1));
+        return TCL_ERROR;
+    }
+    for (int index = 0; index < count; ++index) {
+        int size = 0;
+        const char *bytes = Tcl_GetStringFromObj(elements[index], &size);
+        if (size < 1 || size > 128 || std::memchr(bytes, 0, size) ||
+                std::string(bytes, size).find("\xc0\x80") != std::string::npos) {
+            Tcl_SetObjResult(interp, Tcl_NewStringObj("invalid text stop", -1));
+            return TCL_ERROR;
+        }
+        Tcl_DString utf8;
+        Tcl_Encoding encoding = Tcl_GetEncoding(interp, "utf-8");
+        const char *external = Tcl_UtfToExternalDString(encoding, bytes, size, &utf8);
+        stops.emplace_back(external, Tcl_DStringLength(&utf8));
+        Tcl_DStringFree(&utf8);
+        Tcl_FreeEncoding(encoding);
+    }
+    return TCL_OK;
+}
+
 struct GenerationControl {
+    bool fit_context = false; ///< Clamp the output budget after prompt tokenization.
+    std::vector<std::string> stops; ///< Caller-defined text termination markers.
     Tcl_Obj *prefix = NULL; ///< Borrowed nonempty command prefix, or null.
     bool detailed = false; ///< Whether to return an output and status dictionary.
     bool logprobs = false; ///< Whether to observe preselection log probabilities.
@@ -2277,6 +2311,16 @@ static int ParseCallOptions(Tcl_Interp *interp,
         if (!strcmp(name, "-control") || !strcmp(name, "-details")) {
             if (ParseGenerationControl(interp, name, objv[i + 1], &parsed->control) != TCL_OK)
                 return TCL_ERROR;
+        } else if (strcmp(name, "-fit_context") == 0) {
+            int enabled = 0;
+            if (Tcl_GetBooleanFromObj(interp, objv[i + 1], &enabled) != TCL_OK) {
+                return TCL_ERROR;
+            }
+            parsed->control.fit_context = enabled;
+        } else if (strcmp(name, "-stops") == 0) {
+            if (ParseTextStops(interp, objv[i + 1], parsed->control.stops) != TCL_OK) {
+                return TCL_ERROR;
+            }
         } else if (strcmp(name, "-logprobs") == 0) {
             int enabled;
             if (Tcl_GetBooleanFromObj(interp, objv[i + 1], &enabled) != TCL_OK) {
@@ -3399,11 +3443,14 @@ static int DecodePromptBatch(LlamaState *state, const llama_batch &batch) {
  * Standalone generate and chat retain their context-limit termination policy.
  */
 static int CheckScopedTextBudget(Tcl_Interp *interp, const LlamaState *state,
-    int rows, int past, int maximum) {
-    if (!Tcl_GetAssocData(interp, execution_checkpoint_key, nullptr)) {
+    int rows, int past, int &maximum, bool fit_context) {
+    if (!fit_context && !Tcl_GetAssocData(interp, execution_checkpoint_key, nullptr)) {
         return TCL_OK;
     }
     const int capacity = std::min<int>(state->n_ctx, llama_n_ctx_seq(state->ctx));
+    if (fit_context) {
+        maximum = std::min(maximum, capacity - past - rows);
+    }
     if (rows <= 0 || maximum <= 0 || maximum > capacity - past || rows > capacity - past - maximum) {
         Tcl_SetObjResult(interp, Tcl_NewStringObj("prompt and output exceed text context", -1));
         Tcl_SetErrorCode(interp, "TCLLLAMA", "GENERATION", "BUDGET", nullptr);
@@ -3798,7 +3845,8 @@ int tclllama_decode_plan(Tcl_Interp *interp, const llama_model *model,
     if (rows <= 0) {
         return fail("INPUT", "prompt must produce at least one token");
     }
-    if (rows > options.context - options.max_tokens) {
+    if (rows >= options.context || (!options.fit_context &&
+            rows > options.context - options.max_tokens)) {
         return fail("LIMIT", "prompt and output exceed requested n_ctx");
     }
     LlamaState state{};
@@ -3817,10 +3865,9 @@ int tclllama_decode_plan(Tcl_Interp *interp, const llama_model *model,
             sampling.top_k < 1 || sampling.top_k > 128)) {
         return fail("INPUT", "infill requires top_k 1..128 and standard selection");
     }
-    if (options.excluded_control != LLAMA_TOKEN_NULL) {
-        // The plan's framing restriction takes precedence over application logit bias.
-        const llama_logit_bias exclusion{
-            options.excluded_control, -std::numeric_limits<float>::infinity()};
+    // The plan's framing restriction takes precedence over application logit bias.
+    for (const auto id : options.excluded_controls) {
+        const llama_logit_bias exclusion{id, -std::numeric_limits<float>::infinity()};
         const auto bias = std::find_if(sampling.logit_bias.begin(), sampling.logit_bias.end(),
             [&exclusion](const llama_logit_bias &entry) { return entry.token == exclusion.token; });
         if (bias == sampling.logit_bias.end()) {
@@ -3881,7 +3928,9 @@ int tclllama_decode_plan(Tcl_Interp *interp, const llama_model *model,
     if (!llama_get_causal_attn(state.ctx) || progress.batch <= 0 || progress.ubatch <= 0) {
         return fail("UNSUPPORTED", "the plan requires a causal decoder");
     }
-    if (rows > progress.context - options.max_tokens) {
+    const int available = std::min(progress.context, options.context) - rows;
+    const int budget = options.fit_context ? std::min(options.max_tokens, available) : options.max_tokens;
+    if (budget <= 0 || budget > available) {
         return fail("LIMIT", "prompt and output exceed effective context");
     }
 
@@ -3928,7 +3977,7 @@ int tclllama_decode_plan(Tcl_Interp *interp, const llama_model *model,
 
     // --- P3. Decode one generated token per safe checkpoint
     PlanTimer generation(progress.generation_us);
-    while (progress.generated < options.max_tokens && !progress.reason) {
+    while (progress.generated < budget && !progress.reason) {
         code = checkpoint(progress.generated, keep);
         if (code != TCL_OK || !keep) {
             progress.reason = "cancelled";
@@ -3961,7 +4010,7 @@ int tclllama_decode_plan(Tcl_Interp *interp, const llama_model *model,
         }
     }
     if (!progress.reason) {
-        progress.reason = "token_limit";
+        progress.reason = options.fit_context && budget == available ? "context_limit" : "token_limit";
     }
     return TCL_OK;
 }
@@ -4193,7 +4242,7 @@ static Tcl_Obj *fim_prompt_result(const FimPrompt &prompt) {
  * - P2. Reject sampling options that could change the operation's contract.
  */
 static int fim_options(Tcl_Interp *interp, Tcl_Obj *value, int capacity,
-    TextGenerationOptions &options) {
+    TextGenerationOptions &options, std::vector<std::string> &stops) {
     options.context = std::min(capacity, 4096);
     options.max_tokens = 64;
     options.error_stage = "FIM";
@@ -4226,6 +4275,16 @@ static int fim_options(Tcl_Interp *interp, Tcl_Obj *value, int capacity,
         }
         if (key == "sampling") {
             options.sampling = words[i + 1];
+        } else if (key == "stops") {
+            if (ParseTextStops(interp, words[i + 1], stops) != TCL_OK) {
+                return plan_decode_error(interp, "INPUT", nullptr, "FIM");
+            }
+        } else if (key == "fit_context") {
+            int enabled = 0;
+            if (Tcl_GetBooleanFromObj(interp, words[i + 1], &enabled) != TCL_OK) {
+                return plan_decode_error(interp, "INPUT", nullptr, "FIM");
+            }
+            options.fit_context = enabled;
         } else if (key == "infill") {
             int enabled = 0;
             if (Tcl_GetBooleanFromObj(interp, words[i + 1], &enabled) != TCL_OK) {
@@ -4379,8 +4438,9 @@ static int Llama_Fim_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *c
         }
     }
     TextGenerationOptions options;
+    std::vector<std::string> stops;
     if (mode == "generate" &&
-        fim_options(interp, dict, std::min(32768, llama_model_n_ctx_train(model)), options) != TCL_OK) {
+        fim_options(interp, dict, std::min(32768, llama_model_n_ctx_train(model)), options, stops) != TCL_OK) {
         return TCL_ERROR;
     }
 
@@ -4421,6 +4481,7 @@ static int Llama_Fim_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *c
     int64_t cancelled_at = -1;
     std::vector<llama_token> generated;
     std::string insertion;
+    size_t stop_cursor = 0;
     /** @brief Invoke the optional control prefix and verify the retained command identity. */
     const auto poll = [&](int decoded, bool &keep) {
         keep = true;
@@ -4476,6 +4537,19 @@ static int Llama_Fim_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *c
             return plan_decode_error(interp, "LIMIT", "FIM insertion exceeds its byte bound", "FIM");
         }
         insertion.append(bytes, static_cast<size_t>(size));
+        while (!stops.empty() && stop_cursor < insertion.size()) {
+            const auto match = match_text_stop(insertion.data() + stop_cursor,
+                insertion.size() - stop_cursor, stops, false);
+            if (match.pending) {
+                break;
+            }
+            if (match.full) {
+                insertion.resize(stop_cursor);
+                progress.reason = "text_marker";
+                break;
+            }
+            ++stop_cursor;
+        }
         generated.push_back(id);
         return TCL_OK;
     };
@@ -4483,6 +4557,16 @@ static int Llama_Fim_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *c
         {nullptr, llama_sampler_free}, classify, poll, observe, progress);
     if (code != TCL_OK) {
         return code;
+    }
+    if (!stops.empty() && strcmp(progress.reason, "cancelled") != 0) {
+        for (; stop_cursor < insertion.size(); ++stop_cursor) {
+            if (match_text_stop(insertion.data() + stop_cursor,
+                    insertion.size() - stop_cursor, stops, true).full) {
+                insertion.resize(stop_cursor);
+                progress.reason = "text_marker";
+                break;
+            }
+        }
     }
     const int64_t cancel_us = cancelled_at < 0 ? -1 : cancelled_at - started;
     Tcl_SetObjResult(interp, fim_result(options, prompt, progress, insertion, generated,
@@ -4693,7 +4777,7 @@ static int run_inference(Tcl_Interp *interp,
     const bool grammar = !state->grammar->empty() || !state->json_schema->empty();
     const bool restricted_sampling = grammar || !state->logit_bias->empty() ||
                                      ExtraSamplersEnabled(*state);
-    TextBuffer text_buffer(!grammar);
+    TextBuffer text_buffer(!grammar, control.stops);
     std::unique_ptr<ScopedTclValue> observations;
     std::vector<float> scores;
     size_t piece_budget = 2 * 1024 * 1024;
@@ -4830,6 +4914,13 @@ static int run_inference(Tcl_Interp *interp,
         return TCL_ERROR;
     }
 
+    if (text_buffer.stopped() && !control.stops.empty() && strcmp(reason, "cancelled") != 0) {
+        reason = "text_marker";
+    }
+    if (control.fit_context && strcmp(reason, "token_limit") == 0 &&
+            state->n_past >= std::min<int>(state->n_ctx, llama_n_ctx_seq(state->ctx))) {
+        reason = "context_limit";
+    }
     state->prepare_us = prompt.prepare_us;
     state->t_eval_ms = prompt.prefill_us / 1000.0;
     state->n_eval = prompt.tokens;
@@ -4966,7 +5057,8 @@ static int Llama_Generate_Cmd(ClientData cd, Tcl_Interp *interp, int objc, Tcl_O
             interp, Tcl_NewStringObj("new prompt tokens required after native memory editing", -1));
         return TCL_ERROR;
     }
-    if (CheckScopedTextBudget(interp, state, n_tok, past, parsed.sampling.n_predict) != TCL_OK) {
+    if (CheckScopedTextBudget(interp, state, n_tok, past, parsed.sampling.n_predict,
+            parsed.control.fit_context) != TCL_OK) {
         return TCL_ERROR;
     }
     if (n_tok == 0) {
@@ -5206,7 +5298,8 @@ static int Llama_Chat(ClientData cd, Tcl_Interp *interp, int objc, Tcl_Obj *cons
         return TCL_ERROR;
     }
 
-    if (CheckScopedTextBudget(interp, state, n_tok, 0, parsed.sampling.n_predict) != TCL_OK) {
+    if (CheckScopedTextBudget(interp, state, n_tok, 0, parsed.sampling.n_predict,
+            parsed.control.fit_context) != TCL_OK) {
         return TCL_ERROR;
     }
     if (n_tok >= state->n_ctx) {

@@ -32,7 +32,7 @@ test text-1.2 {reject malformed, inconsistent and unaligned profiles} -body {
     set codes {}
     foreach values {
         {textContext 511} {textContext 513} {textContext 33024} {textContext 04096}
-        {textMaxTokens 0} {textDefaultTokens 0} {textMaxTokens 1025}
+        {textMaxTokens 0} {textDefaultTokens 0} {textContext 8192 textMaxTokens 4097}
         {textMaxTokens 512} {textDefaultTokens 17 textMaxTokens 16}
         {textContext 4096 textContext 2048} {textDefaultTokens 1.0}
     } {
@@ -83,7 +83,7 @@ test text-1.6 {a client cannot enlarge the operator context or supply internal c
     foreach json {
         {{"prompt":"Hi","textContext":8192}}
         {{"prompt":"Hi","options":{"num_ctx":8192}}}
-        {{"prompt":"Hi","options":{"num_predict":-1}}}
+        {{"prompt":"Hi","options":{"num_predict":-3}}}
         {{"prompt":"Hi","options":{"num_predict":"100"}}}
         {{"prompt":"Hi","options":{"num_predict":0.5}}}
         {{"prompt":"Hi","options":{"num_predict":false}}}
@@ -161,5 +161,35 @@ test text-2.1 {reserve the full reply after tokenizer-added special tokens} -con
     catch {::tclllama::execution::native::run $job} value options
     dict get $options -errorcode
 } -result {TCLLLAMA GENERATION BUDGET}
+
+test text-2.2 {request context and stop strings are isolated and typed for both routes} -body {
+    set settings [::tclllama::server::config::effective {textContext 8192 textMaxTokens 4096}]
+    set rows {}
+    foreach {operation field value} {generate prompt {string hi}
+            chat messages {array {{object {role {string user} content {string hi}}}}}} {
+        set input [dict create $field $value]
+        foreach {options expected} {
+            {num_ctx {number 512} num_predict {number -1} stop {string {a b}}} 0
+            {num_ctx {number 768} num_predict {number -2} stop {array {{string abc} {string ab}}}} 0
+            {num_ctx {number 257}} 1
+            {stop {string {}}} 1
+            {stop {array {{number 3}}}} 1
+        } {
+            set status [catch {::tclllama::server::inference::input $operation \
+                [dict replace $input options [list object $options]] $settings} result]
+            if {$status != $expected} {
+                error $result
+            }
+            if {!$status} {
+                set job [dict get $result native]
+                lappend rows [list [dict get $job textContext] [dict get $job maxTokens] \
+                    [dict get $job fitContext] [dict get $job stops]]
+            }
+        }
+        set ordinary [::tclllama::server::inference::input $operation $input $settings]
+        lappend rows [dict get $ordinary native textContext] [dict get $ordinary native maxTokens]
+    }
+    set rows
+} -result {{512 511 1 {{a b}}} {768 767 1 {abc ab}} 8192 16 {512 511 1 {{a b}}} {768 767 1 {abc ab}} 8192 16}
 
 ::tcltest::cleanupTests

@@ -374,6 +374,10 @@ conversion to a native width. Grammar, JSON Schema and DRY breaker strings
 reject logical NUL. The command switches are likewise checked; a switch may appear at
 most once, and `-max_tokens` cannot be combined with `-options num_predict`.
 Stop token IDs must be integers in the loaded model vocabulary range.
+For `generate` and `chat`, `-stops list` adds up to eight case-sensitive
+markers of 1–128 UTF-8 bytes. The marker is excluded from streamed and fixed
+text. `-fit_context true` reduces the requested positive output cap to the
+space remaining after prompt tokenization.
 If `generate` tokenizes the resulting prompt to zero tokens, it returns a Tcl
 error before changing the active context or applying sampling overrides.
 In causal generation, `generate` and `chat` accept prompts longer than the
@@ -1838,6 +1842,8 @@ no plan. It can describe input beyond the budget of an inference call.
 | `n_batch`, `n_ubatch` | 512 and the native microbatch clipped to the batch. Explicit values are 1–2048. The microbatch must fit in the batch. |
 | `n_threads`, `n_threads_batch` | Native defaults. Explicit values are 1–256. Supplying only `n_threads` sets both thread counts. |
 | `max_tokens` | 64. Explicit values are 1–4096. |
+| `fit_context` | Boolean, default false. Reduce the output cap to the space after the framed prompt. |
+| `stops` | Up to eight case-sensitive insertion markers of 1–128 UTF-8 bytes. |
 | `sampling` | Call-local native sampling dictionary. Excludes `grammar`, `json_schema` and `num_predict`. |
 | `infill` | Boolean, default false. True adds the pinned infill filter after candidate filtering and before temperature and final selection. It requires `top_k` in 1–128, disables neither EOS nor controls, and is incompatible with Mirostat and Adaptive-P. |
 
@@ -2085,6 +2091,8 @@ use a retained plan after direct removal of its model command.
 | Key | Accepted values and default |
 | --- | --- |
 | `max_tokens` | Required. 1–65536 decoded output tokens, reserved before prefill. |
+| `fit_context` | Boolean, default false. Reduce the output cap to the space after prefill. |
+| `report_requested_stop` | Boolean, default false. Report a matched caller marker as `requested_stop`, including when resolved at the final boundary. |
 | `n_ctx` | 1–262144 requested positions, default 4096. The prompt and reserve must fit both this bound and the effective sequence capacity. |
 | `n_batch` | 1–2048, default 512. Each prefill batch runs within native effective capacity. |
 | `n_ubatch` | 1–2048, at most `n_batch`. Omission uses the native default capped by the requested batch. |
@@ -2104,11 +2112,11 @@ suffix and identities for wholly included native pieces. Tool policy and
 JSON structure follow the strict parser above. The application validates
 schema semantics and authorizes and invokes tool functions.
 
-The characterized Llama 3.2 plan with a required call, active grammar and
-native JSON PEG masks the vocabulary control spelled `<|python_tag|>`.
-The pinned PEG maps that spelling to ordinary content. The mask takes
-precedence over a caller's logit bias for that control. Other unpreserved
-control IDs retain their terminal behavior.
+A required tool plan with an active grammar masks unpreserved vocabulary
+controls that are neither EOG nor explicit `stop_ids`. The grammar can admit
+a control's spelling as text even when the parser cannot receive that control
+ID. The mask takes precedence over the caller's logit bias for those IDs.
+Other plans retain the terminal behavior for unpreserved controls.
 
 The result has `message`, `status`, `reason`, `generated_tokens`,
 `buffered_bytes`, `parser_bytes` and `prefill`. When sampling hits a terminal

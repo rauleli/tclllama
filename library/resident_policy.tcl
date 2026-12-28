@@ -122,7 +122,7 @@ oo::class create ::tclllama::execution::ResidentPolicy {
     method normalizeProfile {profile} {
         set costs {privateBytes contextBytes kvBytes scratchBytes acquireBytes threads deviceBytes}
         set profile [dict merge [dict create ttl $defaultTtl mapping {} deviceBytes 0] $profile]
-        if {[dict size [dict remove $profile identity ttl mapping {*}$costs]] ||
+        if {[dict size [dict remove $profile identity ttl mapping textContextCosts {*}$costs]] ||
                 ![dict exists $profile identity] || ![my validTtl [dict get $profile ttl]]} {
             throw {EXECUTION CONFIG} "invalid resident resource profile"
         }
@@ -141,6 +141,17 @@ oo::class create ::tclllama::execution::ResidentPolicy {
         }
         if {![dict get $profile threads]} {
             throw {EXECUTION CONFIG} "resident work commits at least one CPU thread"
+        }
+        if {[dict exists $profile textContextCosts]} {
+            set geometry [dict get $profile textContextCosts]
+            if {[llength $geometry] != 4} {
+                throw {EXECUTION CONFIG} "invalid text context costs"
+            }
+            foreach cost $geometry {
+                if {![::tclllama::execution::uint $cost]} {
+                    throw {EXECUTION CONFIG} "invalid text context costs"
+                }
+            }
         }
         return $profile
     }
@@ -196,13 +207,14 @@ oo::class create ::tclllama::execution::ResidentPolicy {
     # Returns: Copied projected entry.
     # Errors: None expected for configured idle slots.
     # Side effects: None.
-    method proposal {ledger owner} {
+    method proposal {ledger owner context} {
         if {[dict exists $ledger $owner]} {
             set entry [dict get $ledger $owner]
         } else {
             set entry [dict create generation {} object {} idleAt {} acquisition 1 unload {}]
         }
         dict set entry work 1
+        dict set entry workContext $context
         return $entry
     }
 
@@ -244,6 +256,15 @@ oo::class create ::tclllama::execution::ResidentPolicy {
                 dict incr sums acquireBytes [dict get $profile acquireBytes]
             }
             if {[dict get $entry work] ne {}} {
+                if {[dict exists $profile textContextCosts] && [dict exists $entry workContext]} {
+                    lassign [dict get $profile textContextCosts] capacity perToken kvFloor contextFloor
+                    set context [dict get $entry workContext]
+                    if {$context && $context <= $capacity} {
+                        dict set profile kvBytes [expr {max($kvFloor, $perToken * $context)}]
+                        dict set profile contextBytes \
+                            [expr {max($contextFloor, 16777216 + 4096 * ($context - 512))}]
+                    }
+                }
                 foreach key {contextBytes kvBytes scratchBytes threads} {
                     dict incr sums $key [dict get $profile $key]
                 }
@@ -285,8 +306,8 @@ oo::class create ::tclllama::execution::ResidentPolicy {
     # Returns: Boolean.
     # Errors: None expected.
     # Side effects: None.
-    method impossible {owner} {
-        return [expr {![my fits [dict create $owner [my proposal {} $owner]]]}]
+    method impossible {owner {context 0}} {
+        return [expr {![my fits [dict create $owner [my proposal {} $owner $context]]]}]
     }
 
     ##########
@@ -365,12 +386,12 @@ oo::class create ::tclllama::execution::ResidentPolicy {
     # Returns: Verdict ready, budget or pressure, followed by optional victim names.
     # Errors: None expected.
     # Side effects: None.
-    method plan {owner} {
+    method plan {owner {context 0}} {
         if {[my pressured]} {
             return {pressure}
         }
         set projected $entries
-        dict set projected $owner [my proposal $entries $owner]
+        dict set projected $owner [my proposal $entries $owner $context]
         if {[my fits $projected]} {
             return {ready}
         }
@@ -416,8 +437,8 @@ oo::class create ::tclllama::execution::ResidentPolicy {
     # Returns: Unspecified.
     # Errors: None expected after a ready plan on the same supervisor turn.
     # Side effects: Updates current and peak accounting.
-    method reserve {owner token} {
-        set entry [my proposal $entries $owner]
+    method reserve {owner token {context 0}} {
+        set entry [my proposal $entries $owner $context]
         set generation [dict get $token generation]
         if {[dict get $entry generation] ni [list {} $generation]} {
             throw {EXECUTION RESIDENT UNSAFE} "charged owner generation changed"

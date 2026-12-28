@@ -33,6 +33,7 @@
 #    selects the fixture. Use a causal decoder with compatible native layout and short
 #    tokenization for the small prefill batches. Context and sequence round trips use the same
 #    model or a context built from the same model handle. The optional
+#    TCLLLAMA_TEST_STATE_MODEL optionally selects the source for the identity case only.
 #    TCLLLAMA_TEST_OTHER_MODEL selects a second decoder with different weights,
 #    identical KV geometry and a compatible vocabulary for the identity case.
 #
@@ -74,12 +75,17 @@ source [file join [file dirname [info script]] multisequence_fixture.tcl]
     [info exists ::env(TCLLLAMA_TEST_MODEL)] &&
     [file isfile $::env(TCLLLAMA_TEST_MODEL)]
 }]
+set identitySource {}
+if {[info exists ::env(TCLLLAMA_TEST_STATE_MODEL)]} {
+    set identitySource $::env(TCLLLAMA_TEST_STATE_MODEL)
+} elseif {[info exists ::env(TCLLLAMA_TEST_MODEL)]} {
+    set identitySource $::env(TCLLLAMA_TEST_MODEL)
+}
 ::tcltest::testConstraint other_model [expr {
-    [info exists ::env(TCLLLAMA_TEST_MODEL)] &&
+    [file isfile $identitySource] &&
     [info exists ::env(TCLLLAMA_TEST_OTHER_MODEL)] &&
     [file isfile $::env(TCLLLAMA_TEST_OTHER_MODEL)] &&
-    [file normalize $::env(TCLLLAMA_TEST_OTHER_MODEL)] ne
-        [file normalize $::env(TCLLLAMA_TEST_MODEL)]
+    [file normalize $::env(TCLLLAMA_TEST_OTHER_MODEL)] ne [file normalize $identitySource]
 }]
 
 ##########
@@ -89,10 +95,10 @@ source [file join [file dirname [info script]] multisequence_fixture.tcl]
 #    Create a live context for this suite.
 #
 # Syntax:
-#    ::nativeStateLegacyHandle
+#    ::nativeStateLegacyHandle ?model?
 #
 # Arguments:
-#    None.
+#    model - Local decoder path, defaulting to TCLLLAMA_TEST_MODEL.
 #
 # Returns:
 #    The live handle. The caller owns it and frees it with llama::free.
@@ -109,8 +115,11 @@ source [file join [file dirname [info script]] multisequence_fixture.tcl]
 #
 # Preconditions:
 #    TCLLLAMA_TEST_MODEL supplies the compatible local decoder.
-proc nativeStateLegacyHandle {} {
-    return [llama::init $::env(TCLLLAMA_TEST_MODEL) 512 \
+proc nativeStateLegacyHandle {{model {}}} {
+    if {$model eq {}} {
+        set model $::env(TCLLLAMA_TEST_MODEL)
+    }
+    return [llama::init $model 512 \
         -options {n_threads 2 n_threads_batch 2}]
 }
 
@@ -685,8 +694,8 @@ test native-state-transition-1.2 {Legacy snapshot restore clears a pending nativ
 # Native formats accept compatible layout across different weights. Only exercise import;
 # a decoded result would not authenticate the producer or validate the inherited KV.
 test native-state-identity-1.1 {Compatible native state formats carry no binding weight identity} \
-        -constraints {model other_model} -body {
-    set source [nativeStateLegacyHandle]
+        -constraints other_model -body {
+    set source [nativeStateLegacyHandle $identitySource]
     set destination [llama::init $::env(TCLLLAMA_TEST_OTHER_MODEL) 512 -options {
         n_threads 2 n_threads_batch 2
     }]
